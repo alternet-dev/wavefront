@@ -60,7 +60,7 @@ published for both transports:
 
 ```bash
 docker run --rm \
-  -p 8443:8080/tcp -p 8443:8080/udp \
+  -p 8080:8080/tcp -p 8080:8080/udp \
   -e WAVEFRONT_PROTOCOL_INBOUND=https+h3 \
   -e WAVEFRONT_TLS_CERT_FILE=/run/wavefront/tls.crt \
   -e WAVEFRONT_TLS_KEY_FILE=/run/wavefront/tls.key \
