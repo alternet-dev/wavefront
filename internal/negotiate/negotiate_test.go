@@ -5,10 +5,43 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/alternet-dev/wavefront/internal/adapter"
 	"github.com/alternet-dev/wavefront/internal/bundle"
 	"github.com/alternet-dev/wavefront/internal/bundletest"
 	"github.com/alternet-dev/wavefront/internal/negotiate"
 )
+
+func TestResolveCodecSelector(t *testing.T) {
+	b := loadBundle(t)
+	r := negotiate.NewResolver(b)
+	for _, request := range []string{adapter.MediaTypeProtobuf, adapter.MediaTypeJSON} {
+		for _, response := range []string{adapter.MediaTypeProtobuf, adapter.MediaTypeJSON} {
+			t.Run(request+" to "+response, func(t *testing.T) {
+				result, werr := r.Resolve(negotiate.Selector{
+					Path: "/v3/echo", Method: "POST", Version: "2024-11",
+					RequestCodec: request, ResponseCodec: response,
+				})
+				if werr != nil {
+					t.Fatal(werr)
+				}
+				c := result.Contract
+				if c.ContractVersion() != "2024-11" || c.RequestMessage() != "acme.v1.Ping" {
+					t.Fatalf("resolved binding = %v", c)
+				}
+				in := []byte{0x0a, 0x01, 'x'} // Ping.text = "x"
+				if request == adapter.MediaTypeJSON {
+					in = []byte(`{"text":"x"}`)
+				}
+				if _, werr := result.Decoder.DecodeRequest(c, in); werr != nil {
+					t.Fatalf("decode %s request: %v", request, werr)
+				}
+				if _, ct, werr := result.Encoder.EncodeResponse(c, []byte(`{"text":"y"}`)); werr != nil || ct != response {
+					t.Fatalf("encode %s response: got %q, %v", response, ct, werr)
+				}
+			})
+		}
+	}
+}
 
 func loadBundle(t *testing.T) *bundle.Bundle {
 	t.Helper()
