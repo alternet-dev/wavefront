@@ -39,9 +39,10 @@ contract variance is absorbed so the internal API stays singular.
 - **Adapter** — a codec pair. External protobuf and descriptor-validated JSON
   are selected through HTTP content negotiation; both map to the internal
   OpenAPI/JSON surface.
-- **Selector** — the key a request is resolved by. Contract **version** picks
-  the transform profile and negotiated **codec** picks the adapter; the engine
-  is designed to extend to profile, tenant, and cohort selectors.
+- **Selector** — the contract **version** selects the transform profile.
+  Optional profile, tenant, and cohort headers refine that choice. For the
+  **codec**, `Content-Type` selects the request decoder and `Accept` selects
+  the response encoder.
 
 For depth, see [docs/concepts.md](docs/concepts.md).
 

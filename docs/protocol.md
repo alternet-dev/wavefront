@@ -446,16 +446,13 @@ wavefront is browser-facing but does not own CORS — the upstream is the single
 source of truth. A CORS preflight (`OPTIONS` with `Origin` +
 `Access-Control-Request-Method`) is forwarded to the default upstream and its
 response relayed, bypassing routing and the codec; it never 404s as an unbound
-route. On a proxied response, the upstream's `Access-Control-*` values are
-carried through verbatim and its `Vary` tokens are merged with wavefront's
-codec-negotiation `Accept` and `Content-Type` tokens. The deliberate gap is a
-wavefront-originated error synthesized before an upstream response: there are
-no upstream CORS headers to mirror, so browsers cannot read it cross-origin.
-This includes `unsupported_contract_version`, `not_acceptable`, `unknown_route`,
-`unsupported_media_type`, `decode_failed`, `request_body_too_large`,
-request-side `transform_failed`, boot-time `unavailable`, and
-`upstream_timeout`. A wavefront error synthesized after an upstream response
-retains the upstream's CORS headers and is readable when that policy permits.
+route. For a negotiated request, wavefront copies the upstream's
+`Access-Control-*` headers after reading the response body and merges its
+`Vary` tokens with `Accept` and `Content-Type`. A negotiation failure, an
+unreachable upstream, or a failure to read the upstream body therefore leaves
+the browser without upstream CORS headers. If transforming or encoding the
+reply fails after the read, the error retains those headers and the browser
+can read it when the upstream policy permits.
 
 ## Stability declaration
 
