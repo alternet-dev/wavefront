@@ -149,8 +149,8 @@ func addVary(h http.Header, values ...string) {
 // copyCORSHeaders carries the upstream's CORS response headers (Access-Control-*
 // and the accompanying Vary) onto dst. wavefront does not own CORS — the
 // upstream is the single source of truth (#147) — so Access-Control-* values
-// are relayed verbatim and Vary is merged with wavefront's codec-negotiation
-// tokens. A response wavefront synthesizes without calling an upstream carries
+// are relayed verbatim and Vary is merged with wavefront's selector headers.
+// A response wavefront synthesizes without calling an upstream carries
 // none (the documented pass-through gap).
 func copyCORSHeaders(dst, src http.Header) {
 	for k, vs := range src {
@@ -296,12 +296,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// protobuf is the compatibility fallback decoder, and Accept still chooses
 	// the response. With bytes, an absent Content-Type is unsupported just like
 	// any other media type not present in the registry.
-	// A cache must not reuse one negotiated representation for a request with a
-	// different Accept or Content-Type value. Content-Type participates because
-	// the request codec breaks omitted, wildcard, and equal-weight Accept ties.
-	// Set these before either codec selection so both the 415 and 406 alternatives
-	// are covered; later upstream Vary values are appended.
-	addVary(w.Header(), headerAccept, headerContentType)
+	// Include every header that selects the codec or contract, even when the
+	// request omits it. Set Vary here so the 415 and 406 responses carry it too.
+	addVary(w.Header(), headerAccept, headerContentType, s.cfg.ContractVersionHeader,
+		s.cfg.ProfileHeader, s.cfg.TenantHeader, s.cfg.CohortHeader)
 	requestCodec, ok := resolver.RequestCodec(r.Header.Get(headerContentType), hasRequestBody(r))
 	if !ok {
 		fail(wireerror.UnsupportedMediaType("request Content-Type must be "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")

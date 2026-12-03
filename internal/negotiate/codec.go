@@ -1,9 +1,8 @@
 package negotiate
 
 import (
-	"math"
+	"iter"
 	"mime"
-	"strconv"
 	"strings"
 
 	"github.com/alternet-dev/wavefront/internal/adapter"
@@ -88,109 +87,144 @@ func (r *Resolver) RequestCodec(contentType string, hasBody bool) (string, bool)
 	return mediaType, true
 }
 
-type acceptRange struct {
-	typePart    string
-	subtypePart string
-	quality     float64
-	order       int
-}
-
 // ResponseCodec applies Accept specificity and quality, breaking ties in
 // favor of the request codec and then server preference order.
 func (r *Resolver) ResponseCodec(acceptValues []string, requestCodec string) (string, bool) {
-	joined := strings.TrimSpace(strings.Join(acceptValues, ","))
-	if joined == "" {
+	if len(acceptValues) == 0 {
 		return requestCodec, true
 	}
-	ranges := parseAccept(joined)
-	var selected string
-	var bestQuality float64
-	for _, a := range r.codecs {
-		mediaType := a.MediaType()
-		quality, ok := acceptedQuality(mediaType, ranges)
-		if !ok || quality <= 0 {
+
+	// Keep the best match for each offered codec as ranges arrive.
+	type match struct{ specificity, quality int }
+	matches := make([]match, len(r.codecs))
+	for item := range acceptItems(acceptValues) {
+		pattern, quality := parseAcceptRange(item)
+		if pattern == "" {
 			continue
 		}
-		if quality > bestQuality || quality == bestQuality && mediaType == requestCodec {
+		for i, a := range r.codecs {
+			specificity := rangeSpecificity(pattern, a.MediaType())
+			if specificity == 0 {
+				continue
+			}
+			best := matches[i]
+			if specificity > best.specificity || specificity == best.specificity && quality > best.quality {
+				matches[i] = match{specificity, quality}
+			}
+		}
+	}
+
+	var selected string
+	var bestQuality int
+	for i, m := range matches {
+		if m.quality == 0 {
+			continue
+		}
+		mediaType := r.codecs[i].MediaType()
+		if m.quality > bestQuality || m.quality == bestQuality && mediaType == requestCodec {
 			selected = mediaType
-			bestQuality = quality
+			bestQuality = m.quality
 		}
 	}
 	return selected, selected != ""
 }
 
-func parseAccept(value string) []acceptRange {
-	parts := strings.Split(value, ",")
-	ranges := make([]acceptRange, 0, len(parts))
-	for order, part := range parts {
-		mediaRange, params, err := mime.ParseMediaType(strings.TrimSpace(part))
-		if err != nil {
-			continue
-		}
-		pieces := strings.Split(strings.ToLower(mediaRange), "/")
-		if len(pieces) != 2 || pieces[0] == "" || pieces[1] == "" || pieces[0] == "*" && pieces[1] != "*" {
-			continue
-		}
-		quality := 1.0
-		valid := true
-		for name, value := range params {
-			if !strings.EqualFold(name, "q") {
-				valid = false
-				break
+// acceptItems yields slices of the header lines. A comma delimits an item
+// only outside a quoted string, including when a quoted pair escapes a quote.
+func acceptItems(values []string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		var quoted bool
+		for _, line := range values {
+			start := 0
+			if quoted {
+				// This item's quoted parameter spans field lines. Neither
+				// offered media type has parameters, so it cannot match.
+				start = -1
 			}
-			quality, err = strconv.ParseFloat(value, 64)
-			if err != nil || math.IsNaN(quality) || quality < 0 || quality > 1 {
-				valid = false
-				break
+			for i := 0; i < len(line); i++ {
+				switch line[i] {
+				case '"':
+					quoted = !quoted
+				case '\\':
+					if quoted {
+						i++
+					}
+				case ',':
+					if quoted {
+						continue
+					}
+					if start >= 0 && start < i && !yield(line[start:i]) {
+						return
+					}
+					start = i + 1
+				}
+			}
+			if !quoted && start >= 0 && start < len(line) && !yield(line[start:]) {
+				return
 			}
 		}
-		if !valid {
-			continue
-		}
-		ranges = append(ranges, acceptRange{
-			typePart:    pieces[0],
-			subtypePart: pieces[1],
-			quality:     quality,
-			order:       order,
-		})
 	}
-	return ranges
 }
 
-func acceptedQuality(mediaType string, ranges []acceptRange) (float64, bool) {
-	parts := strings.Split(mediaType, "/")
-	if len(parts) != 2 {
+// Both codecs offer a bare media type. Only an optional weight can apply.
+func parseAcceptRange(item string) (string, int) {
+	pattern, params, _ := strings.Cut(item, ";")
+	quality := 1000
+	hasWeight := false
+	for param := range strings.SplitSeq(params, ";") {
+		param = strings.Trim(param, " \t")
+		if param == "" {
+			continue
+		}
+		name, value, found := strings.Cut(param, "=")
+		if !found || !strings.EqualFold(name, "q") || hasWeight {
+			return "", 0
+		}
+		var valid bool
+		quality, valid = parseQuality(value)
+		if !valid {
+			return "", 0
+		}
+		hasWeight = true
+	}
+	return strings.Trim(pattern, " \t"), quality
+}
+
+// parseQuality returns a qvalue in thousandths (RFC 9110 section 12.4.2).
+func parseQuality(value string) (int, bool) {
+	if len(value) == 0 || len(value) > 5 || value[0] != '0' && value[0] != '1' {
 		return 0, false
 	}
-	bestSpecificity := -1
-	bestOrder := len(ranges)
-	quality := 0.0
-	matched := false
-	for _, mediaRange := range ranges {
-		if mediaRange.typePart != "*" && mediaRange.typePart != parts[0] {
-			continue
-		}
-		if mediaRange.subtypePart != "*" && mediaRange.subtypePart != parts[1] {
-			continue
-		}
-		specificity := 0
-		if mediaRange.typePart != "*" {
-			specificity++
-		}
-		if mediaRange.subtypePart != "*" {
-			specificity++
-		}
-		better := specificity > bestSpecificity
-		if specificity == bestSpecificity {
-			better = mediaRange.quality > quality ||
-				mediaRange.quality == quality && mediaRange.order < bestOrder
-		}
-		if better {
-			bestSpecificity = specificity
-			bestOrder = mediaRange.order
-			quality = mediaRange.quality
-			matched = true
-		}
+	if len(value) > 1 && value[1] != '.' {
+		return 0, false
 	}
-	return quality, matched
+	quality := int(value[0]-'0') * 1000
+	place := 100
+	for i := 2; i < len(value); i++ {
+		digit := value[i] - '0'
+		if digit > 9 {
+			return 0, false
+		}
+		quality += int(digit) * place
+		place /= 10
+	}
+	return quality, quality <= 1000
+}
+
+func rangeSpecificity(pattern, mediaType string) int {
+	if pattern == "*/*" {
+		return 1
+	}
+	specificity := 3
+	if prefix, wildcard := strings.CutSuffix(pattern, "/*"); wildcard {
+		pattern = prefix
+		mediaType, _, _ = strings.Cut(mediaType, "/")
+		specificity = 2
+	}
+	// Registered media types are ASCII. The length check excludes Unicode
+	// characters that would otherwise case-fold to an ASCII letter.
+	if len(pattern) == len(mediaType) && strings.EqualFold(pattern, mediaType) {
+		return specificity
+	}
+	return 0
 }

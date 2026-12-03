@@ -234,17 +234,23 @@ resolved route binding and both become JSON at the internal backend boundary.
   body has no inbound envelope to negotiate and keeps protobuf as its decoder
   fallback.
 - `Accept` selects the response representation from `application/protobuf` and
-  `application/json`. Media ranges, wildcards, and `q` weights are honored. If
-  `Accept` is absent, or permits both representations equally, the request
-  codec wins; a bodyless request falls back to protobuf. If no supported
-  representation has a positive weight, wavefront returns `not_acceptable`
-  (406).
+  `application/json`. The most specific matching range supplies each codec's
+  weight. An omitted `q` means 1. Weights range from 0 through 1 with up to
+  three decimal places, as specified in
+  [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
+  Wavefront skips ranges with invalid weights. If `Accept` is absent or
+  permits both representations equally, the request codec wins. A bodyless
+  request uses protobuf for this fallback. An empty `Accept` field, or any
+  list without a supported representation of positive weight, returns
+  `not_acceptable` (406).
 - Request and response choices are independent: a JSON request may ask for a
   protobuf response, and the reverse is also valid.
 
-Responses that pass the route gate carry `Vary: Accept, Content-Type`, including
-the 415 and 406 alternatives, so shared caches account for both the requested
-response representation and the request codec used to break negotiation ties.
+For responses that pass the route gate, including 415 and 406 errors, `Vary`
+lists `Accept`, `Content-Type`, and the configured contract version, profile,
+tenant, and cohort header names. Shared caches can then distinguish requests
+that select different codecs or contract shapes. If the upstream sends
+`Vary: *`, wavefront preserves the wildcard.
 The internal request always asks the backend for `application/json`; when it
 has a body, that body is also sent as `application/json`.
 
@@ -448,11 +454,11 @@ source of truth. A CORS preflight (`OPTIONS` with `Origin` +
 response relayed, bypassing routing and the codec; it never 404s as an unbound
 route. For a negotiated request, wavefront copies the upstream's
 `Access-Control-*` headers after reading the response body and merges its
-`Vary` tokens with `Accept` and `Content-Type`. A negotiation failure, an
-unreachable upstream, or a failure to read the upstream body therefore leaves
-the browser without upstream CORS headers. If transforming or encoding the
-reply fails after the read, the error retains those headers and the browser
-can read it when the upstream policy permits.
+`Vary` tokens with the codec and contract selector headers. A negotiation
+failure, an unreachable upstream, or a failure to read the upstream body
+therefore leaves the browser without upstream CORS headers. If transforming
+or encoding the reply fails after the read, the error retains those headers
+and the browser can read it when the upstream policy permits.
 
 ## Stability declaration
 
