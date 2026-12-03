@@ -234,6 +234,20 @@ func TestRunDispatchesGenTypes(t *testing.T) {
 	}
 }
 
+func TestRunGenTypesRejectsUnexpectedArgument(t *testing.T) {
+	var errOut bytes.Buffer
+	code := run([]string{
+		"gen-types", "--bundle", t.TempDir(), "--out", t.TempDir(), "--plugin", "go",
+		"extra.proto", "--version", "2024-11",
+	}, &errOut)
+	if code != 2 {
+		t.Fatalf("gen-types with an unexpected argument: exit %d, want 2; stderr: %s", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "extra.proto") {
+		t.Errorf("diagnostic should identify the unexpected argument: %s", errOut.String())
+	}
+}
+
 func TestRepeatedFlagPreservesGeneratorOptions(t *testing.T) {
 	var options repeatedFlag
 	if err := options.Set("paths=source_relative"); err != nil {
