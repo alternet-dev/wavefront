@@ -5,11 +5,8 @@ a `wavefront`-fronted backend. The bundle a consumer holds (the same one the
 proxy loads) is the contract; the consumer derives its message types from it
 and writes a thin HTTP layer in whatever language it ships in.
 
-Every language uses its own `protoc-gen-X` plugin against the same
-`descriptors.binpb`. `wavefront-bundle gen-types` is the language-neutral
-driver: it selects a bundle layer, supplies that layer's source filenames to
-`protoc`, and leaves generated-code semantics to the selected plugin. The HTTP
-layer itself is not generated — a few dozen lines per language, shown below.
+Consumers generate message types with their language's protobuf toolchain and
+supply their own HTTP layer. Both use the same pinned contract version.
 
 ## The bundle is the contract
 
@@ -50,8 +47,8 @@ A single layer's `versions.yaml` entry, abbreviated:
 - contract_version: "2024-11"
   route: /v3/items
   method: POST
-  request_message:  acme.v1.CreateItemRequest
-  response_message: acme.v1.CreateItemResponse
+  request_message:  wavefront.gen.v2024_11.CreateItemRequest
+  response_message: wavefront.gen.v2024_11.CreateItemResponse
 ```
 
 ### Wire envelope
@@ -100,121 +97,103 @@ read `code` for the specific failure type. Full table in
 
 ## Generating message types
 
-The descriptor set is plugin-agnostic. Every protoc-based code generator
-understands a `FileDescriptorSet`, so the same `descriptors.binpb` feeds every
-language. Install `protoc` plus the generator for your language, then run:
+Install `protoc` and select the layer for the version your client sends in
+`X-Api-Contract-Version`. Each command below uses the `2024-11` layer
+created by `wavefront-bundle add`. Its descriptor set contains the source
+named `wavefront/gen/2024_11.proto`. Pass that name as the final argument
+to `protoc`. The compiler reads the source from the descriptor set, so the
+client only needs the bundle.
+
+To find the source names for another layer, decode its descriptor set and
+read the `name` at the start of each `file` entry.
 
 ```bash
-wavefront-bundle gen-types \
-  --bundle ./bundle/core-api \
-  --out ./path/to/generated \
-  --plugin <protoc-generator-suffix> \
-  --opt <generator-option>
+protoc --decode=google.protobuf.FileDescriptorSet google/protobuf/descriptor.proto \
+  < ./bundle/core-api/2024-11/descriptors.binpb
 ```
 
-The command selects the lexically latest contract version by default. Pass
-`--version 2024-11` to pin another layer. `--out` may be missing or an empty
-directory; refusing a non-empty directory prevents stale generated files from
-surviving a regeneration.
-
-`--plugin` is the suffix from protoc's output flag: `es` means `--es_out`,
-`go` means `--go_out`, and so on. Repeat `--opt` to pass multiple
-`--<plugin>_opt` values. For an external plugin outside `PATH`, pass its
-executable with `--plugin-path`.
+List each application source you want to generate as a separate argument.
+The language runtime supplies well-known types such as `google.protobuf.Struct`.
 
 ### TypeScript
 
-Install `protoc-gen-es` (bufbuild's TypeScript plugin):
+Install the generator in the consumer project and put it on the build
+script's search path.
 
 ```bash
 npm install --save-dev @bufbuild/protoc-gen-es
+npm install @bufbuild/protobuf
+export PATH="$PWD/node_modules/.bin:$PATH"
 ```
-
-Generate message types from the bundle's descriptors:
 
 ```bash
-wavefront-bundle gen-types \
-  --bundle ./bundle/core-api \
-  --version 2024-11 \
-  --out ./src/gen \
-  --plugin es \
-  --plugin-path ./node_modules/.bin/protoc-gen-es \
-  --opt target=ts,import_extension=none
+mkdir -p src/gen
+protoc --descriptor_set_in=./bundle/core-api/2024-11/descriptors.binpb \
+  --es_out=./src/gen --es_opt=target=ts,import_extension=none \
+  wavefront/gen/2024_11.proto
 ```
 
-Output: `<package-path>/<file>_pb.ts` under `--es_out`, mirroring the proto
-file layout. Each `_pb.ts` exports both the TypeScript message types and the
-`*Schema` constants the runtime uses to encode/decode. Runtime dependency:
-`@bufbuild/protobuf`.
+`src/gen/wavefront/gen/2024_11_pb.ts` exports the message types and the
+schema constants used by `@bufbuild/protobuf` to encode and decode them.
 
 ### Go
 
-Install the standard Go plugin:
+Install `protoc-gen-go` and put the installed binary on `PATH`. The example
+uses a consumer module named `example.com/myapp`. Set the `M` mapping to
+your module's generated package because `add` emits language-neutral
+descriptors without a `go_package` option.
 
 ```bash
 go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
 ```
 
-Then generate the types. The bundle stays language-neutral and does not embed a
-`go_package` option, so map each descriptor source into the consumer's module.
-`{source}` expands once for every source file in the selected layer:
-
 ```bash
-wavefront-bundle gen-types \
-  --bundle ./bundle/core-api \
-  --version 2024-11 \
-  --out ./gen \
-  --plugin go \
-  --opt paths=source_relative \
-  --opt 'M{source}=example.com/myapp/gen'
+mkdir -p gen
+protoc --descriptor_set_in=./bundle/core-api/2024-11/descriptors.binpb \
+  --go_out=./gen --go_opt=paths=source_relative \
+  --go_opt=Mwavefront/gen/2024_11.proto=example.com/myapp/gen/wavefront/gen \
+  wavefront/gen/2024_11.proto
 ```
 
-The output is the same `*.pb.go` Go developers expect. Runtime dependency:
-`google.golang.org/protobuf`.
+The generated package imports the `google.golang.org/protobuf` runtime.
 
 ### Python
 
+Use protoc's built-in Python generator and install the `protobuf` runtime
+in the consumer environment.
+
 ```bash
-wavefront-bundle gen-types \
-  --bundle ./bundle/core-api \
-  --version 2024-11 \
-  --out ./gen \
-  --plugin python
+mkdir -p gen
+protoc --descriptor_set_in=./bundle/core-api/2024-11/descriptors.binpb \
+  --python_out=./gen \
+  wavefront/gen/2024_11.proto
 ```
 
-Pair the generated `*_pb2.py` with the `protobuf` runtime
-(`pip install protobuf`), or use `betterproto` / `protoplus` if those fit
-the codebase better.
+The module is `gen/wavefront/gen/2024_11_pb2.py`. Its name begins with a
+digit, so the HTTP example loads it with `importlib.import_module`.
 
 ### Rust
 
-Install `protoc-gen-prost` (and `protoc` itself if not already present):
+Install the Prost generator and put `protoc-gen-prost` on `PATH`.
 
 ```bash
 cargo install protoc-gen-prost
 ```
 
-Generate message types from the bundle's descriptors:
-
 ```bash
-wavefront-bundle gen-types \
-  --bundle ./bundle/core-api \
-  --version 2024-11 \
-  --out ./src/generated \
-  --plugin prost
+mkdir -p src/generated
+protoc --descriptor_set_in=./bundle/core-api/2024-11/descriptors.binpb \
+  --prost_out=./src/generated --prost_opt=flat_output_dir \
+  wavefront/gen/2024_11.proto
 ```
 
-Or drive `prost-build` from a `build.rs` to integrate with cargo. Runtime
-dependencies: `prost` for the message types and `reqwest` (or `hyper`) for
-the HTTP client.
+The generated `.rs` file uses the `prost` runtime. The HTTP example includes
+that file in a module under the consumer's `src/` directory.
 
 ### Other languages
 
-Any language with a protoc generator works the same way: use its output-flag
-suffix as `--plugin`. Java (`--plugin java`), C# (`--plugin csharp`), Kotlin,
-and Dart all consume the same descriptor input. Built-in protoc generators do
-not need `--plugin-path`; external `protoc-gen-X` executables must be on `PATH`
-or named explicitly.
+Use the same descriptor set and source arguments with your generator's
+output flag, such as `--java_out` or `--csharp_out`.
 
 ## The HTTP layer
 
@@ -229,7 +208,7 @@ import { create, toBinary, fromBinary } from "@bufbuild/protobuf";
 import {
   CreateItemRequestSchema,
   CreateItemResponseSchema,
-} from "./gen/acme/v1/items_pb";
+} from "./gen/wavefront/gen/2024_11_pb";
 
 const WAVEFRONT_URL = "https://api.example.com";
 const CONTRACT_VERSION = "2024-11";
@@ -281,7 +260,7 @@ import (
 
     "google.golang.org/protobuf/proto"
 
-    itemspb "example.com/myapp/gen/acme/v1"
+    itemspb "example.com/myapp/gen/wavefront/gen"
 )
 
 const (
@@ -328,9 +307,11 @@ func CreateItem(name string) (*itemspb.CreateItemResponse, error) {
 ### Python
 
 ```python
+from importlib import import_module
+
 import requests
 
-from gen.acme.v1 import items_pb2
+items_pb2 = import_module("gen.wavefront.gen.2024_11_pb2")
 
 WAVEFRONT_URL = "https://api.example.com"
 CONTRACT_VERSION = "2024-11"
@@ -362,7 +343,10 @@ def create_item(name: str) -> items_pb2.CreateItemResponse:
 use prost::Message;
 use reqwest::header::{HeaderMap, HeaderValue};
 
-use crate::generated::acme::v1::{CreateItemRequest, CreateItemResponse};
+mod generated {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/generated/wavefront.gen.v2024_11.rs"));
+}
+use generated::{CreateItemRequest, CreateItemResponse};
 
 const WAVEFRONT_URL: &str = "https://api.example.com";
 const CONTRACT_VERSION: &str = "2024-11";
@@ -412,7 +396,7 @@ TypeScript:
 export {
   CreateItemRequestSchema,
   CreateItemResponseSchema,
-} from "../gen/acme/v1/items_pb";
+} from "../gen/wavefront/gen/2024_11_pb";
 
 export const CONTRACT_VERSION = "2024-11";
 ```
