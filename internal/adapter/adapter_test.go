@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"encoding/json"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -279,15 +278,7 @@ func TestEncodeResponseJSONToProtoWithWKT(t *testing.T) {
 	if err := proto.Unmarshal(out, pong); err != nil {
 		t.Fatalf("out not valid protobuf for Pong: %v", err)
 	}
-	if got := pong.Get(pong.Descriptor().Fields().ByName("text")).String(); got != "ok" {
-		t.Errorf("decoded text = %q", got)
-	}
-	atv := pong.Get(pong.Descriptor().Fields().ByName("at")).Message()
-	secs := atv.Get(atv.Descriptor().Fields().ByName("seconds")).Int()
-	want, _ := time.Parse(time.RFC3339, "2026-05-17T00:00:00Z")
-	if secs != want.Unix() {
-		t.Errorf("decoded timestamp seconds = %d, want %d", secs, want.Unix())
-	}
+	checkPongWithTimestamp(t, pong)
 }
 
 func TestEncodeResponseInvalidJSON(t *testing.T) {
@@ -316,8 +307,26 @@ func TestEncodeResponseJSONToJSONWithWKT(t *testing.T) {
 	if err := protojson.Unmarshal(out, pong); err != nil {
 		t.Fatalf("out not valid JSON for Pong: %v (out=%s)", err, out)
 	}
-	if got := pong.Get(pong.Descriptor().Fields().ByName("text")).String(); got != "ok" {
+	checkPongWithTimestamp(t, pong)
+}
+
+func checkPongWithTimestamp(t *testing.T, pong *dynamicpb.Message) {
+	t.Helper()
+	fields := pong.Descriptor().Fields()
+	if got := pong.Get(fields.ByName("text")).String(); got != "ok" {
 		t.Errorf("decoded text = %q", got)
+	}
+	at := fields.ByName("at")
+	if !pong.Has(at) {
+		t.Fatal("decoded Pong is missing its timestamp")
+	}
+	ts := pong.Get(at).Message()
+	seconds := ts.Get(ts.Descriptor().Fields().ByName("seconds")).Int()
+	nanos := ts.Get(ts.Descriptor().Fields().ByName("nanos")).Int()
+	got := time.Unix(seconds, nanos)
+	want := time.Date(2026, time.May, 17, 0, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("decoded timestamp = %s, want %s", got.UTC(), want)
 	}
 }
 
@@ -344,11 +353,21 @@ func TestEncodeErrorJSONTypesDeclaredStatus(t *testing.T) {
 }
 
 func TestUnresolvableBindingIsTypedError(t *testing.T) {
-	a := NewProtoJSON(testResolver{testFiles(t)})
-	_, werr := a.DecodeRequest(tb{method: "POST", route: "/x", req: "acme.v1.Ghost", resp: "acme.v1.Pong"}, []byte{})
-	var we *wireerror.Error
-	if !errors.As(error(werr), &we) {
-		t.Fatalf("want *wireerror.Error, got %v", werr)
+	resolver := testResolver{testFiles(t)}
+	binding := tb{method: "POST", route: "/x", req: "acme.v1.Ghost", resp: "acme.v1.Pong"}
+	for _, tc := range []struct {
+		name string
+		a    Adapter
+		body []byte
+	}{
+		{"protobuf", NewProtoJSON(resolver), nil},
+		{"json", NewJSONJSON(resolver), []byte(`{}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, werr := tc.a.DecodeRequest(binding, tc.body); werr == nil || werr.Code() != "decode_failed" {
+				t.Fatalf("want decode_failed for unknown request message, got %v", werr)
+			}
+		})
 	}
 }
 
@@ -430,18 +449,6 @@ func TestEncodeResponseInvalidJSONForJSONJSON(t *testing.T) {
 	_, _, werr := a.EncodeResponse(tb{method: "POST", route: "/x", req: "acme.v1.Ping", resp: "acme.v1.Pong"}, []byte("definitely not json"))
 	if werr == nil || werr.Code() != "upstream_error" {
 		t.Fatalf("want upstream_error, got %v", werr)
-	}
-}
-
-// TestUnresolvableBindingIsTypedErrorJSONJSON: an unresolvable request_message
-// through the JSON adapter must return a *wireerror.Error — the same typed-
-// error contract that ProtoJSON provides.
-func TestUnresolvableBindingIsTypedErrorJSONJSON(t *testing.T) {
-	a := NewJSONJSON(testResolver{testFiles(t)})
-	_, werr := a.DecodeRequest(tb{method: "POST", route: "/x", req: "acme.v1.Ghost", resp: "acme.v1.Pong"}, []byte{})
-	var we *wireerror.Error
-	if !errors.As(error(werr), &we) {
-		t.Fatalf("want *wireerror.Error, got %v", werr)
 	}
 }
 

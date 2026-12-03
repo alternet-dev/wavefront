@@ -26,18 +26,24 @@ func TestJSONRequestDefaultsToJSONResponse(t *testing.T) {
 		upstreamAccept = r.Header.Get("Accept")
 		upstreamBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Vary", "Origin")
 		_, _ = io.WriteString(w, pongJSON)
 	}))
 	defer upstream.Close()
 
-	s := server.New(baseCfg(upstream.URL))
+	cfg := baseCfg(upstream.URL)
+	cfg.ContractVersionHeader = "X-Client-Version"
+	cfg.ProfileHeader = "X-Client-Profile"
+	cfg.TenantHeader = "X-Client-Tenant"
+	cfg.CohortHeader = "X-Client-Cohort"
+	s := server.New(cfg)
 	s.SetBundle(b)
 	front := httptest.NewServer(s.DataHandler())
 	defer front.Close()
 
 	req, _ := http.NewRequest(http.MethodPost, front.URL+"/v3/echo", strings.NewReader(`{ "n": 7, "text": "ping" }`))
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	req.Header.Set("X-Api-Contract-Version", "2024-11")
+	req.Header.Set(cfg.ContractVersionHeader, "2024-11")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request: %v", err)
@@ -50,11 +56,11 @@ func TestJSONRequestDefaultsToJSONResponse(t *testing.T) {
 	if got := resp.Header.Get("Content-Type"); got != "application/json" {
 		t.Errorf("response Content-Type = %q, want application/json", got)
 	}
-	if got := resp.Header.Values("Vary"); !headerValuesContainToken(got, "Accept") {
-		t.Errorf("Vary = %q, want Accept", got)
-	}
-	if got := resp.Header.Values("Vary"); !headerValuesContainToken(got, "Content-Type") {
-		t.Errorf("Vary = %q, want Content-Type because the request codec is the response fallback", got)
+	vary := resp.Header.Values("Vary")
+	for _, name := range []string{"Origin", "Accept", "Content-Type", cfg.ContractVersionHeader, cfg.ProfileHeader, cfg.TenantHeader, cfg.CohortHeader} {
+		if !headerValuesContainToken(vary, name) {
+			t.Errorf("Vary = %q, missing %s", vary, name)
+		}
 	}
 	if upstreamContentType != "application/json" {
 		t.Errorf("upstream Content-Type = %q, want application/json", upstreamContentType)
@@ -166,6 +172,7 @@ func TestContentNegotiationFailuresPreserveGateOrdering(t *testing.T) {
 		wantCode    string
 	}{
 		{name: "unsupported accept", path: "/v3/echo", contentType: "application/json", accept: "text/plain", wantStatus: 406, wantCode: "not_acceptable"},
+		{name: "explicitly empty accept", path: "/v3/echo", contentType: "application/json", accept: "", wantStatus: 406, wantCode: "not_acceptable"},
 		{name: "content type wins before accept", path: "/v3/echo", contentType: "text/plain", accept: "text/plain", wantStatus: 415, wantCode: "unsupported_media_type"},
 		{name: "route gate wins first", path: "/missing", contentType: "text/plain", accept: "text/plain", wantStatus: 404, wantCode: "unknown_route"},
 	}
