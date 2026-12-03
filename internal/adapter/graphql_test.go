@@ -13,7 +13,7 @@ func TestGraphQLDecodeRequestProducesGraphQLUpstreamCall(t *testing.T) {
 		`  "query": "query Item($id: ID!) { item(id: $id) { id name } }",` + "\n" +
 		`  "operationName": "Item",` + "\n" +
 		`  "variables": {"id": "item-7"},` + "\n" +
-		`  "extensions": {"trace": true}` + "\n" +
+		`  "extensions": {"trace": true, "largeNumber": 1e400}` + "\n" +
 		"}")
 
 	call, werr := a.DecodeRequest(tb{
@@ -67,6 +67,7 @@ func TestGraphQLDecodeRequestRejectsInvalidEnvelope(t *testing.T) {
 		"malformed JSON":          []byte(`{"query":`),
 		"non-object":              []byte(`[{"query":"{ viewer { id } }"}]`),
 		"missing query":           []byte(`{"variables":{}}`),
+		"null query":              []byte(`{"query":null}`),
 		"non-string query":        []byte(`{"query":42}`),
 		"operationName boolean":   []byte(`{"query":"{ viewer { id } }","operationName":true}`),
 		"variables array":         []byte(`{"query":"{ viewer { id } }","variables":[]}`),
@@ -91,7 +92,7 @@ func TestGraphQLDecodeRequestRejectsInvalidEnvelope(t *testing.T) {
 func TestGraphQLEncodeResponsePreservesRequestShapedEnvelope(t *testing.T) {
 	a := NewGraphQL()
 	in := []byte("{\n" +
-		`  "data": {"aliasedItem": {"id": "item-7", "name": "seven"}},` + "\n" +
+		`  "data": {"aliasedItem": {"id": "item-7", "largeNumber": 1e400}},` + "\n" +
 		`  "extensions": {"cost": 2}` + "\n" +
 		"}")
 
@@ -134,11 +135,16 @@ func TestGraphQLEncodeResponseRejectsInvalidEnvelope(t *testing.T) {
 		"errors null":               []byte(`{"errors":null}`),
 		"error not object":          []byte(`{"errors":["bad"]}`),
 		"message missing":           []byte(`{"errors":[{"path":["item"]}]}`),
+		"message null":              []byte(`{"errors":[{"message":null}]}`),
 		"message not text":          []byte(`{"errors":[{"message":42}]}`),
 		"unknown top-level member":  []byte(`{"data":{},"unexpected":true}`),
 		"path object":               []byte(`{"errors":[{"message":"not found","path":{}}]}`),
+		"path null":                 []byte(`{"errors":[{"message":"not found","path":null}]}`),
+		"path null segment":         []byte(`{"errors":[{"message":"not found","path":["item",null]}]}`),
+		"path negative index":       []byte(`{"errors":[{"message":"not found","path":["item",-1]}]}`),
 		"path boolean segment":      []byte(`{"errors":[{"message":"not found","path":[true]}]}`),
 		"locations object":          []byte(`{"errors":[{"message":"not found","locations":{}}]}`),
+		"locations null":            []byte(`{"errors":[{"message":"not found","locations":null}]}`),
 		"location missing column":   []byte(`{"errors":[{"message":"not found","locations":[{"line":2}]}]}`),
 		"location non-integer line": []byte(`{"errors":[{"message":"not found","locations":[{"line":"two","column":4}]}]}`),
 		"extensions array":          []byte(`{"data":{},"extensions":[]}`),
