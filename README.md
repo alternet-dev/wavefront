@@ -128,6 +128,10 @@ bundle/
 `retire` take a version out of service, and `verify` gates the bundle's
 consistency in your CI.
 
+To generate client message types, run `protoc` against a layer's
+`descriptors.binpb`. The [client guide](docs/client.md#generating-message-types)
+shows the commands for TypeScript, Go, Python, and Rust.
+
 To ship a smaller derived artifact while keeping the canonical bundle
 directory available to descriptor tooling, pack it after verification:
 
