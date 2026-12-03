@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -606,6 +607,45 @@ func newDiscResolver(t *testing.T) discResolver {
 			"acme.v1.Env.PetVariant": {prop: "petType", mapping: map[string]string{"cat": "cat", "dog": "dog"}},
 		},
 	}
+}
+
+func TestJSONDiscriminatorAtBackendBoundary(t *testing.T) {
+	a := NewJSONJSON(newDiscResolver(t))
+	const message = "acme.v1.Env.PetVariant"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	flat := map[string]any{"petType": "dog", "woof": "bark"}
+	wrapped := map[string]any{"dog": map[string]any{"woof": "bark"}}
+	assertJSON := func(t *testing.T, body []byte, want map[string]any) {
+		t.Helper()
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("body = %s, want %v (JSON error %v)", body, want, err)
+		}
+	}
+
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(`{"dog":{"woof":"bark"}}`))
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		assertJSON(t, call.Body, flat)
+	})
+	checkReply := func(t *testing.T, body []byte, ct string, werr *wireerror.Error) {
+		t.Helper()
+		if werr != nil || ct != MediaTypeJSON {
+			t.Fatalf("content type = %q, error = %v", ct, werr)
+		}
+		assertJSON(t, body, wrapped)
+	}
+	upstream := []byte(`{"petType":"dog","woof":"bark"}`)
+	t.Run("success", func(t *testing.T) {
+		body, ct, werr := a.EncodeResponse(b, upstream)
+		checkReply(t, body, ct, werr)
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, ct, werr := a.EncodeError(b, 409, upstream)
+		checkReply(t, body, ct, werr)
+	})
 }
 
 // TestEncodeResponseFlattensFlatUpstreamToTypedOneof: the adapter wraps the
