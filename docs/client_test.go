@@ -39,14 +39,7 @@ func TestClientCodegenExamples(t *testing.T) {
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
 			// Run the generation block, leaving installation to the developer.
-			var recipe string
-			for _, block := range strings.Split(string(guide), "```bash\n")[1:] {
-				code, _, _ := strings.Cut(block, "\n```")
-				if strings.Contains(code, "--"+tc.generator+"_out=") {
-					recipe = code
-					break
-				}
-			}
+			recipe := documentedProtoc(string(guide), tc.generator)
 			if recipe == "" {
 				t.Fatalf("missing protoc recipe for %s", tc.lang)
 			}
@@ -76,5 +69,23 @@ func TestClientCodegenExamples(t *testing.T) {
 				t.Errorf("expected a nonempty generated file at %s", tc.output)
 			}
 		})
+	}
+}
+
+func documentedProtoc(guide, generator string) string {
+	for _, block := range strings.Split(guide, "```bash\n")[1:] {
+		code, _, _ := strings.Cut(block, "\n```")
+		if strings.Contains(code, "--"+generator+"_out=") {
+			return code
+		}
+	}
+	return ""
+}
+
+func TestDocumentedProtocIgnoresSetup(t *testing.T) {
+	const guide = "```bash\nmkdir -p gen\nprotoc --python_out=./gen \\\n  items.proto\n```"
+	const want = "protoc --python_out=./gen items.proto"
+	if got := documentedProtoc(guide, "python"); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
