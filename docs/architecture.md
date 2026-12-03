@@ -7,14 +7,15 @@ Implementation shape — package layout and the request path.
 - **bundle** (`internal/bundle/`) — loads + validates the descriptor bundle: a
   directory of immutable per-version layers plus the operator-owned
   `resolution.yaml`. Read-only; loaded once at boot; fail-fast on invalid.
-- **negotiate** (`internal/negotiate/`) — resolves the contract serving a
-  request from its `(URL.Path, Method, X-Api-Contract-Version)` against the
-  loaded bundle; maps to a transform profile or a typed error.
+- **negotiate** (`internal/negotiate/`) — resolves the route binding, request
+  decoder, and response encoder together. The selector carries the path, method,
+  contract version, optional profile/tenant/cohort, and both negotiated media types.
 - **adapter** (`internal/adapter/`) — descriptor-backed codec pairs. Decode
   external protobuf, external JSON, or unary gRPC-framed protobuf to the
   internal JSON value tree, then encode the response. `ProtoJSON` and
-  `JSONJSON` are the HTTP codecs and share the same descriptor-driven
-  conversion; their response representation is selected by `Accept`.
+  `JSONJSON` share descriptor validation and discriminator conversion. Both
+  flatten a mapped oneof for the upstream request and wrap it again when
+  encoding a successful reply or a declared error.
   `GRPCJSON` wraps the same conversion in strict unary gRPC message framing
   and does not participate in `Accept` negotiation — a gRPC request is always
   answered with a gRPC response. The server transport, not the adapter, owns
@@ -27,17 +28,18 @@ Implementation shape — package layout and the request path.
 
 ## Request path
 
-`server` accepts → route gate (path+method) → content negotiation selects
-request/response adapters → `negotiate` resolves the contract on (path, method,
-contract-version, profile, tenant, cohort) → the request adapter decodes →
+`server` accepts → route gate (path+method) → content negotiation normalizes
+`Content-Type` and `Accept` to media types → `negotiate` resolves the binding
+and adapters from the selector → the request adapter decodes →
 `transform` maps request → `server` calls the resolved upstream → `transform`
 maps response → the response adapter encodes → `server` responds. On any
 wavefront-originated failure, the fixed protobuf error type is returned.
 
 ## Concurrency model
 
-One goroutine per request, bounded. No shared mutable routing state beyond the
-loaded bundle, held behind an `atomic.Pointer` and set once at boot.
+Each request takes one resolver snapshot. On reload, the server atomically
+installs a resolver whose adapters use the new bundle’s descriptors and
+discriminator mappings. In-flight requests finish with their original resolver.
 
 ## Memory bounds
 

@@ -239,8 +239,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		span.End()
 	}()
 
-	b := s.bundle.Load()
-	if b == nil {
+	resolver := s.resolver.Load()
+	if resolver == nil {
 		// The data listener accepted the request before the bundle finished
 		// loading (the boot-time race), so there is no upstream to call yet
 		// — this is a readiness condition, not an upstream failure. Issue
@@ -275,7 +275,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// folds into the same 404 (no 405, no `Allow` header) because each
 	// contract names exactly one method and the bundle is the only routing
 	// source of truth.
-	if _, ok := b.LookupRoute(r.URL.Path, r.Method); !ok {
+	if _, ok := resolver.Bundle().LookupRoute(r.URL.Path, r.Method); !ok {
 		fail(wireerror.UnknownRoute("no contract binds "+r.Method+" "+r.URL.Path), "")
 		return
 	}
@@ -302,12 +302,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// Set these before either codec selection so both the 415 and 406 alternatives
 	// are covered; later upstream Vary values are appended.
 	addVary(w.Header(), headerAccept, headerContentType)
-	requestCodec, ok := s.codecs.requestAdapter(r.Header.Get(headerContentType), hasRequestBody(r))
+	requestCodec, ok := resolver.RequestCodec(r.Header.Get(headerContentType), hasRequestBody(r))
 	if !ok {
 		fail(wireerror.UnsupportedMediaType("request Content-Type must be "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
 		return
 	}
-	responseCodec, ok := s.codecs.responseAdapter(r.Header.Values(headerAccept), requestCodec)
+	responseCodec, ok := resolver.ResponseCodec(r.Header.Values(headerAccept), requestCodec)
 	if !ok {
 		fail(wireerror.NotAcceptable("request Accept does not permit "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
 		return
@@ -342,19 +342,17 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Full (path, method, version) negotiation. The route gate above has
-	// confirmed (path, method) matches SOME contract in the bundle; this
-	// call adds the version filter, picking the one contract whose
-	// (route, method, contract_version) matches all three. For a
-	// multi-route bundle this is the only correct dispatch — Contract(v)
-	// alone would return the first contract for that version in load
-	// order, hiding the per-route binding. For a single-route bundle the
-	// degenerate case (one contract per version) reduces to the same
-	// behaviour with no special-casing.
-	c, werr := negotiate.Resolve(b, r.URL.Path, r.Method, r.Header.Get(s.cfg.ContractVersionHeader), bundle.Selectors{
-		Profile: strings.TrimSpace(r.Header.Get(s.cfg.ProfileHeader)),
-		Tenant:  strings.TrimSpace(r.Header.Get(s.cfg.TenantHeader)),
-		Cohort:  strings.TrimSpace(r.Header.Get(s.cfg.CohortHeader)),
+	resolved, werr := resolver.Resolve(negotiate.Selector{
+		Path:          r.URL.Path,
+		Method:        r.Method,
+		Version:       r.Header.Get(s.cfg.ContractVersionHeader),
+		RequestCodec:  requestCodec,
+		ResponseCodec: responseCodec,
+		Attributes: bundle.Selectors{
+			Profile: strings.TrimSpace(r.Header.Get(s.cfg.ProfileHeader)),
+			Tenant:  strings.TrimSpace(r.Header.Get(s.cfg.TenantHeader)),
+			Cohort:  strings.TrimSpace(r.Header.Get(s.cfg.CohortHeader)),
+		},
 	})
 	if werr != nil {
 		fail(werr, "")
@@ -362,12 +360,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	// Negotiation resolved a real version: from here on, both the metric
 	// label and the response header carry the same bundle-known value.
+	c := resolved.Contract
 	version = c.ContractVersion()
 	responseVersion = version
 	route = c.Route()
 	resolutionKind = describeResolution(c)
 
-	call, werr := requestCodec.DecodeRequest(c, body)
+	call, werr := resolved.Decoder.DecodeRequest(c, body)
 	if werr != nil {
 		fail(werr, "")
 		return
@@ -499,13 +498,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			out, ct, eerr := responseCodec.EncodeError(c, uresp.StatusCode, upBody)
+			out, ct, eerr := resolved.Encoder.EncodeError(c, uresp.StatusCode, upBody)
 			if eerr != nil {
 				fail(eerr, "")
 				return
 			}
 			if ct == "" {
-				ct = responseCodec.MediaType()
+				ct = responseCodec
 			}
 			w.Header().Set(headerContentType, ct)
 			w.Header().Set(headerContractVersion, version)
@@ -539,7 +538,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	out, ct, werr := responseCodec.EncodeResponse(c, upBody)
+	out, ct, werr := resolved.Encoder.EncodeResponse(c, upBody)
 	if werr != nil {
 		fail(werr, "")
 		return
