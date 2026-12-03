@@ -31,19 +31,32 @@ func TestClientCodegenExamples(t *testing.T) {
 	if err := os.WriteFile(source, []byte(spec), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ lang, generator, output string }{
-		{"TypeScript", "es", "src/gen/wavefront/gen/2024_11_pb.ts"},
-		{"Go", "go", "gen/wavefront/gen/2024_11.pb.go"},
-		{"Python", "python", "gen/wavefront/gen/2024_11_pb2.py"},
-		{"Rust", "prost", "src/generated/wavefront.gen.v2024_11.rs"},
+	const protoFile = "wavefront/gen/2024_11.proto"
+	for _, tc := range []struct {
+		lang, generator, outDir, generatedFile string
+		options                                []string
+	}{
+		{"TypeScript", "es", "src/gen", "wavefront/gen/2024_11_pb.ts", []string{"--es_opt=target=ts,import_extension=none"}},
+		{"Go", "go", "gen", "wavefront/gen/2024_11.pb.go", []string{
+			"--go_opt=paths=source_relative",
+			"--go_opt=M" + protoFile + "=example.com/myapp/gen/wavefront/gen",
+		}},
+		{"Python", "python", "gen", "wavefront/gen/2024_11_pb2.py", nil},
+		{"Rust", "prost", "src/generated", "wavefront.gen.v2024_11.rs", []string{"--prost_opt=flat_output_dir"}},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
-			// Run the generation block, leaving installation to the developer.
-			recipe := documentedProtoc(string(guide), tc.generator)
-			if recipe == "" {
-				t.Fatalf("missing protoc recipe for %s", tc.lang)
+			// Compare the guide as text. Only test-owned arguments reach protoc.
+			args := []string{
+				"--descriptor_set_in=./bundle/core-api/2024-11/descriptors.binpb",
+				"--" + tc.generator + "_out=./" + tc.outDir,
 			}
-			tools := []string{"bash", "protoc"}
+			args = append(args, tc.options...)
+			args = append(args, protoFile)
+			want := "protoc " + strings.Join(args, " ")
+			if got := documentedProtoc(string(guide), tc.generator); got != want {
+				t.Fatalf("documented command for %s:\n got %q\nwant %q", tc.lang, got, want)
+			}
+			tools := []string{"protoc"}
 			if tc.generator != "python" {
 				tools = append(tools, "protoc-gen-"+tc.generator)
 			}
@@ -56,17 +69,22 @@ func TestClientCodegenExamples(t *testing.T) {
 			if err := bundlegen.Add(source, filepath.Join(dir, "bundle", "core-api"), false); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command("bash", "-eu", "-c", recipe)
+			outDir := filepath.Join(dir, tc.outDir)
+			if err := os.MkdirAll(outDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("protoc", args...)
 			cmd.Dir = dir
 			if output, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("generate %s types: %v\n%s", tc.lang, err, output)
 			}
-			generated, err := os.Stat(filepath.Join(dir, tc.output))
+			outputPath := filepath.Join(outDir, tc.generatedFile)
+			generated, err := os.Stat(outputPath)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !generated.Mode().IsRegular() || generated.Size() == 0 {
-				t.Errorf("expected a nonempty generated file at %s", tc.output)
+				t.Errorf("expected a nonempty generated file at %s", outputPath)
 			}
 		})
 	}
@@ -74,9 +92,15 @@ func TestClientCodegenExamples(t *testing.T) {
 
 func documentedProtoc(guide, generator string) string {
 	for _, block := range strings.Split(guide, "```bash\n")[1:] {
-		code, _, _ := strings.Cut(block, "\n```")
-		if strings.Contains(code, "--"+generator+"_out=") {
-			return code
+		code, _, closed := strings.Cut(block, "\n```")
+		if !closed {
+			continue
+		}
+		for line := range strings.SplitSeq(strings.ReplaceAll(code, "\\\n", ""), "\n") {
+			command := strings.Join(strings.Fields(line), " ")
+			if strings.HasPrefix(command, "protoc ") && strings.Contains(command, " --"+generator+"_out=") {
+				return command
+			}
 		}
 	}
 	return ""
