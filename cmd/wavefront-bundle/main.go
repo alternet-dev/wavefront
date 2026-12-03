@@ -84,6 +84,10 @@ func runGenTypes(args []string, errOut, stdout io.Writer) int {
 		}
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(errOut, "wavefront-bundle gen-types: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
 	if *bundleDir == "" || *outDir == "" || *plugin == "" {
 		fmt.Fprintln(errOut, "usage: wavefront-bundle gen-types --bundle <dir> --out <dir> --plugin <name> [--version <id>] [--plugin-path <file>] [--opt <value> ...]")
 		return 2
