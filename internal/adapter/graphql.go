@@ -22,7 +22,7 @@ const (
 // every request targets POST /graphql and the upstream response already has
 // the shape selected by the GraphQL document.
 //
-// Extra request parameters belong in the extensions object. Document syntax
+// Unrecognized request properties pass through unchanged. Document syntax
 // and schema validation belong to the upstream GraphQL server.
 // This adapter validates only the HTTP request and response envelope so broken
 // JSON is reported through wavefront's typed error path.
@@ -83,8 +83,6 @@ func validateGraphQLRequest(in []byte) error {
 			if err := validateNullableObject(raw); err != nil {
 				return fmt.Errorf("%s must be an object or null", name)
 			}
-		default:
-			return fmt.Errorf("%q is not a permitted request parameter", name)
 		}
 	}
 	return nil
@@ -207,7 +205,10 @@ func validateErrorPath(in []byte) error {
 	if err := json.Unmarshal(in, &path); err != nil || path == nil {
 		return errors.New("each errors entry path must be an array")
 	}
-	for _, segment := range path {
+	if len(path) == 0 || !isJSONString(path[0]) {
+		return errors.New("each errors entry path must start with a response field name")
+	}
+	for _, segment := range path[1:] {
 		if isJSONString(segment) {
 			continue
 		}
