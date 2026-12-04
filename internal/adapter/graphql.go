@@ -22,7 +22,8 @@ const (
 // every request targets POST /graphql and the upstream response already has
 // the shape selected by the GraphQL document.
 //
-// Document syntax and schema validation belong to the upstream GraphQL server.
+// Extra request parameters belong in the extensions object. Document syntax
+// and schema validation belong to the upstream GraphQL server.
 // This adapter validates only the HTTP request and response envelope so broken
 // JSON is reported through wavefront's typed error path.
 type GraphQL struct{}
@@ -65,21 +66,25 @@ func validateGraphQLRequest(in []byte) error {
 		return err
 	}
 
-	queryRaw, ok := obj["query"]
-	if !ok {
+	if _, ok := obj["query"]; !ok {
 		return errors.New("query is required")
 	}
-	if !isJSONString(queryRaw) {
-		return errors.New("query must be a string")
-	}
-	if raw, ok := obj["operationName"]; ok && !isJSONNull(raw) && !isJSONString(raw) {
-		return errors.New("operationName must be a string or null")
-	}
-	for _, name := range []string{"variables", "extensions"} {
-		if raw, ok := obj[name]; ok {
+	for name, raw := range obj {
+		switch name {
+		case "query":
+			if !isJSONString(raw) {
+				return errors.New("query must be a string")
+			}
+		case "operationName":
+			if !isJSONNull(raw) && !isJSONString(raw) {
+				return errors.New("operationName must be a string or null")
+			}
+		case "variables", "extensions":
 			if err := validateNullableObject(raw); err != nil {
 				return fmt.Errorf("%s must be an object or null", name)
 			}
+		default:
+			return fmt.Errorf("%q is not a permitted request parameter", name)
 		}
 	}
 	return nil
@@ -105,8 +110,7 @@ func validateGraphQLResponse(in []byte) error {
 		return errors.New("errors is required when data is null")
 	}
 	if hasData && !isJSONNull(dataRaw) {
-		var data map[string]json.RawMessage
-		if err := json.Unmarshal(dataRaw, &data); err != nil || data == nil {
+		if _, err := decodeJSONObject(dataRaw); err != nil {
 			return errors.New("data must be an object or null")
 		}
 	}
@@ -128,8 +132,7 @@ func validateGraphQLResponse(in []byte) error {
 				return errors.New("each errors entry message must be a string")
 			}
 			if extensionsRaw, ok := errorObject["extensions"]; ok {
-				var extensions map[string]json.RawMessage
-				if err := json.Unmarshal(extensionsRaw, &extensions); err != nil || extensions == nil {
+				if _, err := decodeJSONObject(extensionsRaw); err != nil {
 					return errors.New("each errors entry extensions must be an object")
 				}
 			}
@@ -146,8 +149,7 @@ func validateGraphQLResponse(in []byte) error {
 		}
 	}
 	if extensionsRaw, ok := obj["extensions"]; ok {
-		var extensions map[string]json.RawMessage
-		if err := json.Unmarshal(extensionsRaw, &extensions); err != nil || extensions == nil {
+		if _, err := decodeJSONObject(extensionsRaw); err != nil {
 			return errors.New("extensions must be an object")
 		}
 	}
@@ -270,11 +272,8 @@ func validateNullableObject(in []byte) error {
 	if isJSONNull(in) {
 		return nil
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(in, &obj); err != nil || obj == nil {
-		return errors.New("not an object")
-	}
-	return nil
+	_, err := decodeJSONObject(in)
+	return err
 }
 
 func isJSONNull(in []byte) bool {
