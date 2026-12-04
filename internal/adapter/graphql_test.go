@@ -1,24 +1,21 @@
 package adapter
 
-import (
-	"bytes"
-	"testing"
-)
+import "testing"
 
 var _ Adapter = (*GraphQL)(nil)
 
 func TestGraphQLDecodeRequestProducesGraphQLUpstreamCall(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte("{\n" +
+	const want = "{\n" +
 		`  "query": "query Item($id: ID!) { item(id: $id) { id name } }",` + "\n" +
 		`  "operationName": "Item",` + "\n" +
 		`  "variables": {"id": "item-7"},` + "\n" +
 		`  "extensions": {"trace": true, "largeNumber": 1e400}` + "\n" +
-		"}")
+		"}"
 
 	call, werr := a.DecodeRequest(tb{
 		method: "GET", route: "/ignored", req: "acme.v1.Ping", resp: "acme.v1.Pong",
-	}, in)
+	}, []byte(want))
 	if werr != nil {
 		t.Fatalf("DecodeRequest: %v", werr)
 	}
@@ -31,34 +28,52 @@ func TestGraphQLDecodeRequestProducesGraphQLUpstreamCall(t *testing.T) {
 	if call.ContentType != "application/json" {
 		t.Errorf("ContentType = %q, want application/json", call.ContentType)
 	}
-	if !bytes.Equal(call.Body, in) {
-		t.Errorf("body changed:\n got: %s\nwant: %s", call.Body, in)
+	if string(call.Body) != want {
+		t.Errorf("body changed:\n got: %s\nwant: %s", call.Body, want)
 	}
 }
 
 func TestGraphQLDecodeRequestAcceptsNullableOptionalParameters(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte(`{"query":"{ viewer { id } }","operationName":null,"variables":null,"extensions":null}`)
+	const want = `{"query":"{ viewer { id } }","operationName":null,"variables":null,"extensions":null}`
 
-	call, werr := a.DecodeRequest(tb{}, in)
+	call, werr := a.DecodeRequest(tb{}, []byte(want))
 	if werr != nil {
 		t.Fatalf("DecodeRequest: %v", werr)
 	}
-	if !bytes.Equal(call.Body, in) {
-		t.Errorf("body changed: got %s, want %s", call.Body, in)
+	if string(call.Body) != want {
+		t.Errorf("body changed: got %s, want %s", call.Body, want)
 	}
 }
 
 func TestGraphQLDecodeRequestLeavesDocumentValidationUpstream(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte(`{"query":""}`)
+	const want = `{"query":""}`
 
-	call, werr := a.DecodeRequest(tb{}, in)
+	call, werr := a.DecodeRequest(tb{}, []byte(want))
 	if werr != nil {
 		t.Fatalf("DecodeRequest: %v", werr)
 	}
-	if !bytes.Equal(call.Body, in) {
-		t.Errorf("body changed: got %s, want %s", call.Body, in)
+	if string(call.Body) != want {
+		t.Errorf("body changed: got %s, want %s", call.Body, want)
+	}
+}
+
+func TestGraphQLDecodeRequestIgnoresUnknownParameters(t *testing.T) {
+	a := NewGraphQL()
+	for name, want := range map[string]string{
+		"unknown parameter":   `{"query":"{ viewer { id } }","trace":true}`,
+		"case-sensitive name": `{"query":"{ viewer { id } }","Variables":42}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			call, werr := a.DecodeRequest(tb{}, []byte(want))
+			if werr != nil {
+				t.Fatalf("DecodeRequest: %v", werr)
+			}
+			if string(call.Body) != want {
+				t.Errorf("body changed: got %s, want %s", call.Body, want)
+			}
+		})
 	}
 }
 
@@ -72,8 +87,7 @@ func TestGraphQLDecodeRequestRejectsInvalidEnvelope(t *testing.T) {
 		"operationName boolean":   []byte(`{"query":"{ viewer { id } }","operationName":true}`),
 		"variables array":         []byte(`{"query":"{ viewer { id } }","variables":[]}`),
 		"extensions array":        []byte(`{"query":"{ viewer { id } }","extensions":[]}`),
-		"unknown parameter":       []byte(`{"query":"{ viewer { id } }","trace":true}`),
-		"misnamed parameter":      []byte(`{"query":"{ viewer { id } }","Variables":{}}`),
+		"misnamed query":          []byte(`{"Query":"{ viewer { id } }"}`),
 		"duplicate member":        []byte(`{"query":"{ viewer { id } }","query":"{ item { id } }"}`),
 		"nested duplicate member": []byte(`{"query":"{ viewer { id } }","variables":{"id":"1","id":"2"}}`),
 		"malformed UTF-8":         {0x7b, 0x22, 0x71, 0x75, 0x65, 0x72, 0x79, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d},
@@ -93,36 +107,36 @@ func TestGraphQLDecodeRequestRejectsInvalidEnvelope(t *testing.T) {
 
 func TestGraphQLEncodeResponsePreservesRequestShapedEnvelope(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte("{\n" +
+	const want = "{\n" +
 		`  "data": {"aliasedItem": {"id": "item-7", "largeNumber": 1e400}},` + "\n" +
 		`  "extensions": {"cost": 2}` + "\n" +
-		"}")
+		"}"
 
-	out, ct, werr := a.EncodeResponse(tb{resp: "acme.v1.Pong"}, in)
+	out, ct, werr := a.EncodeResponse(tb{resp: "acme.v1.Pong"}, []byte(want))
 	if werr != nil {
 		t.Fatalf("EncodeResponse: %v", werr)
 	}
 	if ct != "application/graphql-response+json" {
 		t.Errorf("contentType = %q, want application/graphql-response+json", ct)
 	}
-	if !bytes.Equal(out, in) {
-		t.Errorf("response changed:\n got: %s\nwant: %s", out, in)
+	if string(out) != want {
+		t.Errorf("response changed:\n got: %s\nwant: %s", out, want)
 	}
 }
 
 func TestGraphQLEncodeResponseAcceptsErrorEnvelope(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte(`{"data":null,"errors":[{"message":"not found","locations":[{"line":2,"column":4}],"path":["item",0],"extensions":{"code":"NOT_FOUND"}}]}`)
+	const want = `{"data":null,"errors":[{"message":"not found","locations":[{"line":1,"column":1},{"line":2,"column":4}],"path":["item",0],"extensions":{"code":"NOT_FOUND"}}]}`
 
-	out, ct, werr := a.EncodeResponse(tb{}, in)
+	out, ct, werr := a.EncodeResponse(tb{}, []byte(want))
 	if werr != nil {
 		t.Fatalf("EncodeResponse: %v", werr)
 	}
 	if ct != "application/graphql-response+json" {
 		t.Errorf("contentType = %q, want application/graphql-response+json", ct)
 	}
-	if !bytes.Equal(out, in) {
-		t.Errorf("response changed: got %s, want %s", out, in)
+	if string(out) != want {
+		t.Errorf("response changed: got %s, want %s", out, want)
 	}
 }
 
@@ -142,12 +156,16 @@ func TestGraphQLEncodeResponseRejectsInvalidEnvelope(t *testing.T) {
 		"unknown top-level member":  []byte(`{"data":{},"unexpected":true}`),
 		"path object":               []byte(`{"errors":[{"message":"not found","path":{}}]}`),
 		"path null":                 []byte(`{"errors":[{"message":"not found","path":null}]}`),
+		"path empty":                []byte(`{"errors":[{"message":"not found","path":[]}]}`),
+		"path starts with index":    []byte(`{"errors":[{"message":"not found","path":[0]}]}`),
 		"path null segment":         []byte(`{"errors":[{"message":"not found","path":["item",null]}]}`),
 		"path negative index":       []byte(`{"errors":[{"message":"not found","path":["item",-1]}]}`),
 		"path boolean segment":      []byte(`{"errors":[{"message":"not found","path":[true]}]}`),
 		"locations object":          []byte(`{"errors":[{"message":"not found","locations":{}}]}`),
 		"locations null":            []byte(`{"errors":[{"message":"not found","locations":null}]}`),
 		"location missing column":   []byte(`{"errors":[{"message":"not found","locations":[{"line":2}]}]}`),
+		"location zero line":        []byte(`{"errors":[{"message":"not found","locations":[{"line":0,"column":1}]}]}`),
+		"location zero column":      []byte(`{"errors":[{"message":"not found","locations":[{"line":1,"column":0}]}]}`),
 		"location non-integer line": []byte(`{"errors":[{"message":"not found","locations":[{"line":"two","column":4}]}]}`),
 		"extensions array":          []byte(`{"data":{},"extensions":[]}`),
 		"extensions null":           []byte(`{"data":{},"extensions":null}`),
@@ -180,17 +198,17 @@ func TestGraphQLEncodeResponseRejectsInvalidErrorExtensions(t *testing.T) {
 
 func TestGraphQLEncodeErrorUsesGraphQLEnvelope(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte(`{"errors":[{"message":"rate limited"}]}`)
+	const want = `{"errors":[{"message":"rate limited"}]}`
 
-	out, ct, werr := a.EncodeError(tb{}, 429, in)
+	out, ct, werr := a.EncodeError(tb{}, 429, []byte(want))
 	if werr != nil {
 		t.Fatalf("EncodeError: %v", werr)
 	}
 	if ct != "application/graphql-response+json" {
 		t.Errorf("contentType = %q, want application/graphql-response+json", ct)
 	}
-	if !bytes.Equal(out, in) {
-		t.Errorf("response changed: got %s, want %s", out, in)
+	if string(out) != want {
+		t.Errorf("response changed: got %s, want %s", out, want)
 	}
 }
 
@@ -215,30 +233,30 @@ func TestGraphQLEncodeErrorRejectsInvalidEnvelope(t *testing.T) {
 func TestGraphQLEncodeResponseAcceptsPartialResult(t *testing.T) {
 	a := NewGraphQL()
 	// GraphQL spec allows data and errors together for partial results.
-	in := []byte(`{"data":{"item":{"id":"1"}},"errors":[{"message":"fetch warning","path":["item","extra"]}]}`)
+	const want = `{"data":{"item":{"id":"1"}},"errors":[{"message":"fetch warning","path":["item","extra"]}]}`
 
-	out, ct, werr := a.EncodeResponse(tb{}, in)
+	out, ct, werr := a.EncodeResponse(tb{}, []byte(want))
 	if werr != nil {
 		t.Fatalf("EncodeResponse: %v", werr)
 	}
 	if ct != "application/graphql-response+json" {
 		t.Errorf("contentType = %q, want application/graphql-response+json", ct)
 	}
-	if !bytes.Equal(out, in) {
-		t.Errorf("response changed: got %s, want %s", out, in)
+	if string(out) != want {
+		t.Errorf("response changed: got %s, want %s", out, want)
 	}
 }
 
 func TestGraphQLDecodeRequestAcceptsEmptyObjectParameters(t *testing.T) {
 	a := NewGraphQL()
 	// Empty objects are valid for variables and extensions per the spec.
-	in := []byte(`{"query":"{ viewer { id } }","variables":{},"extensions":{}}`)
+	const want = `{"query":"{ viewer { id } }","variables":{},"extensions":{}}`
 
-	call, werr := a.DecodeRequest(tb{}, in)
+	call, werr := a.DecodeRequest(tb{}, []byte(want))
 	if werr != nil {
 		t.Fatalf("DecodeRequest: %v", werr)
 	}
-	if !bytes.Equal(call.Body, in) {
-		t.Errorf("body changed: got %s, want %s", call.Body, in)
+	if string(call.Body) != want {
+		t.Errorf("body changed: got %s, want %s", call.Body, want)
 	}
 }
