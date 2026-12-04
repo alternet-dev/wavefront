@@ -72,6 +72,8 @@ func TestGraphQLDecodeRequestRejectsInvalidEnvelope(t *testing.T) {
 		"operationName boolean":   []byte(`{"query":"{ viewer { id } }","operationName":true}`),
 		"variables array":         []byte(`{"query":"{ viewer { id } }","variables":[]}`),
 		"extensions array":        []byte(`{"query":"{ viewer { id } }","extensions":[]}`),
+		"unknown parameter":       []byte(`{"query":"{ viewer { id } }","trace":true}`),
+		"misnamed parameter":      []byte(`{"query":"{ viewer { id } }","Variables":{}}`),
 		"duplicate member":        []byte(`{"query":"{ viewer { id } }","query":"{ item { id } }"}`),
 		"nested duplicate member": []byte(`{"query":"{ viewer { id } }","variables":{"id":"1","id":"2"}}`),
 		"malformed UTF-8":         {0x7b, 0x22, 0x71, 0x75, 0x65, 0x72, 0x79, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d},
