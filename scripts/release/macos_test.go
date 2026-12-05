@@ -20,7 +20,7 @@ func TestUploadMacOSRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const tag = "v0.8.0-rc.1"
+	const tag = "v2.0@rc1"
 	const stage = "wavefront-bundle-" + tag + "-aarch64-apple-darwin"
 	const archive = stage + ".tar.gz"
 
@@ -29,6 +29,7 @@ func TestUploadMacOSRelease(t *testing.T) {
 	remote := filepath.Join(workingDir, "remote.git")
 	bin := filepath.Join(workingDir, "bin")
 	downloads := filepath.Join(workingDir, "downloads")
+	dispatch := filepath.Join(workingDir, "dispatch")
 	for _, dir := range []string{repo, remote, bin, downloads, filepath.Join(repo, "cmd", "wavefront-bundle")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -59,6 +60,16 @@ func TestUploadMacOSRelease(t *testing.T) {
 	writeReleaseFixture(t, filepath.Join(bin, "uname"), "#!/bin/sh\nprintf 'Darwin\\n'\n", 0o755)
 	writeReleaseFixture(t, filepath.Join(bin, "gh"), `#!/bin/bash
 set -eu
+if [[ $1 == api ]]; then
+  [[ $# == 8 && $2 == repos/alternet-dev/wavefront/dispatches ]]
+  [[ $3 == -f && $4 == event_type=macos-release-uploaded ]]
+  [[ $5 == -f && $6 == "client_payload[tag]=$RELEASE_TEST_TAG" ]]
+  [[ $7 == -f && $8 == "client_payload[commit]=$RELEASE_TEST_COMMIT" ]]
+  [[ -f "$RELEASE_TEST_DOWNLOADS/$RELEASE_TEST_ARCHIVE" ]]
+  [[ -f "$RELEASE_TEST_DOWNLOADS/$RELEASE_TEST_ARCHIVE.sha256" ]]
+  touch "$RELEASE_TEST_DISPATCH"
+  exit 0
+fi
 [[ $# == 7 && $1 == release && $2 == upload && $3 == "$RELEASE_TEST_TAG" ]]
 [[ $6 == --repo && $7 == alternet-dev/wavefront ]]
 if [[ ${RELEASE_TEST_PARTIAL_UPLOAD:-} == 1 ]]; then
@@ -71,6 +82,8 @@ cp "$4" "$5" "$RELEASE_TEST_DOWNLOADS/"
 	t.Setenv("TMPDIR", workingDir)
 	t.Setenv("RELEASE_TEST_TAG", tag)
 	t.Setenv("RELEASE_TEST_DOWNLOADS", downloads)
+	t.Setenv("RELEASE_TEST_ARCHIVE", archive)
+	t.Setenv("RELEASE_TEST_DISPATCH", dispatch)
 
 	assertRefused := func(want string) {
 		t.Helper()
@@ -106,8 +119,18 @@ cp "$4" "$5" "$RELEASE_TEST_DOWNLOADS/"
 	assertRefused("pushed tag points to")
 	runReleaseCommand(t, repo, "git", "fetch", "--quiet", "--force", remote, "tag", tag)
 	runReleaseCommand(t, repo, "git", "switch", "--quiet", "--detach", tag)
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = repo
+	commit, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RELEASE_TEST_COMMIT", strings.TrimSpace(string(commit)))
 
 	runReleaseCommand(t, repo, "bash", script, tag)
+	if err := os.Remove(dispatch); err != nil {
+		t.Fatalf("expected a tap notification after both uploads: %v", err)
+	}
 	runReleaseCommand(t, downloads, "shasum", "-a", "256", "-c", archive+".sha256")
 	runReleaseCommand(t, downloads, "tar", "-xzf", archive)
 	for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE"} {
@@ -126,13 +149,16 @@ cp "$4" "$5" "$RELEASE_TEST_DOWNLOADS/"
 
 	// A partial upload must leave the matching local files available for retry.
 	t.Setenv("RELEASE_TEST_PARTIAL_UPLOAD", "1")
-	cmd := exec.Command("bash", script, tag)
+	cmd = exec.Command("bash", script, tag)
 	cmd.Dir = repo
 	out, err := cmd.CombinedOutput()
 	const recoveryMessage = "Upload failed. Release files are in "
 	_, recoveryDir, found := strings.Cut(strings.TrimSpace(string(out)), recoveryMessage)
 	if err == nil || !found {
 		t.Fatalf("expected the script to report its recovery directory, got %v\n%s", err, out)
+	}
+	if _, err := os.Stat(dispatch); !os.IsNotExist(err) {
+		t.Fatalf("expected no tap notification after a partial upload, got %v", err)
 	}
 	runReleaseCommand(t, recoveryDir, "shasum", "-a", "256", "-c", archive+".sha256")
 }
