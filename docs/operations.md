@@ -161,17 +161,12 @@ bash scripts/release/upload-macos.sh "$tag"
 
 The script checks that `HEAD` matches the pushed tag and the checkout is clean.
 It builds `wavefront-bundle` for `darwin/arm64`, then uploads the tarball and
-its `.sha256` file to the existing release. If the upload fails, the script
-prints the directory containing both files. Use `gh release upload` with the
-files that are still missing from the release.
+its `.sha256` file to the existing release.
 
-Once both assets are visible, dispatch the Release workflow on the same tag
-to update the Homebrew tap. The tap job reads checksums for all three binaries
-from the release.
-
-```bash
-gh workflow run release.yml --ref "$tag" --repo alternet-dev/wavefront
-```
+The script signals GitHub after both macOS files upload successfully. The
+Linux tap job checks that the tag's image manifest and GitHub release jobs
+succeeded, then reads the three CLI checksums and publishes the Homebrew
+formula.
 
 Download the two macOS files into the same empty directory and check the
 archive before extracting it:
@@ -181,6 +176,18 @@ archive="wavefront-bundle-${tag}-aarch64-apple-darwin.tar.gz"
 gh release download "$tag" --repo alternet-dev/wavefront \
   --pattern "$archive" --pattern "$archive.sha256"
 shasum -a 256 -c "$archive.sha256"
+```
+
+If the upload fails, the script prints the directory containing both files.
+Use `gh release upload` with the files still missing from the release. If you
+complete the upload manually or the automatic notification fails, retry the
+notification from the checkout at the release tag after both files are visible.
+
+```bash
+gh api repos/alternet-dev/wavefront/dispatches \
+  -f event_type=macos-release-uploaded \
+  -f "client_payload[tag]=$tag" \
+  -f "client_payload[commit]=$(git rev-parse HEAD)"
 ```
 
 ## Failure modes

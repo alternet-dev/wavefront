@@ -7,7 +7,9 @@ fail() {
 }
 
 tag="${1:-}"
-if [[ $# != 1 || ! "$tag" =~ ^v[0-9A-Za-z._+-]+$ ]]; then
+ref="refs/tags/$tag"
+# Match the hosted v* filter, whose wildcard excludes slashes.
+if [[ $# != 1 || "$tag" != v* || "$tag" == */* ]] || ! git check-ref-format "$ref"; then
   fail "Usage: bash scripts/release/upload-macos.sh <release-tag> (for example, v0.8.0)"
 fi
 [[ "$(uname -s)" == Darwin ]] || fail "Run this script on the maintainer's Mac."
@@ -17,7 +19,6 @@ cd "$(git rev-parse --show-toplevel)"
 status=$(git status --porcelain --untracked-files=all)
 [[ -z "$status" ]] || fail "The working tree is dirty. Use a clean checkout."
 
-ref="refs/tags/$tag"
 commit=$(git rev-parse --verify --quiet "$ref^{commit}") || fail "Fetch the tag $tag first."
 [[ "$(git rev-parse HEAD)" == "$commit" ]] || fail "HEAD does not match $tag. Check out the tag first."
 
@@ -46,4 +47,11 @@ shasum -a 256 "$archive" > "$archive.sha256"
 if ! gh release upload "$tag" "$archive" "$archive.sha256" --repo "$repo"; then
   trap - EXIT
   fail "Upload failed. Release files are in $work_dir"
+fi
+
+if ! gh api "repos/$repo/dispatches" \
+  -f event_type=macos-release-uploaded \
+  -f "client_payload[tag]=$tag" \
+  -f "client_payload[commit]=$commit"; then
+  fail "The macOS files were uploaded. The Homebrew notification failed. See docs/operations.md to retry it."
 fi

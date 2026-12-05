@@ -55,15 +55,17 @@ set -eu
 [[ $# == 2 && $1 == rev-parse && $2 == HEAD ]]
 printf '%s\n' "$CHECKOUT_COMMIT"
 `, 0o755)
-	writeReleaseFixture(t, filepath.Join(bin, "gh"), `#!/bin/bash
+	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
 set -eu
-case "$1 $2" in
-  'run list')
-    [[ " $* " == *" --workflow release.yml --event push --branch $TAG --commit $COMMIT "* ]]
-    if [[ -n "$RELEASE_JOBS" ]]; then printf '123\n'; fi ;;
-  'run view')
-    [[ $3 == 123 ]]
-    printf '{"status":"completed","jobs":%s}\n' "$RELEASE_JOBS" ;;
+case "$*" in
+  *"/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$TAG --data-urlencode head_sha=$COMMIT --data-urlencode per_page=1")
+    if [[ -n "$RELEASE_JOBS" ]]; then
+      printf '{"workflow_runs":[{"id":123,"status":"completed"}]}\n'
+    else
+      printf '{"workflow_runs":[]}\n'
+    fi ;;
+  *"/runs/123/jobs")
+    printf '{"jobs":%s}\n' "$RELEASE_JOBS" ;;
   *) exit 1 ;;
 esac
 `, 0o755)
