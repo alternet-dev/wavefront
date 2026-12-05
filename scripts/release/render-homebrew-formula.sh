@@ -34,10 +34,8 @@ fetch_sha() {
   curl --fail --silent --show-error --location "$url" | awk '{print $1}'
 }
 
-# Intel-Mac (x86_64-apple-darwin) is intentionally not built — see the
-# matrix comment in .github/workflows/release.yml. Intel-Mac users on
-# Homebrew will get a "no available formula" message; they can use the
-# x86_64-unknown-linux-gnu binary via Rosetta or build from source.
+# The maintainer uploads the Apple Silicon asset from a Mac. Intel Mac users
+# can build the CLI from source.
 SHA_DARWIN_ARM=$(fetch_sha aarch64-apple-darwin)
 SHA_LINUX_X86=$(fetch_sha x86_64-unknown-linux-gnu)
 SHA_LINUX_ARM=$(fetch_sha aarch64-unknown-linux-gnu)

@@ -142,6 +142,47 @@ request.
 | Non-zero `wavefront_stdlib_boundary_total` with a `408`, `417`, or `431` label | clients hitting `net/http`'s boundary (408 slow header / 417 bad `Expect` / 431 oversized headers) before the wavefront handler runs | tune `WAVEFRONT_READ_HEADER_TIMEOUT_MS` or check client behavior; wavefront returns the matching wire-error envelope |
 | Non-zero `wavefront_stdlib_boundary_total` with an `unknown` label or a non-matching status label | a pre-handler connection closed without producing one of the three intercepted statuses (e.g., abrupt client disconnect mid-read or net/http wrote a non-intercepted status) | investigate client behavior; no wire-error envelope was sent for these cases |
 
+## Publishing a release
+
+Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
+and publishes the two Linux CLI tarballs and the multi-architecture container
+image. Wait until the tag's GitHub release is visible before uploading the
+Apple Silicon macOS CLI from the maintainer's Mac.
+
+Use a clean checkout and the Go version in `go.mod`. Authenticate `gh` with
+access to publish release assets for `alternet-dev/wavefront`, then run:
+
+```bash
+tag=v0.8.0 # Replace with the release tag.
+git fetch origin tag "$tag"
+git switch --detach "$tag"
+bash scripts/release/upload-macos.sh "$tag"
+```
+
+The script checks that `HEAD` matches the pushed tag and the checkout is clean.
+It builds `wavefront-bundle` for `darwin/arm64`, then uploads the tarball and
+its `.sha256` file to the existing release. If the upload fails, the script
+prints the directory containing both files. Use `gh release upload` with the
+files that are still missing from the release.
+
+Once both assets are visible, dispatch the Release workflow on the same tag
+to update the Homebrew tap. The tap job reads checksums for all three binaries
+from the release.
+
+```bash
+gh workflow run release.yml --ref "$tag" --repo alternet-dev/wavefront
+```
+
+Download the two macOS files into the same empty directory and check the
+archive before extracting it:
+
+```bash
+archive="wavefront-bundle-${tag}-aarch64-apple-darwin.tar.gz"
+gh release download "$tag" --repo alternet-dev/wavefront \
+  --pattern "$archive" --pattern "$archive.sha256"
+shasum -a 256 -c "$archive.sha256"
+```
+
 ## Failure modes
 
 `wavefront`-originated failures map to typed errors per the
