@@ -214,7 +214,9 @@ jobs:
       !cancelled() && (github.event_name == 'repository_dispatch' ||
       (needs.manifest.result == 'success' && needs.gh-release.result == 'success'))
     runs-on: ubuntu-latest
-    concurrency: update-tap-${{ github.event_name == 'push' && github.ref_name || github.event.client_payload.tag }}
+    concurrency:
+      group: update-wavefront-bundle-formula
+      queue: max
     env:
       TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.client_payload.tag }}
       REPO: ${{ github.repository }}
@@ -310,8 +312,29 @@ jobs:
           git clone --depth 1 \
             "https://x-access-token:${GH_TOKEN}@github.com/alternet-dev/homebrew-tap.git" \
             tap
+          formula=tap/Formula/wavefront-bundle.rb
+          if [[ -f "$formula" ]]; then
+            published_tag=$(awk -F '"' -v prefix="https://github.com/$REPO/releases/download/" '
+              $1 ~ /^[[:space:]]*url[[:space:]]+$/ && index($2, prefix) == 1 {
+                split(substr($2, length(prefix) + 1), path, "/")
+                print path[1]
+              }
+            ' "$formula" | sort -u)
+            if [[ "$published_tag" != v* || "$published_tag" == *$'\n'* ]]; then
+              echo "Could not identify one published tag in $formula." >&2
+              exit 1
+            fi
+            # Version sort treats ~ as preceding the final release at the same version.
+            candidate_version=${TAG/-/\~}
+            published_version=${published_tag/-/\~}
+            latest_version=$(printf '%s\n' "$candidate_version" "$published_version" | LC_ALL=C sort -V | tail -n 1)
+            if [[ "$candidate_version" != "$latest_version" ]]; then
+              echo "The tap already publishes $published_tag. Skipping $TAG."
+              exit 0
+            fi
+          fi
           mkdir -p tap/Formula
-          cp rendered/wavefront-bundle.rb tap/Formula/wavefront-bundle.rb
+          cp rendered/wavefront-bundle.rb "$formula"
           cd tap
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"

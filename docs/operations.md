@@ -168,6 +168,9 @@ Linux tap job checks for both macOS files after the hosted release finishes
 and again when it receives the upload notification. Once both files are
 available and the tag's image manifest and GitHub release jobs have succeeded,
 the tap job reads the three CLI checksums and publishes the Homebrew formula.
+Tap updates run one at a time. A late upload for an older version leaves the
+published formula at the newer version. The final release sorts after its
+prereleases at the same version.
 
 Download the two macOS files into the same empty directory and check the
 archive before extracting it:
@@ -178,6 +181,10 @@ gh release download "$tag" --repo alternet-dev/wavefront \
   --pattern "$archive" --pattern "$archive.sha256"
 shasum -a 256 -c "$archive.sha256"
 ```
+
+For a Linux CLI download, put both files in `dist/` and run
+`shasum -a 256 -c "dist/$archive.sha256"` from the parent directory, with
+`archive` set to the Linux tarball's name.
 
 If the upload fails, the script prints the directory containing both files.
 Use `gh release upload` with the files still missing from the release. If you

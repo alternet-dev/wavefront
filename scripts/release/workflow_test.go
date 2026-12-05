@@ -16,9 +16,10 @@ type releaseWorkflow struct {
 		RepositoryDispatch struct{ Types []string } `yaml:"repository_dispatch"`
 	}
 	Jobs map[string]struct {
-		If    string
-		Needs yaml.Node
-		Steps []struct{ Name, Run, If string }
+		If          string
+		Needs       yaml.Node
+		Concurrency yaml.Node
+		Steps       []struct{ Name, Run, If string }
 	}
 }
 
@@ -160,6 +161,97 @@ printf '{"assets":%s}\n' "$RELEASE_ASSETS"
 	}
 }
 
+func TestTapPublicationKeepsNewestVersion(t *testing.T) {
+	tap := readReleaseWorkflow(t).Jobs["update-tap"]
+	t.Run("shared queue", func(t *testing.T) {
+		var queue struct{ Group, Queue string }
+		if err := tap.Concurrency.Decode(&queue); err != nil {
+			t.Fatalf("expected one tap publication queue for every tag: %v", err)
+		}
+		if queue.Group == "" || strings.Contains(queue.Group, "${{") || queue.Queue != "max" {
+			t.Fatalf("expected one tap publication queue for every tag, got %+v", queue)
+		}
+	})
+
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is required to run the tap publication step")
+	}
+	var publish string
+	for _, step := range tap.Steps {
+		if step.Name == "Publish formula to homebrew-tap" {
+			publish = step.Run
+		}
+	}
+	if publish == "" {
+		t.Fatal("expected the workflow to publish the tap formula")
+	}
+
+	bin := t.TempDir()
+	writeReleaseFixture(t, filepath.Join(bin, "git"), `#!/bin/bash
+set -eu
+case "$1" in
+  clone)
+    if [[ -f installed-formula ]]; then
+      mkdir -p tap/Formula
+      cp installed-formula tap/Formula/wavefront-bundle.rb
+    else
+      mkdir tap
+    fi ;;
+  config|add|commit) ;;
+  diff) exit 1 ;;
+  symbolic-ref) echo main ;;
+  push) cp Formula/wavefront-bundle.rb ../published-formula ;;
+  *) exit 1 ;;
+esac
+`, 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_TOKEN", "fixture")
+	t.Setenv("APP_SLUG", "fixture")
+	t.Setenv("BOT_USER_ID", "123")
+	const repo = "alternet-dev/wavefront"
+	t.Setenv("REPO", repo)
+	formula := func(tag string) string {
+		return `      url "https://github.com/` + repo + `/releases/download/` + tag +
+			`/wavefront-bundle-` + tag + `-aarch64-apple-darwin.tar.gz"` + "\n"
+	}
+
+	for _, test := range []struct {
+		name, installed, candidate string
+		push                       bool
+	}{
+		{name: "first publication", candidate: "v0.9.0", push: true},
+		{name: "newer version", installed: "v0.9.0", candidate: "v0.10.0", push: true},
+		{name: "older upload arrived late", installed: "v0.10.0", candidate: "v0.9.0"},
+		{name: "late prerelease", installed: "v0.10.0", candidate: "v0.10.0-rc.2"},
+		{name: "final follows prerelease", installed: "v0.10.0-rc.2", candidate: "v0.10.0", push: true},
+		{name: "later prerelease", installed: "v0.10.0-rc.2", candidate: "v0.10.0-rc.10", push: true},
+		{name: "same tag can refresh checksums", installed: "v0.10.0", candidate: "v0.10.0", push: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rendered := filepath.Join(dir, "rendered")
+			if err := os.Mkdir(rendered, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if test.installed != "" {
+				line := formula(test.installed)
+				writeReleaseFixture(t, filepath.Join(dir, "installed-formula"), line+line, 0o644)
+			}
+			candidate := formula(test.candidate)
+			writeReleaseFixture(t, filepath.Join(rendered, "wavefront-bundle.rb"), candidate, 0o644)
+			t.Setenv("TAG", test.candidate)
+			runReleaseCommand(t, dir, "bash", "-c", publish)
+			got, err := os.ReadFile(filepath.Join(dir, "published-formula"))
+			if test.push && (err != nil || string(got) != candidate) {
+				t.Fatalf("expected the candidate formula to publish, got %q (%v)", got, err)
+			}
+			if !test.push && !os.IsNotExist(err) {
+				t.Fatalf("expected the installed %s formula to stay published, got %q (%v)", test.installed, got, err)
+			}
+		})
+	}
+}
+
 func TestPackageLinuxRelease(t *testing.T) {
 	for _, tool := range []string{"bash", "go", "shasum", "tar"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -190,21 +282,25 @@ func TestPackageLinuxRelease(t *testing.T) {
 	runReleaseCommand(t, repo, "bash", "-c", packageStep)
 
 	clean := t.TempDir()
+	dist := filepath.Join(clean, "dist")
+	if err := os.Mkdir(dist, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{archive, archive + ".sha256"} {
 		data, err := os.ReadFile(filepath.Join(repo, "dist", name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeReleaseFixture(t, filepath.Join(clean, name), string(data), 0o644)
+		writeReleaseFixture(t, filepath.Join(dist, name), string(data), 0o644)
 	}
-	runReleaseCommand(t, clean, "shasum", "-a", "256", "-c", archive+".sha256")
-	runReleaseCommand(t, clean, "tar", "-xzf", archive)
+	runReleaseCommand(t, clean, "shasum", "-a", "256", "-c", "dist/"+archive+".sha256")
+	runReleaseCommand(t, dist, "tar", "-xzf", archive)
 	for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE"} {
-		if _, err := os.Stat(filepath.Join(clean, stage, file)); err != nil {
+		if _, err := os.Stat(filepath.Join(dist, stage, file)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	binary, err := elf.Open(filepath.Join(clean, stage, "wavefront-bundle"))
+	binary, err := elf.Open(filepath.Join(dist, stage, "wavefront-bundle"))
 	if err != nil {
 		t.Fatal(err)
 	}
