@@ -232,6 +232,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          tag_push_run=$GITHUB_RUN_NUMBER
           if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
             checkout_commit=$(git rev-parse HEAD)
             if [[ "$checkout_commit" != "$COMMIT" ]]; then
@@ -247,6 +248,7 @@ jobs:
               echo "No tag-push release run for $TAG at $COMMIT." >&2
               exit 1
             fi
+            tag_push_run=$(jq -r '.workflow_runs[0].run_number // empty' <<< "$runs")
 
             jobs=$(curl -fsS "$api/runs/$run_id/jobs")
             if ! jq -e '(["manifest", "gh-release"] - [.jobs[] | select(.conclusion == "success") | .name]) == []' <<< "$jobs" >/dev/null; then
@@ -264,7 +266,11 @@ jobs:
           if jq -e --arg archive "$archive" '
             ([$archive, ($archive + ".sha256")] - [.assets[] | select(.state == "uploaded") | .name]) == []
           ' <<< "$release" >/dev/null; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+            if [[ ! "$tag_push_run" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Could not identify the tag-push run number for $TAG." >&2
+              exit 1
+            fi
+            printf 'publish=true\ntag_push_run=%s\n' "$tag_push_run" >> "$GITHUB_OUTPUT"
           else
             echo "Waiting for both macOS release assets."
           fi
@@ -307,41 +313,25 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
+          TAG_PUSH_RUN: ${{ steps.ready.outputs.tag_push_run }}
         run: |
           set -euo pipefail
-          git clone --depth 1 \
-            "https://x-access-token:${GH_TOKEN}@github.com/alternet-dev/homebrew-tap.git" \
-            tap
-          formula=tap/Formula/wavefront-bundle.rb
-          if [[ -f "$formula" ]]; then
-            published_tag=$(awk -F '"' -v prefix="https://github.com/$REPO/releases/download/" '
-              $1 ~ /^[[:space:]]*url[[:space:]]+$/ && index($2, prefix) == 1 {
-                split(substr($2, length(prefix) + 1), path, "/")
-                print path[1]
-              }
-            ' "$formula" | sort -u)
-            if [[ "$published_tag" != v* || "$published_tag" == *$'\n'* ]]; then
-              echo "Could not identify one published tag in $formula." >&2
-              exit 1
-            fi
-            # Version sort treats ~ as preceding the final release at the same version.
-            candidate_version=${TAG/-/\~}
-            published_version=${published_tag/-/\~}
-            latest_version=$(printf '%s\n' "$candidate_version" "$published_version" | LC_ALL=C sort -V | tail -n 1)
-            if [[ "$candidate_version" != "$latest_version" ]]; then
-              echo "The tap already publishes $published_tag. Skipping $TAG."
-              exit 0
-            fi
-          fi
-          mkdir -p tap/Formula
-          cp rendered/wavefront-bundle.rb "$formula"
+          git_auth=(-c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')
+          git "${git_auth[@]}" clone https://github.com/alternet-dev/homebrew-tap.git tap
           cd tap
+          formula=Formula/wavefront-bundle.rb
+          # Both triggers use the run number of the original tag push.
+          published_run=$(git log -1 --format='%(trailers:key=Wavefront-Release-Run,valueonly)' -- "$formula")
+          if [[ "$published_run" =~ ^[1-9][0-9]*$ ]] && (( TAG_PUSH_RUN < published_run )); then
+            echo "The tap already published release run $published_run. Skipping $TAG from run $TAG_PUSH_RUN."
+            exit 0
+          fi
+          mkdir -p Formula
+          cp ../rendered/wavefront-bundle.rb "$formula"
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git add Formula/wavefront-bundle.rb
+          git add "$formula"
           git diff --staged --quiet && echo "no formula change" && exit 0
-          git commit -m "wavefront-bundle ${TAG}"
+          git commit -m "wavefront-bundle ${TAG}" -m "Wavefront-Release-Run: ${TAG_PUSH_RUN}"
           BRANCH="$(git symbolic-ref --short HEAD)"
-          git push \
-            "https://x-access-token:${GH_TOKEN}@github.com/alternet-dev/homebrew-tap.git" \
-            HEAD:"${BRANCH}"
+          git "${git_auth[@]}" push origin HEAD:"${BRANCH}"
