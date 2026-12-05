@@ -30,20 +30,12 @@ func TestUploadMacOSRelease(t *testing.T) {
 	bin := filepath.Join(workingDir, "bin")
 	downloads := filepath.Join(workingDir, "downloads")
 	dispatch := filepath.Join(workingDir, "dispatch")
-	for _, dir := range []string{repo, remote, bin, downloads, filepath.Join(repo, "cmd", "wavefront-bundle")} {
+	for _, dir := range []string{remote, bin, downloads} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for name, body := range map[string]string{
-		"README.md":                    "release notes\n",
-		"LICENSE-MIT":                  "MIT\n",
-		"LICENSE-APACHE":               "Apache\n",
-		"go.mod":                       "module example.com/wavefront\n\ngo 1.25.0\n",
-		"cmd/wavefront-bundle/main.go": "package main\n\nfunc main() {}\n",
-	} {
-		writeReleaseFixture(t, filepath.Join(repo, name), body, 0o644)
-	}
+	writeCLISource(t, repo)
 
 	runReleaseCommand(t, remote, "git", "init", "--quiet", "--bare", "--template=")
 	runReleaseCommand(t, repo, "git", "init", "--quiet", "--template=")
@@ -161,6 +153,29 @@ cp "$4" "$5" "$RELEASE_TEST_DOWNLOADS/"
 		t.Fatalf("expected no tap notification after a partial upload, got %v", err)
 	}
 	runReleaseCommand(t, recoveryDir, "shasum", "-a", "256", "-c", archive+".sha256")
+}
+
+func writeCLISource(t *testing.T, repo string) {
+	t.Helper()
+	for _, dir := range []string{"cmd/wavefront-bundle", "scripts/release"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range map[string]string{
+		"README.md":                    "release notes\n",
+		"LICENSE-MIT":                  "MIT\n",
+		"LICENSE-APACHE":               "Apache\n",
+		"go.mod":                       "module example.com/wavefront\n\ngo 1.25.0\n",
+		"cmd/wavefront-bundle/main.go": "package main\n\nfunc main() {}\n",
+	} {
+		writeReleaseFixture(t, filepath.Join(repo, name), body, 0o644)
+	}
+	data, err := os.ReadFile("package-cli.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeReleaseFixture(t, filepath.Join(repo, "scripts", "release", "package-cli.sh"), string(data), 0o644)
 }
 
 func runReleaseCommand(t *testing.T, dir string, name string, args ...string) {

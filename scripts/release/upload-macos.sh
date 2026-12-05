@@ -33,18 +33,10 @@ fi
 
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/wavefront-release.XXXXXXXX")
 trap 'rm -r -- "$work_dir"' EXIT
-stage="wavefront-bundle-$tag-aarch64-apple-darwin"
-archive="$stage.tar.gz"
-mkdir "$work_dir/$stage"
-
-GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GOWORK=off \
-  go build -ldflags='-s -w' -trimpath -o "$work_dir/$stage/wavefront-bundle" ./cmd/wavefront-bundle
-cp LICENSE-MIT LICENSE-APACHE README.md "$work_dir/$stage/"
+GOOS=darwin GOARCH=arm64 bash scripts/release/package-cli.sh "$tag" aarch64-apple-darwin "$work_dir"
 
 cd "$work_dir"
-COPYFILE_DISABLE=1 tar -czf "$archive" "$stage"
-shasum -a 256 "$archive" > "$archive.sha256"
-if ! gh release upload "$tag" "$archive" "$archive.sha256" --repo "$repo"; then
+if ! gh release upload "$tag" ./*.tar.gz ./*.sha256 --repo "$repo"; then
   trap - EXIT
   fail "Upload failed. Release files are in $work_dir"
 fi

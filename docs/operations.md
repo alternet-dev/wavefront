@@ -164,9 +164,10 @@ It builds `wavefront-bundle` for `darwin/arm64`, then uploads the tarball and
 its `.sha256` file to the existing release.
 
 The script signals GitHub after both macOS files upload successfully. The
-Linux tap job checks that the tag's image manifest and GitHub release jobs
-succeeded, then reads the three CLI checksums and publishes the Homebrew
-formula.
+Linux tap job checks for both macOS files after the hosted release finishes
+and again when it receives the upload notification. Once both files are
+available and the tag's image manifest and GitHub release jobs have succeeded,
+the tap job reads the three CLI checksums and publishes the Homebrew formula.
 
 Download the two macOS files into the same empty directory and check the
 archive before extracting it:

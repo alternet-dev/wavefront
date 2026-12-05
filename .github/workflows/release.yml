@@ -135,28 +135,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build release binary
+      - name: Build and package CLI
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
-        run: |
-          set -euo pipefail
-          go build -ldflags='-s -w' -trimpath -o wavefront-bundle ./cmd/wavefront-bundle
-          file wavefront-bundle || true
-
-      - name: Package tarball
-        env:
           REF_NAME: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          STAGE="wavefront-bundle-${REF_NAME}-${TARGET}"
-          mkdir -p "dist/${STAGE}"
-          cp wavefront-bundle "dist/${STAGE}/"
-          cp LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          shasum -a 256 "dist/${STAGE}.tar.gz" | tee "dist/${STAGE}.tar.gz.sha256"
+        run: bash scripts/release/package-cli.sh "$REF_NAME" "$TARGET" dist
 
       - uses: actions/upload-artifact@v7
         with:
@@ -221,53 +206,69 @@ jobs:
             /tmp/binaries/*.tar.gz \
             /tmp/binaries/*.sha256
 
-  # The maintainer's uploader signals this job after both macOS assets land.
+  # Check when either prerequisite arrives. The tag-push run handles uploads
+  # that finish early, and the maintainer's notification handles late uploads.
   update-tap:
-    if: github.event_name == 'repository_dispatch'
+    needs: [manifest, gh-release]
+    if: >-
+      !cancelled() && (github.event_name == 'repository_dispatch' ||
+      (needs.manifest.result == 'success' && needs.gh-release.result == 'success'))
     runs-on: ubuntu-latest
-    concurrency: update-tap-${{ github.event.client_payload.tag }}
+    concurrency: update-tap-${{ github.event_name == 'push' && github.ref_name || github.event.client_payload.tag }}
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.client_payload.tag }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ github.event.client_payload.tag }}
+          ref: ${{ github.event_name == 'repository_dispatch' && format('refs/tags/{0}', env.TAG) || '' }}
 
-      - name: Verify hosted release
-        timeout-minutes: 2
+      - name: Check tap prerequisites
+        id: ready
         env:
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.event.client_payload.tag }}
           COMMIT: ${{ github.event.client_payload.commit }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          checkout_commit=$(git rev-parse HEAD)
-          if [[ "$checkout_commit" != "$COMMIT" ]]; then
-            echo "Tag commit changed since the macOS upload." >&2
-            exit 1
-          fi
-          api="https://api.github.com/repos/$REPO/actions"
-          runs=$(curl -fsS --get "$api/workflows/release.yml/runs" \
-            --data-urlencode event=push --data-urlencode "branch=$TAG" \
-            --data-urlencode "head_sha=$COMMIT" --data-urlencode per_page=1)
-          run_id=$(jq -r '.workflow_runs[0].id // empty' <<< "$runs")
-          if [[ -z "$run_id" ]]; then
-            echo "No tag-push release run for $TAG at $COMMIT." >&2
-            exit 1
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            checkout_commit=$(git rev-parse HEAD)
+            if [[ "$checkout_commit" != "$COMMIT" ]]; then
+              echo "Tag commit changed since the macOS upload." >&2
+              exit 1
+            fi
+            api="https://api.github.com/repos/$REPO/actions"
+            runs=$(curl -fsS --get "$api/workflows/release.yml/runs" \
+              --data-urlencode event=push --data-urlencode "branch=$TAG" \
+              --data-urlencode "head_sha=$COMMIT" --data-urlencode per_page=1)
+            run_id=$(jq -r '.workflow_runs[0].id // empty' <<< "$runs")
+            if [[ -z "$run_id" ]]; then
+              echo "No tag-push release run for $TAG at $COMMIT." >&2
+              exit 1
+            fi
+
+            jobs=$(curl -fsS "$api/runs/$run_id/jobs")
+            if ! jq -e '(["manifest", "gh-release"] - [.jobs[] | select(.conclusion == "success") | .name]) == []' <<< "$jobs" >/dev/null; then
+              if [[ "$(jq -r '.workflow_runs[0].status' <<< "$runs")" == completed ]]; then
+                echo "Both manifest and gh-release must succeed in release run $run_id." >&2
+                exit 1
+              fi
+              echo "The hosted release will check for the macOS assets after its jobs succeed."
+              exit 0
+            fi
           fi
 
-          # An upload can finish just before the original run records completion.
-          echo "Checking manifest and gh-release in release run $run_id."
-          status=$(jq -r '.workflow_runs[0].status' <<< "$runs")
-          while [[ "$status" != completed ]]; do
-            sleep 5
-            status=$(curl -fsS "$api/runs/$run_id" | jq -r .status)
-          done
-          jobs=$(curl -fsS "$api/runs/$run_id/jobs")
-          if ! jq -e '(["manifest", "gh-release"] - [.jobs[] | select(.conclusion == "success") | .name]) == []' <<< "$jobs" >/dev/null; then
-            echo "Both manifest and gh-release must succeed in release run $run_id." >&2
-            exit 1
+          archive="wavefront-bundle-$TAG-aarch64-apple-darwin.tar.gz"
+          release=$(gh release view "$TAG" --repo "$REPO" --json assets)
+          if jq -e --arg archive "$archive" '
+            ([$archive, ($archive + ".sha256")] - [.assets[] | select(.state == "uploaded") | .name]) == []
+          ' <<< "$release" >/dev/null; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Waiting for both macOS release assets."
           fi
 
       - name: Mint tap-write token
+        if: steps.ready.outputs.publish == 'true'
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
@@ -277,6 +278,7 @@ jobs:
           repositories: homebrew-tap
 
       - name: Resolve App bot user id
+        if: steps.ready.outputs.publish == 'true'
         id: bot
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -287,24 +289,22 @@ jobs:
           echo "user-id=${user_id}" >> "$GITHUB_OUTPUT"
 
       - name: Render formula from release artifacts
-        env:
-          REF_NAME: ${{ github.event.client_payload.tag }}
-          REPO: ${{ github.repository }}
+        if: steps.ready.outputs.publish == 'true'
         run: |
           set -euo pipefail
           mkdir -p rendered
           bash scripts/release/render-homebrew-formula.sh \
-            "$REF_NAME" "$REPO" \
+            "$TAG" "$REPO" \
             > rendered/wavefront-bundle.rb
           echo "--- rendered formula ---"
           cat rendered/wavefront-bundle.rb
 
       - name: Publish formula to homebrew-tap
+        if: steps.ready.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
-          TAG: ${{ github.event.client_payload.tag }}
         run: |
           set -euo pipefail
           git clone --depth 1 \
