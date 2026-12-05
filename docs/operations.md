@@ -171,8 +171,11 @@ the tap job reads the three CLI checksums and publishes the Homebrew formula.
 Tap updates run one at a time. The tap records the original tag-push workflow
 run with each formula update. The job checks the highest run number recorded
 in the formula's Git history, including when a maintainer has since edited the
-formula. An upload from an earlier run cannot overwrite it. A maintenance
-release pushed later can update the tap even if its version number is lower.
+formula. For an older formula without a recorded run, the job uses its
+release URLs to look up the original tag-push run. The job stops before
+editing the tap if it cannot identify that run. Only a later tag-push run
+can update the formula, including for a maintenance release with a lower
+version number. A notification retry leaves the published formula in place.
 
 Download the two macOS files into the same empty directory and check the
 archive before extracting it:

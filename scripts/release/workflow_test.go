@@ -182,8 +182,10 @@ func TestTapPublicationFollowsTagPushOrder(t *testing.T) {
 		}
 	})
 
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash is required to run the tap publication step")
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required to run the tap publication step", tool)
+		}
 	}
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -207,6 +209,12 @@ exec "$REAL_GIT" \
   -c "url.$TAP_FIXTURE.insteadOf=https://x-access-token:${GH_TOKEN}@github.com/alternet-dev/homebrew-tap.git" \
   "$@"
 `, 0o755)
+	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
+set -eu
+[[ -n "$LEGACY_RUNS" ]]
+[[ "$*" == "--get https://api.github.com/repos/$REPO/actions/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$INSTALLED_TAG --data-urlencode per_page=1" ]]
+printf '%s\n' "$LEGACY_RUNS"
+`, 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("REAL_GIT", realGit)
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
@@ -222,14 +230,24 @@ exec "$REAL_GIT" \
 
 	for _, test := range []struct {
 		name, installed, candidate, installedRun, candidateRun string
+		legacyRuns, wantError                                  string
 		maintainerEdit, push                                   bool
 	}{
 		{name: "first publication", candidate: "v0.9.0", candidateRun: "17", push: true},
-		{name: "existing formula without a recorded run", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17", push: true},
+		{name: "older upload cannot replace the legacy formula", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
+			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`},
+		{name: "later maintenance release can replace the legacy formula", installed: "v0.10.0@rc1", candidate: "v0.9.1", candidateRun: "19",
+			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`, push: true},
+		{name: "retry preserves legacy formula edits", installed: "v0.10.0", candidate: "v0.10.0", candidateRun: "18",
+			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`, maintainerEdit: true},
+		{name: "missing legacy run leaves the tap unchanged", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
+			legacyRuns: `{"total_count":0,"workflow_runs":[]}`, wantError: "Could not identify a single tag-push release run"},
+		{name: "ambiguous legacy run leaves the tap unchanged", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
+			legacyRuns: `{"total_count":2,"workflow_runs":[{"run_number":16}]}`, wantError: "Could not identify a single tag-push release run"},
 		{name: "maintenance tag pushed later", installed: "v0.10.0", installedRun: "17", candidate: "v0.9.1", candidateRun: "18", push: true},
 		{name: "first upload from an earlier tag push arrived late", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17"},
 		{name: "maintainer edit preserves the stale upload guard", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
-		{name: "same tag can refresh checksums", installed: "v0.10.0", installedRun: "17", candidate: "v0.10.0", candidateRun: "17", push: true},
+		{name: "retry preserves maintainer edits", installed: "v0.10.0", installedRun: "17", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			remote := t.TempDir()
@@ -271,7 +289,17 @@ exec "$REAL_GIT" \
 			writeReleaseFixture(t, filepath.Join(rendered, "wavefront-bundle.rb"), candidate, 0o644)
 			t.Setenv("TAG", test.candidate)
 			t.Setenv("TAG_PUSH_RUN", test.candidateRun)
-			runReleaseCommand(t, dir, "bash", "-c", publish)
+			t.Setenv("INSTALLED_TAG", test.installed)
+			t.Setenv("LEGACY_RUNS", test.legacyRuns)
+			cmd := exec.Command("bash", "-c", publish)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Errorf("publish formula failed: %v\n%s", err, out)
+			case test.wantError != "" && (err == nil || !strings.Contains(string(out), test.wantError)):
+				t.Errorf("expected publication to fail with %q, got %v\n%s", test.wantError, err, out)
+			}
 			want := candidate
 			if !test.push {
 				want = installed
@@ -289,7 +317,7 @@ exec "$REAL_GIT" \
 			} else {
 				head, err := exec.Command(realGit, "-C", remote, "rev-parse", "HEAD").Output()
 				if err != nil || string(head) != string(headBefore) {
-					t.Errorf("expected the stale upload to leave tap HEAD at %s, got %s (%v)", headBefore, head, err)
+					t.Errorf("expected publication to leave tap HEAD at %s, got %s (%v)", headBefore, head, err)
 				}
 			}
 			remoteURL, err := exec.Command(realGit, "-C", filepath.Join(dir, "tap"), "config", "--local", "--get", "remote.origin.url").Output()

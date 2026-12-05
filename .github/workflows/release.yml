@@ -328,7 +328,28 @@ jobs:
               published_run=$run
             fi
           done <<< "$release_runs"
-          if (( TAG_PUSH_RUN < published_run )); then
+          if (( published_run == 0 )) && [[ -f "$formula" ]]; then
+            # Older formula updates have no trailer. Recover their order from the release URL.
+            published_tag=$(awk -F '"' -v prefix="https://github.com/$REPO/releases/download/" '
+              $1 ~ /^[[:space:]]*url[[:space:]]+$/ && index($2, prefix) == 1 {
+                split(substr($2, length(prefix) + 1), path, "/")
+                print path[1]
+              }
+            ' "$formula" | sort -u)
+            if [[ "$published_tag" != v* || "$published_tag" == */* ]] ||
+              ! git check-ref-format "refs/tags/$published_tag"; then
+              echo "Could not identify a single release tag in $formula." >&2
+              exit 1
+            fi
+            if ! published_run=$(curl -fsS --get "https://api.github.com/repos/$REPO/actions/workflows/release.yml/runs" \
+              --data-urlencode event=push --data-urlencode "branch=$published_tag" \
+              --data-urlencode per_page=1 | jq -er 'select(.total_count == 1) | .workflow_runs[0].run_number') ||
+              [[ ! "$published_run" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Could not identify a single tag-push release run for the installed formula ($published_tag)." >&2
+              exit 1
+            fi
+          fi
+          if (( TAG_PUSH_RUN <= published_run )); then
             echo "The tap already published release run $published_run. Skipping $TAG from run $TAG_PUSH_RUN."
             exit 0
           fi
