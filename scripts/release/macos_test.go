@@ -52,6 +52,16 @@ func TestUploadMacOSRelease(t *testing.T) {
 	writeReleaseFixture(t, filepath.Join(bin, "uname"), "#!/bin/sh\nprintf 'Darwin\\n'\n", 0o755)
 	writeReleaseFixture(t, filepath.Join(bin, "gh"), `#!/bin/bash
 set -eu
+if [[ $1 == release && $2 == view ]]; then
+  [[ $# == 9 && $3 == "$RELEASE_TEST_TAG" && $4 == --repo && $5 == alternet-dev/wavefront ]]
+  [[ $6 == --json && $7 == assets && $8 == --jq ]]
+  for asset in "$RELEASE_TEST_ARCHIVE" "$RELEASE_TEST_ARCHIVE.sha256"; do
+    if [[ -f "$RELEASE_TEST_DOWNLOADS/$asset" ]]; then
+      printf '%s\n' "$asset"
+    fi
+  done
+  exit 0
+fi
 if [[ $1 == api ]]; then
   [[ $# == 8 && $2 == repos/alternet-dev/wavefront/dispatches ]]
   [[ $3 == -f && $4 == event_type=macos-release-uploaded ]]
@@ -59,11 +69,16 @@ if [[ $1 == api ]]; then
   [[ $7 == -f && $8 == "client_payload[commit]=$RELEASE_TEST_COMMIT" ]]
   [[ -f "$RELEASE_TEST_DOWNLOADS/$RELEASE_TEST_ARCHIVE" ]]
   [[ -f "$RELEASE_TEST_DOWNLOADS/$RELEASE_TEST_ARCHIVE.sha256" ]]
+  if [[ ${RELEASE_TEST_DISPATCH_FAILURE:-} == 1 ]]; then
+    exit 1
+  fi
   touch "$RELEASE_TEST_DISPATCH"
   exit 0
 fi
 [[ $# == 7 && $1 == release && $2 == upload && $3 == "$RELEASE_TEST_TAG" ]]
 [[ $6 == --repo && $7 == alternet-dev/wavefront ]]
+[[ ! -e "$RELEASE_TEST_DOWNLOADS/$RELEASE_TEST_ARCHIVE" ]]
+[[ ! -e "$RELEASE_TEST_DOWNLOADS/$RELEASE_TEST_ARCHIVE.sha256" ]]
 if [[ ${RELEASE_TEST_PARTIAL_UPLOAD:-} == 1 ]]; then
   cp "$4" "$RELEASE_TEST_DOWNLOADS/"
   exit 1
@@ -119,7 +134,23 @@ cp "$4" "$5" "$RELEASE_TEST_DOWNLOADS/"
 	}
 	t.Setenv("RELEASE_TEST_COMMIT", strings.TrimSpace(string(commit)))
 
-	runReleaseCommand(t, repo, "bash", script, tag)
+	t.Setenv("RELEASE_TEST_DISPATCH_FAILURE", "1")
+	cmd = exec.Command("bash", script, tag)
+	cmd.Dir = repo
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "Homebrew notification failed") {
+		t.Errorf("expected a successful upload with a notification warning, got %v\n%s", err, out)
+	}
+	if _, err := os.Stat(dispatch); !os.IsNotExist(err) {
+		t.Fatalf("expected no successful tap notification, got %v", err)
+	}
+	t.Setenv("RELEASE_TEST_DISPATCH_FAILURE", "0")
+	t.Run("retry notification without building or uploading", func(t *testing.T) {
+		noBuild := t.TempDir()
+		writeReleaseFixture(t, filepath.Join(noBuild, "go"), "#!/bin/sh\nexit 1\n", 0o755)
+		t.Setenv("PATH", noBuild+string(os.PathListSeparator)+os.Getenv("PATH"))
+		runReleaseCommand(t, repo, "bash", script, tag)
+	})
 	if err := os.Remove(dispatch); err != nil {
 		t.Fatalf("expected a tap notification after both uploads: %v", err)
 	}
@@ -140,10 +171,15 @@ cp "$4" "$5" "$RELEASE_TEST_DOWNLOADS/"
 	}
 
 	// A partial upload must leave the matching local files available for retry.
+	for _, asset := range []string{archive, archive + ".sha256"} {
+		if err := os.Remove(filepath.Join(downloads, asset)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Setenv("RELEASE_TEST_PARTIAL_UPLOAD", "1")
 	cmd = exec.Command("bash", script, tag)
 	cmd.Dir = repo
-	out, err := cmd.CombinedOutput()
+	out, err = cmd.CombinedOutput()
 	const recoveryMessage = "Upload failed. Release files are in "
 	_, recoveryDir, found := strings.Cut(strings.TrimSpace(string(out)), recoveryMessage)
 	if err == nil || !found {

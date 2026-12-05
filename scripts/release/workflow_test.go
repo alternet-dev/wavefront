@@ -222,12 +222,13 @@ exec "$REAL_GIT" \
 
 	for _, test := range []struct {
 		name, installed, candidate, installedRun, candidateRun string
-		push                                                   bool
+		maintainerEdit, push                                   bool
 	}{
 		{name: "first publication", candidate: "v0.9.0", candidateRun: "17", push: true},
 		{name: "existing formula without a recorded run", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17", push: true},
 		{name: "maintenance tag pushed later", installed: "v0.10.0", installedRun: "17", candidate: "v0.9.1", candidateRun: "18", push: true},
 		{name: "first upload from an earlier tag push arrived late", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17"},
+		{name: "maintainer edit preserves the stale upload guard", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
 		{name: "same tag can refresh checksums", installed: "v0.10.0", installedRun: "17", candidate: "v0.10.0", candidateRun: "17", push: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -236,12 +237,13 @@ exec "$REAL_GIT" \
 			runReleaseCommand(t, remote, realGit, "init", "-b", "main")
 			runReleaseCommand(t, remote, realGit, "config", "receive.denyCurrentBranch", "updateInstead")
 			formulaPath := filepath.Join(remote, "Formula", "wavefront-bundle.rb")
+			var installed string
 			if test.installed != "" {
 				if err := os.Mkdir(filepath.Dir(formulaPath), 0o755); err != nil {
 					t.Fatal(err)
 				}
-				old := formula(test.installed) + "# Initial checksums\n"
-				writeReleaseFixture(t, formulaPath, old, 0o644)
+				installed = formula(test.installed) + "# Initial checksums\n"
+				writeReleaseFixture(t, formulaPath, installed, 0o644)
 				runReleaseCommand(t, remote, realGit, "add", "Formula/wavefront-bundle.rb")
 			}
 			commit := []string{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-m", "Initialize tap fixture"}
@@ -249,6 +251,16 @@ exec "$REAL_GIT" \
 				commit = append(commit, "-m", "Wavefront-Release-Run: "+test.installedRun)
 			}
 			runReleaseCommand(t, remote, realGit, commit...)
+			if test.maintainerEdit {
+				installed += "# Maintainer edit\n"
+				writeReleaseFixture(t, formulaPath, installed, 0o644)
+				runReleaseCommand(t, remote, realGit, "-c", "user.name=Maintainer", "-c", "user.email=maintainer@example.com",
+					"commit", "-am", "Edit formula")
+			}
+			headBefore, err := exec.Command(realGit, "-C", remote, "rev-parse", "HEAD").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			dir := t.TempDir()
 			rendered := filepath.Join(dir, "rendered")
@@ -261,19 +273,24 @@ exec "$REAL_GIT" \
 			t.Setenv("TAG_PUSH_RUN", test.candidateRun)
 			runReleaseCommand(t, dir, "bash", "-c", publish)
 			want := candidate
-			wantRun := test.candidateRun
 			if !test.push {
-				want = formula(test.installed) + "# Initial checksums\n"
-				wantRun = test.installedRun
+				want = installed
 			}
 			got, err := os.ReadFile(formulaPath)
 			if err != nil || string(got) != want {
 				t.Errorf("expected published formula %q, got %q (%v)", want, got, err)
 			}
-			recordedRun, err := exec.Command(realGit, "-C", remote, "log", "-1",
-				"--format=%(trailers:key=Wavefront-Release-Run,valueonly)").Output()
-			if err != nil || strings.TrimSpace(string(recordedRun)) != wantRun {
-				t.Errorf("expected the tap to record tag-push run %s, got %q (%v)", wantRun, recordedRun, err)
+			if test.push {
+				recordedRun, err := exec.Command(realGit, "-C", remote, "log", "-1",
+					"--format=%(trailers:key=Wavefront-Release-Run,valueonly)").Output()
+				if err != nil || strings.TrimSpace(string(recordedRun)) != test.candidateRun {
+					t.Errorf("expected the tap to record tag-push run %s, got %q (%v)", test.candidateRun, recordedRun, err)
+				}
+			} else {
+				head, err := exec.Command(realGit, "-C", remote, "rev-parse", "HEAD").Output()
+				if err != nil || string(head) != string(headBefore) {
+					t.Errorf("expected the stale upload to leave tap HEAD at %s, got %s (%v)", headBefore, head, err)
+				}
 			}
 			remoteURL, err := exec.Command(realGit, "-C", filepath.Join(dir, "tap"), "config", "--local", "--get", "remote.origin.url").Output()
 			if err != nil || strings.TrimSpace(string(remoteURL)) != "https://github.com/alternet-dev/homebrew-tap.git" {

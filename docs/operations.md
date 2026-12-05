@@ -169,9 +169,10 @@ and again when it receives the upload notification. Once both files are
 available and the tag's image manifest and GitHub release jobs have succeeded,
 the tap job reads the three CLI checksums and publishes the Homebrew formula.
 Tap updates run one at a time. The tap records the original tag-push workflow
-run with each formula update. Once a later tag push updates the formula, an
-upload from an earlier run cannot overwrite it. A maintenance release pushed
-later can update the tap even if its version number is lower.
+run with each formula update. The job checks the highest run number recorded
+in the formula's Git history, including when a maintainer has since edited the
+formula. An upload from an earlier run cannot overwrite it. A maintenance
+release pushed later can update the tap even if its version number is lower.
 
 Download the two macOS files into the same empty directory and check the
 archive before extracting it:
@@ -188,16 +189,12 @@ For a Linux CLI download, put both files in `dist/` and run
 `archive` set to the Linux tarball's name.
 
 If the upload fails, the script prints the directory containing both files.
-Use `gh release upload` with the files still missing from the release. If you
-complete the upload manually or the automatic notification fails, retry the
-notification from the checkout at the release tag after both files are visible.
-
-```bash
-gh api repos/alternet-dev/wavefront/dispatches \
-  -f event_type=macos-release-uploaded \
-  -f "client_payload[tag]=$tag" \
-  -f "client_payload[commit]=$(git rev-parse HEAD)"
-```
+Use `gh release upload` with the files still missing from the release, then
+rerun `bash scripts/release/upload-macos.sh "$tag"` to notify GitHub. If the
+script warns that the Homebrew notification failed, rerun the same command.
+When both files are already attached, the script skips the build and upload
+and sends the notification. The command exits successfully once both files
+are attached, even if the notification fails.
 
 ## Failure modes
 

@@ -31,19 +31,26 @@ else
 fi
 [[ "$commit" == "$pushed_commit" ]] || fail "The pushed tag points to $pushed_commit, but the local tag points to $commit."
 
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/wavefront-release.XXXXXXXX")
-trap 'rm -r -- "$work_dir"' EXIT
-GOOS=darwin GOARCH=arm64 bash scripts/release/package-cli.sh "$tag" aarch64-apple-darwin "$work_dir"
-
-cd "$work_dir"
-if ! gh release upload "$tag" ./*.tar.gz ./*.sha256 --repo "$repo"; then
-  trap - EXIT
-  fail "Upload failed. Release files are in $work_dir"
+target=aarch64-apple-darwin
+archive="wavefront-bundle-$tag-$target.tar.gz"
+uploaded=$(gh release view "$tag" --repo "$repo" --json assets \
+  --jq '.assets[] | select(.state == "uploaded") | .name')
+if grep -Fxq -- "$archive" <<< "$uploaded" && grep -Fxq -- "$archive.sha256" <<< "$uploaded"; then
+  printf 'Both macOS files are already attached to %s.\n' "$tag"
+else
+  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/wavefront-release.XXXXXXXX")
+  trap 'rm -r -- "$work_dir"' EXIT
+  GOOS=darwin GOARCH=arm64 bash scripts/release/package-cli.sh "$tag" "$target" "$work_dir"
+  cd "$work_dir"
+  if ! gh release upload "$tag" "./$archive" "./$archive.sha256" --repo "$repo"; then
+    trap - EXIT
+    fail "Upload failed. Release files are in $work_dir"
+  fi
 fi
 
 if ! gh api "repos/$repo/dispatches" \
   -f event_type=macos-release-uploaded \
   -f "client_payload[tag]=$tag" \
   -f "client_payload[commit]=$commit"; then
-  fail "The macOS files were uploaded. The Homebrew notification failed. See docs/operations.md to retry it."
+  printf '%s\n' "Warning: Both macOS files are attached. The Homebrew notification failed. Run this script again to retry the notification." >&2
 fi

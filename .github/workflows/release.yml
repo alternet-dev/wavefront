@@ -320,9 +320,15 @@ jobs:
           git "${git_auth[@]}" clone https://github.com/alternet-dev/homebrew-tap.git tap
           cd tap
           formula=Formula/wavefront-bundle.rb
-          # Both triggers use the run number of the original tag push.
-          published_run=$(git log -1 --format='%(trailers:key=Wavefront-Release-Run,valueonly)' -- "$formula")
-          if [[ "$published_run" =~ ^[1-9][0-9]*$ ]] && (( TAG_PUSH_RUN < published_run )); then
+          # Keep the highest published run even when a maintainer edits the formula.
+          release_runs=$(git log --full-history --format='%(trailers:key=Wavefront-Release-Run,valueonly)' -- "$formula")
+          published_run=0
+          while IFS= read -r run; do
+            if [[ "$run" =~ ^[1-9][0-9]*$ ]] && (( run > published_run )); then
+              published_run=$run
+            fi
+          done <<< "$release_runs"
+          if (( TAG_PUSH_RUN < published_run )); then
             echo "The tap already published release run $published_run. Skipping $TAG from run $TAG_PUSH_RUN."
             exit 0
           fi
