@@ -145,48 +145,30 @@ request.
 ## Publishing a release
 
 Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
-and publishes the two Linux CLI tarballs and the multi-architecture container
-image. The maintainer then builds and uploads the Apple Silicon CLI archive
-and checksum from the tagged commit on a Mac. The Linux tap job updates the
-Homebrew formula after the container image and all three CLI downloads are
-available.
+and publishes the Linux CLI tarballs and their SHA-256 checksums, and it
+publishes the multi-architecture container image. After both are published,
+the workflow updates the Homebrew formula. The formula downloads a Linux
+archive on Linux and builds the tagged source on Apple Silicon Macs.
 
-### Attach the Apple Silicon CLI
+### Build the CLI on macOS
 
-On the maintainer's Mac, install the Go version listed in `go.mod` at the
-release tag and authenticate `gh` with an account that can upload release
-assets to `alternet-dev/wavefront`. Once the GitHub Release is visible, run
-these commands from a clean checkout:
+Install Git and the Go toolchain specified in `go.mod` at the release tag
+(Go 1.25.0 or newer for the current source). In a checkout of
+`alternet-dev/wavefront`, select the release tag and build the CLI:
 
 ```bash
-tag=v0.7.5 # Replace with the tag you just pushed.
+tag=v0.7.4 # Replace with the release tag you want to build.
 git fetch origin tag "$tag"
 git switch --detach "$tag"
-bash scripts/release/upload-macos.sh "$tag"
+CGO_ENABLED=0 go build -ldflags='-s -w' -trimpath -o wavefront-bundle ./cmd/wavefront-bundle
 ```
 
-The script checks that the working tree is clean and `HEAD` matches the pushed
-tag. It builds the `darwin/arm64` CLI and attaches the tarball and its `.sha256`
-file to the existing release. Rerun the same command after a partial upload to
-attach a matching pair. If the script reports that the Homebrew notification
-failed, rerun it to send the notification again using the attached files.
+Run `./wavefront-bundle` to see the available commands.
 
-### Verify a CLI download
+### Verify a Linux CLI download
 
-On Apple Silicon macOS, download both files into an empty directory and verify
-the checksum before extracting the archive:
-
-```bash
-tag=v0.7.5 # Replace with the release tag.
-archive="wavefront-bundle-${tag}-aarch64-apple-darwin.tar.gz"
-gh release download "$tag" --repo alternet-dev/wavefront \
-  --pattern "$archive" --pattern "$archive.sha256"
-shasum -a 256 -c "$archive.sha256"
-tar -xzf "$archive"
-```
-
-For a Linux CLI download, put the archive and its checksum in `dist/` and run
-the checksum verification from the parent directory:
+Put the archive and its checksum in `dist/` and run the checksum verification
+from the parent directory:
 
 ```bash
 tag=v0.7.4 # Replace with the release tag.
