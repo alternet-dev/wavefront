@@ -12,10 +12,68 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/dynamicpb"
 
+	"github.com/alternet-dev/wavefront/internal/bundle"
+	"github.com/alternet-dev/wavefront/internal/bundletest"
 	"github.com/alternet-dev/wavefront/internal/server"
 )
 
 const pongJSON = `{"text":"pong","at":"2026-10-13T00:00:00Z"}`
+
+func TestBodyDependentGETCodecPreventsCacheReuse(t *testing.T) {
+	versions := strings.Replace(bundletest.ValidVersions, "method: POST", "method: GET", 1)
+	b, err := bundle.Load(bundletest.Dir(t, versions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Vary", "Origin")
+		_, _ = io.WriteString(w, pongJSON)
+	}))
+	defer upstream.Close()
+	s := server.New(baseCfg(upstream.URL))
+	s.SetBundle(b)
+	data := s.DataHandler()
+	front := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.Header.Get("Content-Length") != "" || len(r.TransferEncoding) != 0 {
+			t.Errorf("want HTTP/2 without Content-Length or Transfer-Encoding, got %s, headers %v", r.Proto, r.Header)
+		}
+		data.ServeHTTP(w, r)
+	}))
+	front.EnableHTTP2 = true
+	front.StartTLS()
+	defer front.Close()
+
+	for _, tc := range []struct {
+		name, wantType string
+		body           io.Reader
+	}{
+		{name: "bodyless", wantType: "application/protobuf"},
+		{name: "unknown-length body", wantType: "application/json", body: io.NopCloser(strings.NewReader(`{}`))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, front.URL+"/v3/echo", tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Api-Contract-Version", "2024-11")
+			resp, err := front.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if got := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || got != tc.wantType {
+				t.Fatalf("status = %d, Content-Type = %q, want 200 and %s", resp.StatusCode, got, tc.wantType)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store for requests that differ only by body presence", got)
+			}
+			if !headerValuesContainToken(resp.Header.Values("Vary"), "Origin") {
+				t.Errorf("Vary = %q, want upstream Origin", resp.Header.Values("Vary"))
+			}
+		})
+	}
+}
 
 func TestJSONRequestDefaultsToJSONResponse(t *testing.T) {
 	b := loadBundle(t)

@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -172,6 +173,28 @@ func TestInboundProtocolModesReachProxyPipeline(t *testing.T) {
 				if got := resp.Header.Get("Alt-Svc"); got != want {
 					t.Errorf("Alt-Svc = %q, want %q", got, want)
 				}
+			}
+
+			// A body reader with unknown length omits Content-Length. HTTP/2
+			// and HTTP/3 carry these bytes without chunked Transfer-Encoding.
+			req, err := http.NewRequest(http.MethodPost, url, io.NopCloser(strings.NewReader(`{"text":"hi","n":7}`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Api-Contract-Version", "2024-11")
+			streamed, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer streamed.Body.Close()
+			if got := streamed.Header.Get("Content-Type"); streamed.StatusCode != http.StatusOK || got != "application/json" {
+				body, _ := io.ReadAll(streamed.Body)
+				t.Fatalf("streamed request: status = %d, Content-Type = %q, body = %q", streamed.StatusCode, got, body)
+			}
+			var body struct{ Text string }
+			if err := json.NewDecoder(streamed.Body).Decode(&body); err != nil || body.Text != "pong" {
+				t.Errorf("streamed request: response = %+v, decode error = %v", body, err)
 			}
 		})
 	}

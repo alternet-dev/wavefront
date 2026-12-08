@@ -14,18 +14,18 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
 
-// testFiles builds a self-contained registry: the well-known Timestamp file
-// plus acme.v1 {Ping{string text=1; int32 n=2}, Pong{string text=1;
-// google.protobuf.Timestamp at=2}}. Exercises scalars + a WKT through
-// protojson, the same path the generated bundle will use.
+// testFiles builds a self-contained registry for scalars, Timestamp, and Any
+// with payload types defined by the same descriptor set.
 func testFiles(t *testing.T) *protoregistry.Files {
 	t.Helper()
 	tsFDP := protodesc.ToFileDescriptorProto(timestamppb.File_google_protobuf_timestamp_proto)
+	anyFDP := protodesc.ToFileDescriptorProto(anypb.File_google_protobuf_any_proto)
 
 	str := func(name string, n int32) *descriptorpb.FieldDescriptorProto {
 		return &descriptorpb.FieldDescriptorProto{
@@ -50,21 +50,28 @@ func testFiles(t *testing.T) *protoregistry.Files {
 		TypeName: proto.String(".google.protobuf.Timestamp"),
 		JsonName: proto.String("at"),
 	}
+	anyField := &descriptorpb.FieldDescriptorProto{
+		Name:     proto.String("payload"),
+		Number:   proto.Int32(1),
+		Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+		TypeName: proto.String(".google.protobuf.Any"),
+	}
 
 	acme := &descriptorpb.FileDescriptorProto{
 		Name:       proto.String("acme/v1/types.proto"),
 		Package:    proto.String("acme.v1"),
 		Syntax:     proto.String("proto3"),
-		Dependency: []string{"google/protobuf/timestamp.proto"},
+		Dependency: []string{tsFDP.GetName(), anyFDP.GetName()},
 		MessageType: []*descriptorpb.DescriptorProto{
 			{Name: proto.String("Ping"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), i32("n", 2)}},
 			{Name: proto.String("Pong"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), tsField}},
+			{Name: proto.String("Envelope"), Field: []*descriptorpb.FieldDescriptorProto{anyField}},
 			// Empty mirrors the generator's synthetic zero-field message bound
 			// to bodyless operations: no fields, used to detect the bodyless case.
 			{Name: proto.String("Empty")},
 		},
 	}
-	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{tsFDP, acme}}
+	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{tsFDP, anyFDP, acme}}
 	files, err := protodesc.NewFiles(fds)
 	if err != nil {
 		t.Fatalf("build files: %v", err)
@@ -115,6 +122,67 @@ func TestAdapterMediaTypesAreDistinct(t *testing.T) {
 	}
 	if got := NewJSONJSON(resolver).MediaType(); got != MediaTypeJSON {
 		t.Errorf("JSONJSON.MediaType() = %q, want %q", got, MediaTypeJSON)
+	}
+}
+
+func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
+	files := testFiles(t)
+	resolver := testResolver{files}
+	const envelope = "acme.v1.Envelope"
+	b := tb{method: "POST", route: "/x", req: envelope, resp: envelope, errs: map[int]string{409: envelope}}
+	input := []byte(`{"payload":{"@type":"https://example.test/types/acme.v1.Ping","text":"ping","n":7}}`)
+	md := msgOf(t, files, envelope)
+	jsonOptions := protojson.UnmarshalOptions{Resolver: dynamicpb.NewTypes(files)}
+	want := dynamicpb.NewMessage(md)
+	if err := jsonOptions.Unmarshal(input, want); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := proto.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mediaType string
+		adapter   Adapter
+		request   []byte
+		unmarshal func([]byte, proto.Message) error
+	}{
+		{MediaTypeJSON, NewJSONJSON(resolver), input, jsonOptions.Unmarshal},
+		{MediaTypeProtobuf, NewProtoJSON(resolver), binary, proto.Unmarshal},
+	} {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			checkPayload := func(t *testing.T, body []byte, unmarshal func([]byte, proto.Message) error) {
+				t.Helper()
+				msg := dynamicpb.NewMessage(md)
+				if err := unmarshal(body, msg); err != nil {
+					t.Fatal(err)
+				}
+				if !proto.Equal(msg, want) {
+					t.Errorf("envelope = %v, want %v", msg, want)
+				}
+			}
+			t.Run("request", func(t *testing.T) {
+				call, werr := tc.adapter.DecodeRequest(b, tc.request)
+				if werr != nil {
+					t.Fatal(werr)
+				}
+				checkPayload(t, call.Body, jsonOptions.Unmarshal)
+			})
+			t.Run("response", func(t *testing.T) {
+				out, ct, werr := tc.adapter.EncodeResponse(b, input)
+				if werr != nil || ct != tc.mediaType {
+					t.Fatalf("EncodeResponse content type = %q, error = %v", ct, werr)
+				}
+				checkPayload(t, out, tc.unmarshal)
+			})
+			t.Run("declared error", func(t *testing.T) {
+				out, ct, werr := tc.adapter.EncodeError(b, 409, input)
+				if werr != nil || ct != tc.mediaType {
+					t.Fatalf("EncodeError content type = %q, error = %v", ct, werr)
+				}
+				checkPayload(t, out, tc.unmarshal)
+			})
+		})
 	}
 }
 
@@ -243,22 +311,37 @@ func TestEncodeResponseEmptyMessageReturnsNoBody(t *testing.T) {
 	}
 }
 
-// TestEncodeResponseEmptyMessageReturnsNoBodyJSON pins the JSONJSON side of the
-// same bodyless-response invariant: the content type is the JSON media type,
-// not the protobuf alias, so a 204 served through the JSON adapter advertises
-// no body and no incorrect envelope.
-func TestEncodeResponseEmptyMessageReturnsNoBodyJSON(t *testing.T) {
+func TestEncodeJSONEmptyMessageValidatesUpstreamBody(t *testing.T) {
 	a := NewJSONJSON(testResolver{testFiles(t)})
-
-	out, ct, werr := a.EncodeResponse(tb{method: "DELETE", route: "/v3/items/{id}", req: "acme.v1.Empty", resp: "acme.v1.Empty"}, nil)
-	if werr != nil {
-		t.Fatalf("EncodeResponse: %v", werr)
-	}
-	if len(out) != 0 {
-		t.Errorf("out = %q, want empty", out)
-	}
-	if ct != MediaTypeJSON {
-		t.Errorf("contentType = %q, want %q", ct, MediaTypeJSON)
+	b := tb{resp: "acme.v1.Empty", errs: map[int]string{409: "acme.v1.Empty"}}
+	for _, tc := range []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{name: "absent", ok: true},
+		{name: "empty object", body: `{}`, ok: true},
+		{name: "malformed", body: `{`},
+		{name: "unknown field", body: `{"extra":1}`},
+		{name: "non-object", body: `null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(path string, out []byte, ct string, werr *wireerror.Error) {
+				if !tc.ok {
+					if werr == nil || werr.Code() != "upstream_error" {
+						t.Errorf("%s: error = %v, want upstream_error", path, werr)
+					}
+					return
+				}
+				if werr != nil || len(out) != 0 || ct != MediaTypeJSON {
+					t.Errorf("%s: body = %q, content type = %q, error = %v, want empty JSON response", path, out, ct, werr)
+				}
+			}
+			out, ct, werr := a.EncodeResponse(b, []byte(tc.body))
+			check("success", out, ct, werr)
+			out, ct, werr = a.EncodeError(b, 409, []byte(tc.body))
+			check("declared error", out, ct, werr)
+		})
 	}
 }
 
