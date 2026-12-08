@@ -102,8 +102,8 @@ func TestDeclaredErrorUsesNegotiatedJSONCodec(t *testing.T) {
 	front := httptest.NewServer(s.DataHandler())
 	defer front.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, front.URL+"/v3/echo", strings.NewReader(`{"text":"hi","n":1}`))
-	req.Header.Set("Content-Type", "application/json")
+	req, _ := http.NewRequest(http.MethodPost, front.URL+"/v3/echo", strings.NewReader(string(pingBytes(t, b, "hi", 1))))
+	req.Header.Set("Content-Type", "application/protobuf")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Api-Contract-Version", "2024-11")
 	resp, err := http.DefaultClient.Do(req)

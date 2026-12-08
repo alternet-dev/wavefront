@@ -86,7 +86,10 @@ func TestJSONRequestDefaultsToJSONResponse(t *testing.T) {
 
 func TestRequestAndResponseCodecsNegotiateIndependently(t *testing.T) {
 	b := loadBundle(t)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Values("Accept"); len(got) != 1 || got[0] != "application/json" {
+			t.Errorf("upstream Accept = %q, want a single application/json", got)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, pongJSON)
 	}))
@@ -166,20 +169,26 @@ func TestContentNegotiationFailuresPreserveGateOrdering(t *testing.T) {
 	cases := []struct {
 		name        string
 		path        string
-		contentType string
+		contentType []string
 		accept      string
 		wantStatus  int
 		wantCode    string
 	}{
-		{name: "unsupported accept", path: "/v3/echo", contentType: "application/json", accept: "text/plain", wantStatus: 406, wantCode: "not_acceptable"},
-		{name: "explicitly empty accept", path: "/v3/echo", contentType: "application/json", accept: "", wantStatus: 406, wantCode: "not_acceptable"},
-		{name: "content type wins before accept", path: "/v3/echo", contentType: "text/plain", accept: "text/plain", wantStatus: 415, wantCode: "unsupported_media_type"},
-		{name: "route gate wins first", path: "/missing", contentType: "text/plain", accept: "text/plain", wantStatus: 404, wantCode: "unknown_route"},
+		{name: "unsupported accept", path: "/v3/echo", contentType: []string{"application/json"}, accept: "text/plain", wantStatus: 406, wantCode: "not_acceptable"},
+		{name: "explicitly empty accept", path: "/v3/echo", contentType: []string{"application/json"}, accept: "", wantStatus: 406, wantCode: "not_acceptable"},
+		{name: "content type wins before accept", path: "/v3/echo", contentType: []string{"text/plain"}, accept: "text/plain", wantStatus: 415, wantCode: "unsupported_media_type"},
+		{name: "route gate wins first", path: "/missing", contentType: []string{"text/plain"}, accept: "text/plain", wantStatus: 404, wantCode: "unknown_route"},
+		{name: "repeated content type json first", path: "/v3/echo", contentType: []string{"application/json", "application/protobuf"}, accept: "application/json", wantStatus: 415, wantCode: "unsupported_media_type"},
+		{name: "repeated content type protobuf first", path: "/v3/echo", contentType: []string{"application/protobuf", "application/json"}, accept: "application/json", wantStatus: 415, wantCode: "unsupported_media_type"},
+		{name: "repeated identical content type", path: "/v3/echo", contentType: []string{"application/json", "application/json"}, accept: "application/json", wantStatus: 415, wantCode: "unsupported_media_type"},
+		{name: "combined content types", path: "/v3/echo", contentType: []string{"application/json, application/protobuf"}, accept: "application/json", wantStatus: 415, wantCode: "unsupported_media_type"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req, _ := http.NewRequest(http.MethodPost, front.URL+tc.path, strings.NewReader(`{"text":"ping","n":7}`))
-			req.Header.Set("Content-Type", tc.contentType)
+			for _, value := range tc.contentType {
+				req.Header.Add("Content-Type", value)
+			}
 			req.Header.Set("Accept", tc.accept)
 			req.Header.Set("X-Api-Contract-Version", "2024-11")
 			resp, err := http.DefaultClient.Do(req)
