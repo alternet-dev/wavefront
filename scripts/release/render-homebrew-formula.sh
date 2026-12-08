@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Render the Homebrew formula for wavefront-bundle at a given tag.
 #
-# Usage: render-homebrew-formula.sh <ref-name> <repo>
+# Usage: render-homebrew-formula.sh <ref-name> <repo> <source-revision>
 #
-# Pulls the .sha256 files from the GitHub Release (created earlier in the
-# release workflow) and emits a formula to stdout. Run inside the CI
-# workflow after the binaries have been uploaded.
+# Pulls the Linux .sha256 files from the GitHub Release and emits a formula
+# to stdout. The macOS formula builds from the tagged Git revision.
 #
 # For offline tests: setting WAVEFRONT_SHA_OVERRIDE_<TARGET> (target
 # uppercased, dashes -> underscores) short-circuits the curl. Production
@@ -15,6 +14,7 @@ set -euo pipefail
 
 REF_NAME="${1:?ref name required (e.g., v0.5.0)}"
 REPO="${2:?repo required (e.g., alternet-dev/wavefront)}"
+SOURCE_REVISION="${3:?source revision required}"
 VERSION="${REF_NAME#v}"
 BASE_URL="https://github.com/${REPO}/releases/download/${REF_NAME}"
 
@@ -34,11 +34,6 @@ fetch_sha() {
   curl --fail --silent --show-error --location "$url" | awk '{print $1}'
 }
 
-# Intel-Mac (x86_64-apple-darwin) is intentionally not built — see the
-# matrix comment in .github/workflows/release.yml. Intel-Mac users on
-# Homebrew will get a "no available formula" message; they can use the
-# x86_64-unknown-linux-gnu binary via Rosetta or build from source.
-SHA_DARWIN_ARM=$(fetch_sha aarch64-apple-darwin)
 SHA_LINUX_X86=$(fetch_sha x86_64-unknown-linux-gnu)
 SHA_LINUX_ARM=$(fetch_sha aarch64-unknown-linux-gnu)
 
@@ -46,24 +41,15 @@ cat <<EOF
 class WavefrontBundle < Formula
   desc "Build and maintain versioned layers in a wavefront edge-proxy bundle"
   homepage "https://github.com/${REPO}"
+  version "${VERSION}"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
-    # We only ship an arm64-mac binary. \`depends_on arch: :arm64\` aborts
-    # \`brew install\` on Intel macOS before any URL is fetched. The
-    # \`on_intel\` block below reuses the arm64 URL as a stub so that
-    # \`brew readall --os=all --arch=all\` (which requires a URL for every
-    # OS/arch combination it evaluates) is satisfied; that URL is never
-    # actually downloaded in a real install on Intel macOS.
     depends_on arch: :arm64
-    on_arm do
-      url "${BASE_URL}/wavefront-bundle-${REF_NAME}-aarch64-apple-darwin.tar.gz"
-      sha256 "${SHA_DARWIN_ARM}"
-    end
-    on_intel do
-      url "${BASE_URL}/wavefront-bundle-${REF_NAME}-aarch64-apple-darwin.tar.gz"
-      sha256 "${SHA_DARWIN_ARM}"
-    end
+    depends_on "go" => :build
+    url "https://github.com/${REPO}.git",
+        tag: "${REF_NAME}",
+        revision: "${SOURCE_REVISION}"
   end
 
   on_linux do
@@ -78,7 +64,12 @@ class WavefrontBundle < Formula
   end
 
   def install
-    bin.install "wavefront-bundle"
+    if OS.mac?
+      ENV["CGO_ENABLED"] = "0"
+      system "go", "build", *std_go_args(output: bin/"wavefront-bundle"), "./cmd/wavefront-bundle"
+    else
+      bin.install "wavefront-bundle"
+    end
     doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"
   end
 

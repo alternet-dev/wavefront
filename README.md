@@ -62,12 +62,15 @@ It IS NOT:
 
 ## Install
 
-The `wavefront-bundle` CLI is published to the alternet-dev Homebrew tap as a
-prebuilt binary (no Go toolchain required):
+Install the `wavefront-bundle` CLI from the alternet-dev Homebrew tap:
 
 ```bash
 brew install alternet-dev/tap/wavefront-bundle
 ```
+
+Homebrew downloads a prebuilt CLI on Linux and builds the tagged source on
+Apple Silicon Macs using Go. To build the CLI directly on macOS, follow the
+[source build instructions](docs/operations.md#build-the-cli-on-macos).
 
 The Homebrew formula installs only the CLI. The proxy server is distributed
 exclusively as the multi-arch container image at

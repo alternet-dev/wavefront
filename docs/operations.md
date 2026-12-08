@@ -194,6 +194,44 @@ request.
 | Non-zero `wavefront_stdlib_boundary_total` with a `408`, `417`, or `431` label in `http1` mode | clients hitting `net/http`'s boundary (408 slow header / 417 bad `Expect` / 431 oversized headers) before the wavefront handler runs | tune `WAVEFRONT_READ_HEADER_TIMEOUT_MS` or check client behavior; wavefront returns the matching wire-error envelope |
 | Non-zero `wavefront_stdlib_boundary_total` with an `unknown` label or a non-matching status label in `http1` mode | a pre-handler connection closed without producing one of the three intercepted statuses (e.g., abrupt client disconnect mid-read or net/http wrote a non-intercepted status) | investigate client behavior; no wire-error envelope was sent for these cases |
 
+## Publishing a release
+
+Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
+and publishes the Linux CLI tarballs and their SHA-256 checksums, and it
+publishes the multi-architecture container image. After both are published,
+the workflow updates the Homebrew formula. The formula downloads a Linux
+archive on Linux and builds the tagged source on Apple Silicon Macs.
+
+### Build the CLI on macOS
+
+Install Git and the Go toolchain specified in `go.mod` at the release tag
+(Go 1.25.0 or newer for the current source). In a checkout of
+`alternet-dev/wavefront`, select the release tag and build the CLI:
+
+```bash
+tag=v0.7.4 # Replace with the release tag you want to build.
+git fetch origin tag "$tag"
+git switch --detach "$tag"
+CGO_ENABLED=0 go build -ldflags='-s -w' -trimpath -o wavefront-bundle ./cmd/wavefront-bundle
+```
+
+Run `./wavefront-bundle` to see the available commands.
+
+### Verify a Linux CLI download
+
+Put the archive and its checksum in `dist/` and run the checksum verification
+from the parent directory:
+
+```bash
+tag=v0.7.4 # Replace with the release tag.
+target=x86_64-unknown-linux-gnu # Use aarch64-unknown-linux-gnu for ARM64.
+archive="wavefront-bundle-${tag}-${target}.tar.gz"
+mkdir -p dist
+gh release download "$tag" --repo alternet-dev/wavefront --dir dist \
+  --pattern "$archive" --pattern "$archive.sha256"
+shasum -a 256 -c "dist/$archive.sha256"
+```
+
 ## Failure modes
 
 `wavefront`-originated failures map to typed errors per the
