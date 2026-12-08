@@ -10,10 +10,12 @@ package adapter
 
 import (
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
@@ -70,27 +72,49 @@ type ProtoJSON struct{ descriptorAdapter }
 type JSONJSON struct{ descriptorAdapter }
 
 func NewProtoJSON(r MessageResolver) *ProtoJSON {
-	return &ProtoJSON{descriptorAdapter{
-		resolver: r, mediaType: MediaTypeProtobuf, format: "protobuf",
-		unmarshal: proto.Unmarshal, marshal: proto.Marshal,
-	}}
+	return &ProtoJSON{newDescriptorAdapter(r, MediaTypeProtobuf)}
 }
 
 func NewJSONJSON(r MessageResolver) *JSONJSON {
-	return &JSONJSON{descriptorAdapter{
-		resolver: r, mediaType: MediaTypeJSON, format: "JSON",
-		unmarshal: protojson.Unmarshal, marshal: protojson.Marshal,
-	}}
+	return &JSONJSON{newDescriptorAdapter(r, MediaTypeJSON)}
 }
 
 // Both external representations use the same message descriptors and OpenAPI
 // discriminator mappings. Only the external serialization differs.
 type descriptorAdapter struct {
-	resolver  MessageResolver
-	mediaType string
-	format    string
-	unmarshal func([]byte, proto.Message) error
-	marshal   func(proto.Message) ([]byte, error)
+	resolver      MessageResolver
+	mediaType     string
+	jsonMarshal   protojson.MarshalOptions
+	jsonUnmarshal protojson.UnmarshalOptions
+}
+
+func newDescriptorAdapter(r MessageResolver, mediaType string) descriptorAdapter {
+	types := jsonTypeResolver{messages: r, Types: protoregistry.GlobalTypes}
+	return descriptorAdapter{
+		resolver:      r,
+		mediaType:     mediaType,
+		jsonMarshal:   protojson.MarshalOptions{Resolver: types},
+		jsonUnmarshal: protojson.UnmarshalOptions{Resolver: types},
+	}
+}
+
+// jsonTypeResolver resolves Any payloads against the binding's bundle snapshot
+// first, with the protobuf runtime registry as the fallback.
+type jsonTypeResolver struct {
+	*protoregistry.Types
+	messages MessageResolver
+}
+
+func (r jsonTypeResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
+	return r.FindMessageByName(protoreflect.FullName(url[strings.LastIndexByte(url, '/')+1:]))
+}
+
+func (r jsonTypeResolver) FindMessageByName(name protoreflect.FullName) (protoreflect.MessageType, error) {
+	md, err := r.messages.Message(string(name))
+	if err != nil {
+		return r.Types.FindMessageByName(name)
+	}
+	return dynamicpb.NewMessageType(md), nil
 }
 
 func (a *descriptorAdapter) MediaType() string { return a.mediaType }
@@ -107,14 +131,18 @@ func (a *descriptorAdapter) DecodeRequest(b Binding, in []byte) (UpstreamCall, *
 	if empty && (len(in) == 0 || a.mediaType == MediaTypeProtobuf) {
 		return call, nil
 	}
+	unmarshal, format := proto.Unmarshal, "protobuf"
+	if a.mediaType == MediaTypeJSON {
+		unmarshal, format = a.jsonUnmarshal.Unmarshal, "JSON"
+	}
 	msg := dynamicpb.NewMessage(md)
-	if err := a.unmarshal(in, msg); err != nil {
-		return UpstreamCall{}, wireerror.DecodeFailed("request body is not valid " + a.format + " for " + b.RequestMessage())
+	if err := unmarshal(in, msg); err != nil {
+		return UpstreamCall{}, wireerror.DecodeFailed("request body is not valid " + format + " for " + b.RequestMessage())
 	}
 	if empty {
 		return call, nil
 	}
-	wrapped, err := protojson.Marshal(msg)
+	wrapped, err := a.jsonMarshal.Marshal(msg)
 	if err != nil {
 		return UpstreamCall{}, wireerror.DecodeFailed("could not re-encode request as JSON")
 	}
@@ -143,18 +171,28 @@ func (a *descriptorAdapter) encodeMessage(name string, upstreamJSON []byte) ([]b
 	if err != nil {
 		return nil, "", wireerror.UpstreamError("message " + name + " is not resolvable")
 	}
-	if md.Fields().Len() == 0 {
+	empty := md.Fields().Len() == 0
+	if empty && (len(upstreamJSON) == 0 || a.mediaType == MediaTypeProtobuf) {
 		return nil, a.mediaType, nil
 	}
-	wrapped, err := transformFlatToWrapped(md, a.resolver, upstreamJSON)
-	if err != nil {
-		return nil, "", wireerror.UpstreamError("could not wrap discriminated union: " + err.Error())
+	if !empty {
+		upstreamJSON, err = transformFlatToWrapped(md, a.resolver, upstreamJSON)
+		if err != nil {
+			return nil, "", wireerror.UpstreamError("could not wrap discriminated union: " + err.Error())
+		}
 	}
 	msg := dynamicpb.NewMessage(md)
-	if err := protojson.Unmarshal(wrapped, msg); err != nil {
+	if err := a.jsonUnmarshal.Unmarshal(upstreamJSON, msg); err != nil {
 		return nil, "", wireerror.UpstreamError("upstream body did not match " + name)
 	}
-	out, err := a.marshal(msg)
+	if empty {
+		return nil, a.mediaType, nil
+	}
+	marshal := proto.Marshal
+	if a.mediaType == MediaTypeJSON {
+		marshal = a.jsonMarshal.Marshal
+	}
+	out, err := marshal(msg)
 	if err != nil {
 		return nil, "", wireerror.UpstreamError("could not encode upstream response")
 	}

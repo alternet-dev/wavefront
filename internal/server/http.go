@@ -300,6 +300,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// request omits it. Set Vary here so the 415 and 406 responses carry it too.
 	addVary(w.Header(), headerAccept, headerContentType, s.cfg.ContractVersionHeader,
 		s.cfg.ProfileHeader, s.cfg.TenantHeader, s.cfg.CohortHeader)
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		// HTTP/2 and HTTP/3 can carry a body without a distinguishing header.
+		// Keep caches from reusing a response whose codec depends on that body.
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	requestCodec, ok := resolver.RequestCodec(r.Header.Values(headerContentType), hasRequestBody(r))
 	if !ok {
 		fail(wireerror.UnsupportedMediaType("request body requires a single Content-Type of "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
