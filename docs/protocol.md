@@ -227,22 +227,21 @@ The external request and response representations are negotiated
 independently. Both are descriptor-validated against the message names in the
 resolved route binding and both become JSON at the internal backend boundary.
 
-- A request with a body must declare `Content-Type: application/protobuf` or
-  `Content-Type: application/json`. Media-type matching is case-insensitive and
-  permits parameters. An absent or unsupported type returns
-  `unsupported_media_type` (415) before the body is read. A request without a
-  body has no inbound envelope to negotiate and keeps protobuf as its decoder
-  fallback.
+- A request with a body must send one `Content-Type` field with
+  `application/protobuf` or `application/json`. Media-type matching is
+  case-insensitive and permits parameters. Missing, repeated, or invalid
+  fields, including comma-separated media types, return
+  `unsupported_media_type` (415) before the body is read. When request framing
+  indicates no body, the decoder falls back to protobuf.
 - `Accept` selects the response representation from `application/protobuf` and
   `application/json`. The most specific matching range supplies each codec's
   weight. An omitted `q` means 1. Weights range from 0 through 1 with up to
   three decimal places, as specified in
   [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
   Wavefront skips ranges with invalid weights. If `Accept` is absent or
-  permits both representations equally, the request codec wins. A bodyless
-  request uses protobuf for this fallback. An empty `Accept` field, or any
-  list without a supported representation of positive weight, returns
-  `not_acceptable` (406).
+  permits both representations equally, the request codec wins. An empty
+  `Accept` field or a list without a supported representation of positive
+  weight returns `not_acceptable` (406).
 - Request and response choices are independent: a JSON request may ask for a
   protobuf response, and the reverse is also valid.
 
@@ -261,6 +260,9 @@ Successful and contract-declared typed responses use the negotiated response
 codec. Wavefront-originated failures keep the fixed protobuf
 `wavefront.v0.Error` envelope described below, including failures that occur
 before a codec can be negotiated.
+
+The same handler negotiates codecs and resolves contract versions for
+HTTP/1.1, h2c, HTTP/2 over TLS, and HTTP/3.
 
 ## Profile, tenant, and cohort selectors
 
@@ -300,7 +302,7 @@ error — return:
 | `unsupported_contract_version` | 400 | `Content-Type` | version header missing / unknown / unsupported |
 | `decode_failed` | 400 | `Content-Type` | client body fails to decode into `request_message` |
 | `not_acceptable` | 406 | `Content-Type`, `Vary` | request `Accept` permits neither `application/protobuf` nor `application/json` |
-| `unsupported_media_type` | 415 | `Content-Type`, `Vary` | a request with a body has an absent or unsupported `Content-Type`; the wrong envelope is rejected before the body is read, separating it from `decode_failed` |
+| `unsupported_media_type` | 415 | `Content-Type`, `Vary` | a request with a body fails the `Content-Type` requirement before the body is read |
 | `request_body_too_large` | 413 | `Content-Type` | inbound body exceeds `WAVEFRONT_MAX_BODY_BYTES` |
 | `upstream_timeout` | 504 | `Content-Type`, `Retry-After` | upstream exceeds `WAVEFRONT_REQUEST_TIMEOUT_MS` |
 | `upstream_error` | 502 | `Content-Type` | upstream unreachable / reply un-encodable / capability ceiling (see below) / undeclared status under `strict: true` |

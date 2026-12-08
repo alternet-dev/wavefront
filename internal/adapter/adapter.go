@@ -1,10 +1,11 @@
 // Package adapter is the codec boundary. It is interaction-model-agnostic: the
 // core passes a Binding (never positional proto names) and the adapter never
 // sees the inbound transport — DecodeRequest's product is the upstream intent.
-// A future GraphQL adapter (single endpoint, request-defined response shape)
-// would implement the same interface without touching server/negotiate. The
-// shipped codecs are external protobuf, external JSON, and unary gRPC framing,
-// each converting to and from the internal JSON representation.
+// The server negotiates ProtoJSON and JSONJSON for descriptor-backed
+// exchanges with an HTTP/JSON backend. GRPCJSON adds strict unary gRPC
+// message framing around the descriptor-driven protobuf conversion.
+// GraphQL maps GraphQL-over-HTTP envelopes to its single endpoint while
+// preserving the request-defined response shape.
 package adapter
 
 import (

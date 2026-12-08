@@ -9,21 +9,24 @@ Implementation shape — package layout and the request path.
   `resolution.yaml`. Read-only; loaded once at boot; fail-fast on invalid.
 - **negotiate** (`internal/negotiate/`) — resolves the route binding, request
   decoder, and response encoder together. The selector carries the path, method,
-  contract version, optional profile/tenant/cohort, and both negotiated media types.
-- **adapter** (`internal/adapter/`) — descriptor-backed codec pairs. Decode
-  external protobuf, external JSON, or unary gRPC-framed protobuf to the
-  internal JSON value tree, then encode the response. `ProtoJSON` and
-  `JSONJSON` share descriptor validation and discriminator conversion. Both
-  flatten a mapped oneof for the upstream request and wrap it again when
+  contract version, optional profile/tenant/cohort, and both negotiated media
+  types.
+- **adapter** (`internal/adapter/`) — codec and interaction-model pairs. An
+  adapter decodes inbound bytes into one complete upstream call and encodes
+  the corresponding response. The server negotiates between `ProtoJSON` and
+  `JSONJSON`, which share descriptor validation and discriminator conversion.
+  Both flatten a mapped oneof for the upstream request and wrap it again when
   encoding a successful reply or a declared error.
-  `GRPCJSON` wraps the same conversion in strict unary gRPC message framing
-  and does not participate in `Accept` negotiation — a gRPC request is always
-  answered with a gRPC response. The server transport, not the adapter, owns
-  HTTP/2 routing and `grpc-status` trailers.
+  `GRPCJSON` wraps the same conversion in strict unary gRPC message framing.
+  `GraphQL` implements the single-endpoint, request-shaped GraphQL exchange
+  behind the same boundary. Both are available at the adapter boundary for
+  future server integration. A gRPC transport owns HTTP/2 routing and
+  `grpc-status` trailers.
 - **transform** (`internal/transform/`) — applies the declarative mapping
   (add/rename/optionalize/default/coerce, route remap) in both directions.
-- **server** (`internal/server/`) — `net/http` listener, the one upstream
-  client, health + metrics endpoints. Header pass-through lives here.
+- **server** (`internal/server/`) — `net/http` TCP listener, optional
+  `quic-go` HTTP/3 listener, the one upstream client, health + metrics
+  endpoints. Header pass-through lives here.
 - **config** (`internal/config/`) — env parsed once at startup.
 
 ## Request path
@@ -51,8 +54,16 @@ at 1 GiB of expanded file content, and discarded after the resolved bundle is
 built. Larger canonical directories still load directly.
 No per-client state, no queues, no buffers that grow with client count.
 
+## Inbound transports
+
+The data-plane listener is selected once at startup. The default is plaintext
+HTTP/1.1; optional modes add h2c, TLS with HTTP/2 ALPN, or TLS plus an HTTP/3
+QUIC listener. Every mode feeds the same `server` handler and therefore the
+same negotiation, transform, error, and observability paths. TLS certificate
+issuance and renewal remain outside the binary.
+
 ## What's NOT in the binary
 
-No broker/DB/cache client. No cloud/k8s SDK. No auth server. No TLS/cert/host
-routing. No WebSocket. No business logic. Backend- and version-specific
-behavior is entirely in the bundle.
+No broker/DB/cache client. No cloud/k8s SDK. No auth server. No certificate
+manager or host router. No WebSocket. No business logic. Backend- and
+version-specific behavior is entirely in the bundle.

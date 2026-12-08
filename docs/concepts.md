@@ -52,6 +52,22 @@ authorize, or otherwise interpret them. This selector generality is why
   configures a default target plus, optionally, named targets; a contract
   version routes to one.
 
+## Adapter boundary
+
+An adapter produces the complete intent for one upstream request and encodes
+the corresponding reply. This boundary covers interaction models as well as
+body codecs: the core does not assume that an inbound route is also the
+upstream route or that every response has one descriptor-fixed shape.
+
+The server selects `ProtoJSON` or `JSONJSON` for each request and response
+through [HTTP content negotiation](protocol.md#codec-negotiation). Both use
+the binding's route and message descriptors.
+
+The adapter package also implements the GraphQL-over-HTTP exchange for future
+server integration. `GraphQL` turns a valid JSON GraphQL request into one
+`POST /graphql` and preserves the response shape selected by the GraphQL
+document. The upstream GraphQL server validates the document and schema.
+
 ## Delivery model
 
 Synchronous request/response only. Decode → resolve selector → transform
@@ -98,8 +114,9 @@ is wire-format); **query-param transforms** — cross-version param-shape
 differences belong to the routing layer (each contract routes to its own
 internal version, whose OpenAPI owns that version's param names), so the
 proxy forwards `r.URL.RawQuery` verbatim and never translates it; message
-broker / database / persistence; TLS/cert/host routing; service discovery
-(upstreams are statically configured); WebSocket/streaming.
+broker / database / persistence; certificate issuance or renewal; host
+routing; service discovery (upstreams are statically configured);
+WebSocket/streaming.
 
 ## What `wavefront` is, in one sentence
 
