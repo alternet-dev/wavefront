@@ -1,20 +1,21 @@
 // Package adapter is the codec boundary. It is interaction-model-agnostic: the
 // core passes a Binding (never positional proto names) and the adapter never
 // sees the inbound transport — DecodeRequest's product is the upstream intent.
-// ProtoJSON maps fixed protobuf messages to an HTTP/JSON backend. GRPCJSON
-// adds strict unary gRPC message framing around the same descriptor-driven
-// conversion. GraphQL maps GraphQL-over-HTTP envelopes to its single endpoint
-// while preserving the request-defined response shape. Runtime selection
-// between adapters is a separate concern; the server currently selects
-// ProtoJSON.
+// The server negotiates ProtoJSON and JSONJSON for descriptor-backed
+// exchanges with an HTTP/JSON backend. GRPCJSON adds strict unary gRPC
+// message framing around the descriptor-driven protobuf conversion.
+// GraphQL maps GraphQL-over-HTTP envelopes to its single endpoint while
+// preserving the request-defined response shape.
 package adapter
 
 import (
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
@@ -48,101 +49,152 @@ type Adapter interface {
 	EncodeError(b Binding, status int, upstreamJSON []byte) (out []byte, contentType string, err *wireerror.Error)
 }
 
+const (
+	// MediaTypeProtobuf is the external protobuf representation. It aliases the
+	// wire-error media type because wavefront-originated errors always use the
+	// fixed protobuf envelope, regardless of negotiated response codec.
+	MediaTypeProtobuf = wireerror.MediaTypeProtobuf
+	// MediaTypeJSON is the descriptor-validated external JSON representation and
+	// the representation used for every upstream request and response.
+	MediaTypeJSON = "application/json"
+)
+
 // MessageResolver resolves a fully-qualified proto name to its descriptor.
 // bundle.Bundle satisfies it structurally.
 type MessageResolver interface {
 	Message(fullName string) (protoreflect.MessageDescriptor, error)
 }
 
-// ProtoJSON is the reference adapter: protobuf in, JSON to the upstream, and
-// back. It owns no transport and no routing policy.
-type ProtoJSON struct {
-	resolver MessageResolver
+// ProtoJSON converts binary protobuf to and from the backend's JSON shape.
+type ProtoJSON struct{ descriptorAdapter }
+
+// JSONJSON uses protobuf's JSON mapping for the external descriptor.
+type JSONJSON struct{ descriptorAdapter }
+
+func NewProtoJSON(r MessageResolver) *ProtoJSON {
+	return &ProtoJSON{newDescriptorAdapter(r, MediaTypeProtobuf)}
 }
 
-func NewProtoJSON(r MessageResolver) *ProtoJSON { return &ProtoJSON{resolver: r} }
+func NewJSONJSON(r MessageResolver) *JSONJSON {
+	return &JSONJSON{newDescriptorAdapter(r, MediaTypeJSON)}
+}
 
-func (p *ProtoJSON) DecodeRequest(b Binding, in []byte) (UpstreamCall, *wireerror.Error) {
-	md, err := p.resolver.Message(b.RequestMessage())
+// Both external representations use the same message descriptors and OpenAPI
+// discriminator mappings. Only the external serialization differs.
+type descriptorAdapter struct {
+	resolver      MessageResolver
+	mediaType     string
+	jsonMarshal   protojson.MarshalOptions
+	jsonUnmarshal protojson.UnmarshalOptions
+}
+
+func newDescriptorAdapter(r MessageResolver, mediaType string) descriptorAdapter {
+	types := jsonTypeResolver{messages: r, Types: protoregistry.GlobalTypes}
+	return descriptorAdapter{
+		resolver:      r,
+		mediaType:     mediaType,
+		jsonMarshal:   protojson.MarshalOptions{Resolver: types},
+		jsonUnmarshal: protojson.UnmarshalOptions{Resolver: types},
+	}
+}
+
+// jsonTypeResolver resolves Any payloads against the binding's bundle snapshot
+// first, with the protobuf runtime registry as the fallback.
+type jsonTypeResolver struct {
+	*protoregistry.Types
+	messages MessageResolver
+}
+
+func (r jsonTypeResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
+	return r.FindMessageByName(protoreflect.FullName(url[strings.LastIndexByte(url, '/')+1:]))
+}
+
+func (r jsonTypeResolver) FindMessageByName(name protoreflect.FullName) (protoreflect.MessageType, error) {
+	md, err := r.messages.Message(string(name))
+	if err != nil {
+		return r.Types.FindMessageByName(name)
+	}
+	return dynamicpb.NewMessageType(md), nil
+}
+
+func (a *descriptorAdapter) MediaType() string { return a.mediaType }
+
+func (a *descriptorAdapter) DecodeRequest(b Binding, in []byte) (UpstreamCall, *wireerror.Error) {
+	md, err := a.resolver.Message(b.RequestMessage())
 	if err != nil {
 		return UpstreamCall{}, wireerror.DecodeFailed("request_message " + b.RequestMessage() + " is not resolvable")
 	}
-	// A zero-field message is the generator's synthetic Empty, bound to a
-	// bodyless operation (no requestBody). The generator never emits a
-	// zero-field message for a real schema, so this uniquely identifies the
-	// bodyless case: the upstream call carries no body and no Content-Type, so
-	// the upstream GET/path-only POST is clean rather than sending `{}`.
-	if md.Fields().Len() == 0 {
-		return UpstreamCall{Method: b.Method(), Path: b.Route()}, nil
+	call := UpstreamCall{Method: b.Method(), Path: b.Route()}
+	// Synthetic Empty denotes a bodyless operation. Protobuf historically
+	// ignores its bytes. JSON validates any supplied document before dropping it.
+	empty := md.Fields().Len() == 0
+	if empty && (len(in) == 0 || a.mediaType == MediaTypeProtobuf) {
+		return call, nil
+	}
+	unmarshal, format := proto.Unmarshal, "protobuf"
+	if a.mediaType == MediaTypeJSON {
+		unmarshal, format = a.jsonUnmarshal.Unmarshal, "JSON"
 	}
 	msg := dynamicpb.NewMessage(md)
-	if err := proto.Unmarshal(in, msg); err != nil {
-		return UpstreamCall{}, wireerror.DecodeFailed("request body is not valid protobuf for " + b.RequestMessage())
+	if err := unmarshal(in, msg); err != nil {
+		return UpstreamCall{}, wireerror.DecodeFailed("request body is not valid " + format + " for " + b.RequestMessage())
 	}
-	j, err := protojson.Marshal(msg)
+	if empty {
+		return call, nil
+	}
+	wrapped, err := a.jsonMarshal.Marshal(msg)
 	if err != nil {
 		return UpstreamCall{}, wireerror.DecodeFailed("could not re-encode request as JSON")
 	}
-	// Discriminated unions carry a flattened upstream wire shape, but protojson
-	// writes the wrapped proto3-oneof shape; collapse wrapped → flat for the
-	// upstream body (#132). The original bytes pass through when the resolver
-	// does not support discriminators.
-	flat, terr := transformWrappedToFlat(md, p.resolver, j)
-	if terr != nil {
-		return UpstreamCall{}, wireerror.DecodeFailed("could not flatten discriminated union: " + terr.Error())
+	call.Body, err = transformWrappedToFlat(md, a.resolver, wrapped)
+	if err != nil {
+		return UpstreamCall{}, wireerror.DecodeFailed("could not flatten discriminated union: " + err.Error())
 	}
-	return UpstreamCall{
-		Method:      b.Method(),
-		Path:        b.Route(),
-		Body:        flat,
-		ContentType: "application/json",
-	}, nil
+	call.ContentType = MediaTypeJSON
+	return call, nil
 }
 
-func (p *ProtoJSON) EncodeResponse(b Binding, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
-	return p.encodeMessage(b.ResponseMessage(), upstreamJSON)
+func (a *descriptorAdapter) EncodeResponse(b Binding, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
+	return a.encodeMessage(b.ResponseMessage(), upstreamJSON)
 }
 
-// EncodeError encodes an upstream non-success body into the message the bundle
-// binds for (route, status). The adapter is generic over descriptors, so a
-// typed error body reuses the success-path machinery. The caller resolves
-// declared-ness before calling; an unbound status is a programmer error and
-// yields upstream_error.
-func (p *ProtoJSON) EncodeError(b Binding, status int, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
+func (a *descriptorAdapter) EncodeError(b Binding, status int, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
 	name, ok := b.ErrorMessage(status)
 	if !ok {
 		return nil, "", wireerror.UpstreamError("no declared error message for status " + strconv.Itoa(status))
 	}
-	return p.encodeMessage(name, upstreamJSON)
+	return a.encodeMessage(name, upstreamJSON)
 }
 
-// encodeMessage resolves name and encodes upstreamJSON into it. A zero-field
-// synthetic Empty yields no body; any other message round-trips JSON→proto.
-func (p *ProtoJSON) encodeMessage(name string, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
-	md, err := p.resolver.Message(name)
+func (a *descriptorAdapter) encodeMessage(name string, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
+	md, err := a.resolver.Message(name)
 	if err != nil {
 		return nil, "", wireerror.UpstreamError("message " + name + " is not resolvable")
 	}
-	// A zero-field message is the synthetic Empty, bound to a bodyless response
-	// (e.g. an operation whose only declared response is 204). Encode no body
-	// rather than unmarshalling an absent/empty upstream JSON body.
-	if md.Fields().Len() == 0 {
-		return nil, "application/protobuf", nil
+	empty := md.Fields().Len() == 0
+	if empty && (len(upstreamJSON) == 0 || a.mediaType == MediaTypeProtobuf) {
+		return nil, a.mediaType, nil
 	}
-	// Upstream carries the flattened discriminator shape; protojson needs the
-	// wrapped proto3-oneof shape (#132). The original bytes pass through when
-	// the resolver does not support discriminators.
-	wrapped, terr := transformFlatToWrapped(md, p.resolver, upstreamJSON)
-	if terr != nil {
-		return nil, "", wireerror.UpstreamError("could not wrap discriminated union: " + terr.Error())
+	if !empty {
+		upstreamJSON, err = transformFlatToWrapped(md, a.resolver, upstreamJSON)
+		if err != nil {
+			return nil, "", wireerror.UpstreamError("could not wrap discriminated union: " + err.Error())
+		}
 	}
 	msg := dynamicpb.NewMessage(md)
-	if err := protojson.Unmarshal(wrapped, msg); err != nil {
+	if err := a.jsonUnmarshal.Unmarshal(upstreamJSON, msg); err != nil {
 		return nil, "", wireerror.UpstreamError("upstream body did not match " + name)
 	}
-	out, err := proto.Marshal(msg)
+	if empty {
+		return nil, a.mediaType, nil
+	}
+	marshal := proto.Marshal
+	if a.mediaType == MediaTypeJSON {
+		marshal = a.jsonMarshal.Marshal
+	}
+	out, err := marshal(msg)
 	if err != nil {
 		return nil, "", wireerror.UpstreamError("could not encode upstream response")
 	}
-	return out, "application/protobuf", nil
+	return out, a.mediaType, nil
 }

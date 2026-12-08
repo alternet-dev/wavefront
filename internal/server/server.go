@@ -1,7 +1,7 @@
 // Package server is the proxy core: a data-plane listener that runs the
 // negotiate → decode → one upstream call → encode pipeline, and an ops
-// listener for /metrics, /health, /ready. The bundle is held behind an
-// atomic.Pointer (set once at boot; reserved for future hot-swap).
+// listener for /metrics, /health, /ready. Each request uses a single snapshot
+// of the bundle and its codec adapters across reloads.
 package server
 
 import (
@@ -22,9 +22,9 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	"github.com/alternet-dev/wavefront/internal/adapter"
 	"github.com/alternet-dev/wavefront/internal/bundle"
 	"github.com/alternet-dev/wavefront/internal/config"
+	"github.com/alternet-dev/wavefront/internal/negotiate"
 	"github.com/alternet-dev/wavefront/internal/tracing"
 )
 
@@ -44,13 +44,12 @@ const (
 )
 
 type Server struct {
-	cfg     *config.Config
-	bundle  atomic.Pointer[bundle.Bundle]
-	adapter adapter.Adapter
-	client  *http.Client
-	metrics *metrics
-	tracer  *tracing.Exporter
-	logger  *slog.Logger
+	cfg      *config.Config
+	resolver atomic.Pointer[negotiate.Resolver]
+	client   *http.Client
+	metrics  *metrics
+	tracer   *tracing.Exporter
+	logger   *slog.Logger
 	// connStateMap tracks per-connection observability state for the
 	// stdlib-boundary detection. See stdlib_boundary.go for the model.
 	connStateMap sync.Map
@@ -73,7 +72,6 @@ func New(cfg *config.Config) *Server {
 		metrics: newMetrics(),
 		logger:  slog.Default(),
 	}
-	s.adapter = adapter.NewProtoJSON(s) // *Server is the MessageResolver
 	s.tracer = tracing.NewExporter(tracing.Config{
 		Endpoint:    cfg.TracesEndpoint,
 		ServiceName: cfg.TracesServiceName,
@@ -93,10 +91,19 @@ func (s *Server) SetLogger(l *slog.Logger) {
 
 // SetBundle installs the bundle and marks the proxy ready.
 func (s *Server) SetBundle(b *bundle.Bundle) {
-	s.bundle.Store(b)
+	if b == nil {
+		s.resolver.Store(nil)
+		return
+	}
+	s.resolver.Store(negotiate.NewResolver(b))
 }
 
-func (s *Server) Bundle() *bundle.Bundle { return s.bundle.Load() }
+func (s *Server) Bundle() *bundle.Bundle {
+	if r := s.resolver.Load(); r != nil {
+		return r.Bundle()
+	}
+	return nil
+}
 
 // ReloadBundle re-reads the bundle path configured on the server and,
 // on success, atomically swaps the live bundle. On failure, the previous
@@ -111,14 +118,14 @@ func (s *Server) ReloadBundle() error {
 			"err", err, "path", s.cfg.BundlePath)
 		return err
 	}
-	s.bundle.Store(b)
+	s.SetBundle(b)
 	slog.Info("bundle reloaded", "path", s.cfg.BundlePath)
 	return nil
 }
 
 // Message implements adapter.MessageResolver against the current bundle.
 func (s *Server) Message(fullName string) (protoreflect.MessageDescriptor, error) {
-	b := s.bundle.Load()
+	b := s.Bundle()
 	if b == nil {
 		return nil, errors.New("no bundle loaded")
 	}
@@ -162,7 +169,7 @@ func (s *Server) OpsHandler() http.Handler {
 	})
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(headerContentType, plain)
-		if s.bundle.Load() == nil {
+		if s.resolver.Load() == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, "not ready")
 			return

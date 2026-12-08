@@ -2,7 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
-	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,18 +14,18 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
 
-// testFiles builds a self-contained registry: the well-known Timestamp file
-// plus acme.v1 {Ping{string text=1; int32 n=2}, Pong{string text=1;
-// google.protobuf.Timestamp at=2}}. Exercises scalars + a WKT through
-// protojson, the same path the generated bundle will use.
+// testFiles builds a self-contained registry for scalars, Timestamp, and Any
+// with payload types defined by the same descriptor set.
 func testFiles(t *testing.T) *protoregistry.Files {
 	t.Helper()
 	tsFDP := protodesc.ToFileDescriptorProto(timestamppb.File_google_protobuf_timestamp_proto)
+	anyFDP := protodesc.ToFileDescriptorProto(anypb.File_google_protobuf_any_proto)
 
 	str := func(name string, n int32) *descriptorpb.FieldDescriptorProto {
 		return &descriptorpb.FieldDescriptorProto{
@@ -50,21 +50,28 @@ func testFiles(t *testing.T) *protoregistry.Files {
 		TypeName: proto.String(".google.protobuf.Timestamp"),
 		JsonName: proto.String("at"),
 	}
+	anyField := &descriptorpb.FieldDescriptorProto{
+		Name:     proto.String("payload"),
+		Number:   proto.Int32(1),
+		Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+		TypeName: proto.String(".google.protobuf.Any"),
+	}
 
 	acme := &descriptorpb.FileDescriptorProto{
 		Name:       proto.String("acme/v1/types.proto"),
 		Package:    proto.String("acme.v1"),
 		Syntax:     proto.String("proto3"),
-		Dependency: []string{"google/protobuf/timestamp.proto"},
+		Dependency: []string{tsFDP.GetName(), anyFDP.GetName()},
 		MessageType: []*descriptorpb.DescriptorProto{
 			{Name: proto.String("Ping"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), i32("n", 2)}},
 			{Name: proto.String("Pong"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), tsField}},
+			{Name: proto.String("Envelope"), Field: []*descriptorpb.FieldDescriptorProto{anyField}},
 			// Empty mirrors the generator's synthetic zero-field message bound
 			// to bodyless operations: no fields, used to detect the bodyless case.
 			{Name: proto.String("Empty")},
 		},
 	}
-	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{tsFDP, acme}}
+	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{tsFDP, anyFDP, acme}}
 	files, err := protodesc.NewFiles(fds)
 	if err != nil {
 		t.Fatalf("build files: %v", err)
@@ -106,6 +113,78 @@ func msgOf(t *testing.T, files *protoregistry.Files, name string) protoreflect.M
 }
 
 var _ Adapter = (*ProtoJSON)(nil)
+var _ Adapter = (*JSONJSON)(nil)
+
+func TestAdapterMediaTypesAreDistinct(t *testing.T) {
+	resolver := testResolver{testFiles(t)}
+	if got := NewProtoJSON(resolver).MediaType(); got != MediaTypeProtobuf {
+		t.Errorf("ProtoJSON.MediaType() = %q, want %q", got, MediaTypeProtobuf)
+	}
+	if got := NewJSONJSON(resolver).MediaType(); got != MediaTypeJSON {
+		t.Errorf("JSONJSON.MediaType() = %q, want %q", got, MediaTypeJSON)
+	}
+}
+
+func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
+	files := testFiles(t)
+	resolver := testResolver{files}
+	const envelope = "acme.v1.Envelope"
+	b := tb{method: "POST", route: "/x", req: envelope, resp: envelope, errs: map[int]string{409: envelope}}
+	input := []byte(`{"payload":{"@type":"https://example.test/types/acme.v1.Ping","text":"ping","n":7}}`)
+	md := msgOf(t, files, envelope)
+	jsonOptions := protojson.UnmarshalOptions{Resolver: dynamicpb.NewTypes(files)}
+	want := dynamicpb.NewMessage(md)
+	if err := jsonOptions.Unmarshal(input, want); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := proto.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mediaType string
+		adapter   Adapter
+		request   []byte
+		unmarshal func([]byte, proto.Message) error
+	}{
+		{MediaTypeJSON, NewJSONJSON(resolver), input, jsonOptions.Unmarshal},
+		{MediaTypeProtobuf, NewProtoJSON(resolver), binary, proto.Unmarshal},
+	} {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			checkPayload := func(t *testing.T, body []byte, unmarshal func([]byte, proto.Message) error) {
+				t.Helper()
+				msg := dynamicpb.NewMessage(md)
+				if err := unmarshal(body, msg); err != nil {
+					t.Fatal(err)
+				}
+				if !proto.Equal(msg, want) {
+					t.Errorf("envelope = %v, want %v", msg, want)
+				}
+			}
+			t.Run("request", func(t *testing.T) {
+				call, werr := tc.adapter.DecodeRequest(b, tc.request)
+				if werr != nil {
+					t.Fatal(werr)
+				}
+				checkPayload(t, call.Body, jsonOptions.Unmarshal)
+			})
+			t.Run("response", func(t *testing.T) {
+				out, ct, werr := tc.adapter.EncodeResponse(b, input)
+				if werr != nil || ct != tc.mediaType {
+					t.Fatalf("EncodeResponse content type = %q, error = %v", ct, werr)
+				}
+				checkPayload(t, out, tc.unmarshal)
+			})
+			t.Run("declared error", func(t *testing.T) {
+				out, ct, werr := tc.adapter.EncodeError(b, 409, input)
+				if werr != nil || ct != tc.mediaType {
+					t.Fatalf("EncodeError content type = %q, error = %v", ct, werr)
+				}
+				checkPayload(t, out, tc.unmarshal)
+			})
+		})
+	}
+}
 
 func TestDecodeRequestProtoToJSON(t *testing.T) {
 	files := testFiles(t)
@@ -146,6 +225,48 @@ func TestDecodeRequestInvalidProtobuf(t *testing.T) {
 	_, werr := a.DecodeRequest(tb{method: "POST", route: "/x", req: "acme.v1.Ping", resp: "acme.v1.Pong"}, []byte("\xde\xad\xbe\xef not proto"))
 	if werr == nil || werr.Code() != "decode_failed" {
 		t.Fatalf("want decode_failed, got %v", werr)
+	}
+}
+
+func TestDecodeRequestJSONToCanonicalJSON(t *testing.T) {
+	files := testFiles(t)
+	a := NewJSONJSON(testResolver{files})
+
+	call, werr := a.DecodeRequest(
+		tb{method: "POST", route: "/v3/x", req: "acme.v1.Ping", resp: "acme.v1.Pong"},
+		[]byte(`{ "n": 7, "text": "hi" }`),
+	)
+	if werr != nil {
+		t.Fatalf("DecodeRequest: %v", werr)
+	}
+	if call.Method != "POST" || call.Path != "/v3/x" {
+		t.Errorf("method/path = %q %q", call.Method, call.Path)
+	}
+	if call.ContentType != MediaTypeJSON {
+		t.Errorf("ContentType = %q, want %q", call.ContentType, MediaTypeJSON)
+	}
+	msg := dynamicpb.NewMessage(msgOf(t, files, "acme.v1.Ping"))
+	if err := protojson.Unmarshal(call.Body, msg); err != nil {
+		t.Fatalf("upstream body is not descriptor-valid JSON: %v (body=%s)", err, call.Body)
+	}
+	if got := msg.Get(msg.Descriptor().Fields().ByName("text")).String(); got != "hi" {
+		t.Errorf("decoded text = %q", got)
+	}
+	if got := msg.Get(msg.Descriptor().Fields().ByName("n")).Int(); got != 7 {
+		t.Errorf("decoded n = %d", got)
+	}
+}
+
+func TestDecodeRequestJSONRejectsMalformedAndUnknownFields(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	binding := tb{method: "POST", route: "/x", req: "acme.v1.Ping", resp: "acme.v1.Pong"}
+	for _, in := range [][]byte{
+		[]byte(`{"text":`),
+		[]byte(`{"text":"hi","unknown":true}`),
+	} {
+		if _, werr := a.DecodeRequest(binding, in); werr == nil || werr.Code() != "decode_failed" {
+			t.Errorf("DecodeRequest(%q) error = %v, want decode_failed", in, werr)
+		}
 	}
 }
 
@@ -190,6 +311,40 @@ func TestEncodeResponseEmptyMessageReturnsNoBody(t *testing.T) {
 	}
 }
 
+func TestEncodeJSONEmptyMessageValidatesUpstreamBody(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	b := tb{resp: "acme.v1.Empty", errs: map[int]string{409: "acme.v1.Empty"}}
+	for _, tc := range []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{name: "absent", ok: true},
+		{name: "empty object", body: `{}`, ok: true},
+		{name: "malformed", body: `{`},
+		{name: "unknown field", body: `{"extra":1}`},
+		{name: "non-object", body: `null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(path string, out []byte, ct string, werr *wireerror.Error) {
+				if !tc.ok {
+					if werr == nil || werr.Code() != "upstream_error" {
+						t.Errorf("%s: error = %v, want upstream_error", path, werr)
+					}
+					return
+				}
+				if werr != nil || len(out) != 0 || ct != MediaTypeJSON {
+					t.Errorf("%s: body = %q, content type = %q, error = %v, want empty JSON response", path, out, ct, werr)
+				}
+			}
+			out, ct, werr := a.EncodeResponse(b, []byte(tc.body))
+			check("success", out, ct, werr)
+			out, ct, werr = a.EncodeError(b, 409, []byte(tc.body))
+			check("declared error", out, ct, werr)
+		})
+	}
+}
+
 func TestEncodeResponseJSONToProtoWithWKT(t *testing.T) {
 	files := testFiles(t)
 	a := NewProtoJSON(testResolver{files})
@@ -206,15 +361,7 @@ func TestEncodeResponseJSONToProtoWithWKT(t *testing.T) {
 	if err := proto.Unmarshal(out, pong); err != nil {
 		t.Fatalf("out not valid protobuf for Pong: %v", err)
 	}
-	if got := pong.Get(pong.Descriptor().Fields().ByName("text")).String(); got != "ok" {
-		t.Errorf("decoded text = %q", got)
-	}
-	atv := pong.Get(pong.Descriptor().Fields().ByName("at")).Message()
-	secs := atv.Get(atv.Descriptor().Fields().ByName("seconds")).Int()
-	want, _ := time.Parse(time.RFC3339, "2026-05-17T00:00:00Z")
-	if secs != want.Unix() {
-		t.Errorf("decoded timestamp seconds = %d, want %d", secs, want.Unix())
-	}
+	checkPongWithTimestamp(t, pong)
 }
 
 func TestEncodeResponseInvalidJSON(t *testing.T) {
@@ -225,12 +372,85 @@ func TestEncodeResponseInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestEncodeResponseJSONToJSONWithWKT(t *testing.T) {
+	files := testFiles(t)
+	a := NewJSONJSON(testResolver{files})
+
+	out, ct, werr := a.EncodeResponse(
+		tb{method: "POST", route: "/x", req: "acme.v1.Ping", resp: "acme.v1.Pong"},
+		[]byte(`{"text":"ok","at":"2026-05-17T00:00:00Z"}`),
+	)
+	if werr != nil {
+		t.Fatalf("EncodeResponse: %v", werr)
+	}
+	if ct != MediaTypeJSON {
+		t.Errorf("contentType = %q, want %q", ct, MediaTypeJSON)
+	}
+	pong := dynamicpb.NewMessage(msgOf(t, files, "acme.v1.Pong"))
+	if err := protojson.Unmarshal(out, pong); err != nil {
+		t.Fatalf("out not valid JSON for Pong: %v (out=%s)", err, out)
+	}
+	checkPongWithTimestamp(t, pong)
+}
+
+func checkPongWithTimestamp(t *testing.T, pong *dynamicpb.Message) {
+	t.Helper()
+	fields := pong.Descriptor().Fields()
+	if got := pong.Get(fields.ByName("text")).String(); got != "ok" {
+		t.Errorf("decoded text = %q", got)
+	}
+	at := fields.ByName("at")
+	if !pong.Has(at) {
+		t.Fatal("decoded Pong is missing its timestamp")
+	}
+	ts := pong.Get(at).Message()
+	seconds := ts.Get(ts.Descriptor().Fields().ByName("seconds")).Int()
+	nanos := ts.Get(ts.Descriptor().Fields().ByName("nanos")).Int()
+	got := time.Unix(seconds, nanos)
+	want := time.Date(2026, time.May, 17, 0, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("decoded timestamp = %s, want %s", got.UTC(), want)
+	}
+}
+
+func TestEncodeErrorJSONTypesDeclaredStatus(t *testing.T) {
+	files := testFiles(t)
+	a := NewJSONJSON(testResolver{files})
+	b := tb{method: "POST", route: "/v3/echo", req: "acme.v1.Ping", resp: "acme.v1.Pong",
+		errs: map[int]string{409: "acme.v1.Ping"}}
+
+	out, ct, werr := a.EncodeError(b, 409, []byte(`{"n":42,"text":"conflict"}`))
+	if werr != nil {
+		t.Fatalf("EncodeError: %v", werr)
+	}
+	if ct != MediaTypeJSON {
+		t.Errorf("content-type = %q, want %q", ct, MediaTypeJSON)
+	}
+	msg := dynamicpb.NewMessage(msgOf(t, files, "acme.v1.Ping"))
+	if err := protojson.Unmarshal(out, msg); err != nil {
+		t.Fatalf("output is not JSON acme.v1.Ping: %v", err)
+	}
+	if got := msg.Get(msg.Descriptor().Fields().ByName("n")).Int(); got != 42 {
+		t.Errorf("decoded n = %d, want 42", got)
+	}
+}
+
 func TestUnresolvableBindingIsTypedError(t *testing.T) {
-	a := NewProtoJSON(testResolver{testFiles(t)})
-	_, werr := a.DecodeRequest(tb{method: "POST", route: "/x", req: "acme.v1.Ghost", resp: "acme.v1.Pong"}, []byte{})
-	var we *wireerror.Error
-	if !errors.As(error(werr), &we) {
-		t.Fatalf("want *wireerror.Error, got %v", werr)
+	resolver := testResolver{testFiles(t)}
+	binding := tb{method: "POST", route: "/x", req: "acme.v1.Ghost", resp: "acme.v1.Pong"}
+	for _, tc := range []struct {
+		name string
+		a    Adapter
+		body []byte
+	}{
+		{"protobuf", NewProtoJSON(resolver), nil},
+		{"json", NewJSONJSON(resolver), []byte(`{}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, werr := tc.a.DecodeRequest(binding, tc.body); werr == nil || werr.Code() != "decode_failed" {
+				t.Fatalf("want decode_failed for unknown request message, got %v", werr)
+			}
+		})
 	}
 }
 
@@ -263,6 +483,112 @@ func TestEncodeErrorUnboundStatusIsUpstreamError(t *testing.T) {
 	b := tb{method: "POST", route: "/v3/echo", resp: "acme.v1.Pong", errs: nil}
 	if _, _, werr := a.EncodeError(b, 409, []byte(`{}`)); werr == nil {
 		t.Fatal("EncodeError on an unbound status returned nil error; want upstream_error")
+	}
+}
+
+// TestEncodeErrorJSONUnboundStatusIsUpstreamError pins the JSONJSON side of the
+// unbound-status rule: a status with no declared error message is a bundle-
+// level programmer error on either adapter and must surface as upstream_error.
+func TestEncodeErrorJSONUnboundStatusIsUpstreamError(t *testing.T) {
+	files := testFiles(t)
+	a := NewJSONJSON(testResolver{files})
+	b := tb{method: "POST", route: "/v3/echo", resp: "acme.v1.Pong", errs: nil}
+	_, _, werr := a.EncodeError(b, 409, []byte(`{}`))
+	if werr == nil {
+		t.Fatal("EncodeError on an unbound status returned nil error; want upstream_error")
+	}
+	if werr.Code() != "upstream_error" {
+		t.Errorf("code = %q, want upstream_error", werr.Code())
+	}
+}
+
+// TestDecodeRequestEmptyMessageSendsNoBodyJSON: a zero-field request_message
+// through the JSON adapter must also send no body and no Content-Type — the
+// bodyless path is codec-independent and must hold for JSONJSON as it does for
+// ProtoJSON.
+func TestDecodeRequestEmptyMessageSendsNoBodyJSON(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+
+	call, werr := a.DecodeRequest(tb{method: "GET", route: "/v3/items/{id}", req: "acme.v1.Empty", resp: "acme.v1.Pong"}, nil)
+	if werr != nil {
+		t.Fatalf("DecodeRequest: %v", werr)
+	}
+	if call.Method != "GET" || call.Path != "/v3/items/{id}" {
+		t.Errorf("method/path = %q %q", call.Method, call.Path)
+	}
+	if len(call.Body) != 0 {
+		t.Errorf("Body = %q, want empty (bodyless upstream call must not send {})", call.Body)
+	}
+	if call.ContentType != "" {
+		t.Errorf("ContentType = %q, want empty (no body declares no envelope)", call.ContentType)
+	}
+}
+
+// TestEncodeResponseInvalidJSONForJSONJSON: invalid upstream JSON through the
+// JSON adapter must surface as upstream_error, not a panic or nil error — the
+// same invariant that ProtoJSON holds for descriptor-invalid upstream bodies.
+func TestEncodeResponseInvalidJSONForJSONJSON(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	_, _, werr := a.EncodeResponse(tb{method: "POST", route: "/x", req: "acme.v1.Ping", resp: "acme.v1.Pong"}, []byte("definitely not json"))
+	if werr == nil || werr.Code() != "upstream_error" {
+		t.Fatalf("want upstream_error, got %v", werr)
+	}
+}
+
+// TestJSONJSONBodylessRejectsMalformedBody: bytes supplied against a
+// zero-field request_message must be descriptor-validated. Malformed JSON
+// surfaces as decode_failed instead of being silently discarded; the JSON
+// adapter advertises descriptor validation on every body.
+func TestJSONJSONBodylessRejectsMalformedBody(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	_, werr := a.DecodeRequest(
+		tb{method: "POST", route: "/v3/items", req: "acme.v1.Empty", resp: "acme.v1.Pong"},
+		[]byte("not json"),
+	)
+	if werr == nil {
+		t.Fatal("DecodeRequest accepted malformed JSON against Empty; want decode_failed")
+	}
+	if werr.Code() != "decode_failed" {
+		t.Errorf("code = %q, want decode_failed", werr.Code())
+	}
+}
+
+// TestJSONJSONBodylessRejectsUnknownFields: a body with fields the
+// zero-field request_message does not declare must fail validation. The
+// adapter contract is that unknown fields are a client contract breach, not
+// a silently accepted payload — the bodyless path is no exception.
+func TestJSONJSONBodylessRejectsUnknownFields(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	_, werr := a.DecodeRequest(
+		tb{method: "POST", route: "/v3/items", req: "acme.v1.Empty", resp: "acme.v1.Pong"},
+		[]byte(`{"unexpected":1}`),
+	)
+	if werr == nil {
+		t.Fatal("DecodeRequest accepted unknown fields against Empty; want decode_failed")
+	}
+	if werr.Code() != "decode_failed" {
+		t.Errorf("code = %q, want decode_failed", werr.Code())
+	}
+}
+
+// TestJSONJSONBodylessAcceptsEmptyObject: a syntactically valid body carrying
+// no declared fields is still a bodyless binding. The descriptor validates
+// (no unknown fields), and the upstream call stays bodyless rather than
+// forwarding `{}` to the backend.
+func TestJSONJSONBodylessAcceptsEmptyObject(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	call, werr := a.DecodeRequest(
+		tb{method: "POST", route: "/v3/items", req: "acme.v1.Empty", resp: "acme.v1.Pong"},
+		[]byte(`{}`),
+	)
+	if werr != nil {
+		t.Fatalf("DecodeRequest: %v", werr)
+	}
+	if len(call.Body) != 0 {
+		t.Errorf("Body = %q, want empty", call.Body)
+	}
+	if call.ContentType != "" {
+		t.Errorf("ContentType = %q, want empty", call.ContentType)
 	}
 }
 
@@ -371,6 +697,45 @@ func newDiscResolver(t *testing.T) discResolver {
 			"acme.v1.Env.PetVariant": {prop: "petType", mapping: map[string]string{"cat": "cat", "dog": "dog"}},
 		},
 	}
+}
+
+func TestJSONDiscriminatorAtBackendBoundary(t *testing.T) {
+	a := NewJSONJSON(newDiscResolver(t))
+	const message = "acme.v1.Env.PetVariant"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	flat := map[string]any{"petType": "dog", "woof": "bark"}
+	wrapped := map[string]any{"dog": map[string]any{"woof": "bark"}}
+	assertJSON := func(t *testing.T, body []byte, want map[string]any) {
+		t.Helper()
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("body = %s, want %v (JSON error %v)", body, want, err)
+		}
+	}
+
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(`{"dog":{"woof":"bark"}}`))
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		assertJSON(t, call.Body, flat)
+	})
+	checkReply := func(t *testing.T, body []byte, ct string, werr *wireerror.Error) {
+		t.Helper()
+		if werr != nil || ct != MediaTypeJSON {
+			t.Fatalf("content type = %q, error = %v", ct, werr)
+		}
+		assertJSON(t, body, wrapped)
+	}
+	upstream := []byte(`{"petType":"dog","woof":"bark"}`)
+	t.Run("success", func(t *testing.T) {
+		body, ct, werr := a.EncodeResponse(b, upstream)
+		checkReply(t, body, ct, werr)
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, ct, werr := a.EncodeError(b, 409, upstream)
+		checkReply(t, body, ct, werr)
+	})
 }
 
 // TestEncodeResponseFlattensFlatUpstreamToTypedOneof: the adapter wraps the

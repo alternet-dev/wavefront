@@ -1,7 +1,5 @@
-// Package negotiate resolves the contract the client declared. It matches
-// the inbound (path, method, contract-version header) tuple verbatim against
-// the loaded bundle; missing, blank, or unknown version ⇒ a typed
-// unsupported_contract_version error, never a silent best-guess.
+// Package negotiate resolves a client's versioned binding and negotiated
+// request and response codecs against one bundle snapshot.
 package negotiate
 
 import (

@@ -13,15 +13,15 @@ declarative edge so the internal API stays singular and free to evolve.
 
 ## The selector axis
 
-Every request carries selectors that pick which transform profile applies.
-`wavefront` always resolves on the contract **version** and can refine that
-resolution with optional `profile`, `tenant`, and `cohort` selectors. The
-model is general: the same engine, bundle format, and transform vocabulary
-can extend to other selectors.
+Every request carries selectors that determine how it is interpreted.
+`wavefront` always resolves on the contract **version** and the negotiated
+**codec**, and can refine that resolution with optional `profile`, `tenant`,
+and `cohort` selectors. The model is general: the same engine, bundle format,
+and transform vocabulary can extend to other selectors.
 
 - **version** — the client's external contract version. The required base
   selector.
-- **codec** — content negotiation (protobuf / CBOR / JSON ⇄ internal JSON).
+- **codec** — content negotiation (protobuf or JSON ⇄ internal JSON).
 - **profile** — client surface (mobile / web / TV) → BFF-shaped responses.
 - **tenant** — partner/tenant key → negotiated field names/units.
 - **cohort** — migration cohort → old contract over a rewritten backend.
@@ -29,8 +29,8 @@ can extend to other selectors.
 `profile`, `tenant`, and `cohort` are optional exact-match refinements of the
 version selector, carried by configurable request headers. They are opaque
 resolution inputs, not identities: `wavefront` does not authenticate,
-authorize, or otherwise interpret them. `codec` is designed-for, not yet
-built. This selector generality is why `wavefront` is not "a protobuf gateway."
+authorize, or otherwise interpret them. This selector generality is why
+`wavefront` is not "a protobuf gateway."
 
 ## Vocabulary
 
@@ -42,12 +42,12 @@ built. This selector generality is why `wavefront` is not "a protobuf gateway."
 - **Contract version** — an external contract a client speaks.
 - **Transform** — the declarative request/response mapping for a selector
   value: field add / rename / optionalize / default / coerce; route remap.
-- **Adapter** — a codec pair (decode external, encode external). `protobuf ↔
-  OpenAPI/JSON` is the reference adapter. The adapter package also provides a
-  unary gRPC framing variant: it unwraps one uncompressed gRPC message before
-  the same descriptor-driven conversion and frames the encoded reply. Listener
-  protocol support and runtime adapter selection remain transport concerns, not
-  codec behavior.
+- **Adapter** — a codec pair (decode external, encode external). The shipped
+  protobuf and descriptor-validated JSON adapters both target OpenAPI/JSON.
+  The adapter package also provides a unary gRPC framing variant: it unwraps
+  one uncompressed gRPC message before the same descriptor-driven conversion
+  and frames the encoded reply. Listener protocol support and runtime adapter
+  selection remain transport concerns, not codec behavior.
 - **Target (upstream)** — an internal HTTP/JSON backend. A deployment
   configures a default target plus, optionally, named targets; a contract
   version routes to one.
@@ -59,18 +59,14 @@ the corresponding reply. This boundary covers interaction models as well as
 body codecs: the core does not assume that an inbound route is also the
 upstream route or that every response has one descriptor-fixed shape.
 
-`ProtoJSON` is the adapter selected by the server today. It decodes a binding's
-protobuf request into JSON for the bound HTTP route and encodes the bound JSON
-response back to protobuf. `GraphQL` implements the GraphQL-over-HTTP exchange
-at the same boundary: a valid JSON GraphQL request becomes one
-`POST /graphql`, and the request-shaped JSON response is preserved rather than
-encoded through a fixed `response_message`. GraphQL document and schema
-validation remain the upstream GraphQL server's responsibility.
+The server selects `ProtoJSON` or `JSONJSON` for each request and response
+through [HTTP content negotiation](protocol.md#codec-negotiation). Both use
+the binding's route and message descriptors.
 
-The running server does not yet select between adapters per request. That is
-the separate codec-selector/content-negotiation concern; adding the GraphQL
-transport adapter does not silently change the existing protobuf wire
-contract.
+The adapter package also implements the GraphQL-over-HTTP exchange for future
+server integration. `GraphQL` turns a valid JSON GraphQL request into one
+`POST /graphql` and preserves the response shape selected by the GraphQL
+document. The upstream GraphQL server validates the document and schema.
 
 ## Delivery model
 

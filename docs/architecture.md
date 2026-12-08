@@ -7,17 +7,21 @@ Implementation shape — package layout and the request path.
 - **bundle** (`internal/bundle/`) — loads + validates the descriptor bundle: a
   directory of immutable per-version layers plus the operator-owned
   `resolution.yaml`. Read-only; loaded once at boot; fail-fast on invalid.
-- **negotiate** (`internal/negotiate/`) — resolves the contract serving a
-  request from its `(URL.Path, Method, X-Api-Contract-Version)` against the
-  loaded bundle; maps to a transform profile or a typed error.
+- **negotiate** (`internal/negotiate/`) — resolves the route binding, request
+  decoder, and response encoder together. The selector carries the path, method,
+  contract version, optional profile/tenant/cohort, and both negotiated media
+  types.
 - **adapter** (`internal/adapter/`) — codec and interaction-model pairs. An
-  adapter decodes inbound bytes into one complete upstream call and encodes the
-  corresponding response. `ProtoJSON` is selected by the server and handles
-  raw protobuf; `GRPCJSON` adds strict unary gRPC message framing around the
-  same descriptor-driven conversion; `GraphQL` implements the single-endpoint,
-  request-shaped GraphQL exchange behind the same boundary, ready for separate
-  runtime-selection work. The server transport, not the adapter, owns HTTP/2
-  routing and `grpc-status` trailers.
+  adapter decodes inbound bytes into one complete upstream call and encodes
+  the corresponding response. The server negotiates between `ProtoJSON` and
+  `JSONJSON`, which share descriptor validation and discriminator conversion.
+  Both flatten a mapped oneof for the upstream request and wrap it again when
+  encoding a successful reply or a declared error.
+  `GRPCJSON` wraps the same conversion in strict unary gRPC message framing.
+  `GraphQL` implements the single-endpoint, request-shaped GraphQL exchange
+  behind the same boundary. Both are available at the adapter boundary for
+  future server integration. A gRPC transport owns HTTP/2 routing and
+  `grpc-status` trailers.
 - **transform** (`internal/transform/`) — applies the declarative mapping
   (add/rename/optionalize/default/coerce, route remap) in both directions.
 - **server** (`internal/server/`) — `net/http` TCP listener, optional
@@ -27,16 +31,18 @@ Implementation shape — package layout and the request path.
 
 ## Request path
 
-`server` accepts → route gate (path+method) → `negotiate` resolves the
-contract on (path, method, contract-version, profile, tenant, cohort) → `adapter` decodes → `transform`
-maps request → `server` calls the resolved upstream → `transform` maps response
-→ `adapter` encodes → `server` responds. On any failure, a typed error is
-encoded in the client's contract version.
+`server` accepts → route gate (path+method) → content negotiation normalizes
+`Content-Type` and `Accept` to media types → `negotiate` resolves the binding
+and adapters from the selector → the request adapter decodes →
+`transform` maps request → `server` calls the resolved upstream → `transform`
+maps response → the response adapter encodes → `server` responds. On any
+wavefront-originated failure, the fixed protobuf error type is returned.
 
 ## Concurrency model
 
-One goroutine per request, bounded. No shared mutable routing state beyond the
-loaded bundle, held behind an `atomic.Pointer` and set once at boot.
+Each request takes one resolver snapshot. On reload, the server atomically
+installs a resolver whose adapters use the new bundle’s descriptors and
+discriminator mappings. In-flight requests finish with their original resolver.
 
 ## Memory bounds
 
