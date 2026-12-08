@@ -14,10 +14,5 @@ cp LICENSE-MIT LICENSE-APACHE README.md "$output_dir/$stage/"
 
 archive_path="$output_dir/$archive"
 COPYFILE_DISABLE=1 tar -czf "$archive_path" -C "$output_dir" "$stage"
-if [[ "${GOOS:-}" == linux ]]; then
-  # Keep the published dist/ path used by existing Linux checksum commands.
-  shasum -a 256 "$archive_path" > "$archive_path.sha256"
-else
-  cd "$output_dir"
-  shasum -a 256 "$archive" > "$archive.sha256"
-fi
+# Keep the published dist/ path used by existing checksum commands.
+shasum -a 256 "$archive_path" > "$archive_path.sha256"

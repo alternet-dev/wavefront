@@ -146,58 +146,22 @@ request.
 
 Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
 and publishes the two Linux CLI tarballs and the multi-architecture container
-image. Wait until the tag's GitHub release is visible before uploading the
-Apple Silicon macOS CLI from the maintainer's Mac.
+image. After both are published, the Linux tap job updates the Homebrew formula
+with the Linux checksums and the source revision for macOS. For a direct source
+build on macOS, see the [installation instructions](../README.md#install).
 
-Use a clean checkout and the Go version in `go.mod`. Authenticate `gh` with
-access to publish release assets for `alternet-dev/wavefront`, then run:
-
-```bash
-tag=v0.8.0 # Replace with the release tag.
-git fetch origin tag "$tag"
-git switch --detach "$tag"
-bash scripts/release/upload-macos.sh "$tag"
-```
-
-The script checks that `HEAD` matches the pushed tag and the checkout is clean.
-It builds `wavefront-bundle` for `darwin/arm64`, then uploads the tarball and
-its `.sha256` file to the existing release.
-
-The script signals GitHub after both macOS files upload successfully. The
-Linux tap job checks for both macOS files after the hosted release finishes
-and again when it receives the upload notification. Once both files are
-available and the tag's image manifest and GitHub release jobs have succeeded,
-the tap job reads the three CLI checksums and publishes the Homebrew formula.
-Tap updates run one at a time. The tap records the original tag-push workflow
-run with each formula update. The job checks the highest run number recorded
-in the formula's Git history, including when a maintainer has since edited the
-formula. For an older formula without a recorded run, the job uses its
-release URLs to look up the original tag-push run. The job stops before
-editing the tap if it cannot identify that run. Only a later tag-push run
-can update the formula, including for a maintenance release with a lower
-version number. A notification retry leaves the published formula in place.
-
-Download the two macOS files into the same empty directory and check the
-archive before extracting it:
+For a Linux CLI download, put the archive and its checksum in `dist/` and run
+the checksum verification from the parent directory:
 
 ```bash
-archive="wavefront-bundle-${tag}-aarch64-apple-darwin.tar.gz"
-gh release download "$tag" --repo alternet-dev/wavefront \
+tag=v0.7.4 # Replace with the release tag.
+target=x86_64-unknown-linux-gnu # Use aarch64-unknown-linux-gnu for ARM64.
+archive="wavefront-bundle-${tag}-${target}.tar.gz"
+mkdir -p dist
+gh release download "$tag" --repo alternet-dev/wavefront --dir dist \
   --pattern "$archive" --pattern "$archive.sha256"
-shasum -a 256 -c "$archive.sha256"
+shasum -a 256 -c "dist/$archive.sha256"
 ```
-
-For a Linux CLI download, put both files in `dist/` and run
-`shasum -a 256 -c "dist/$archive.sha256"` from the parent directory, with
-`archive` set to the Linux tarball's name.
-
-If the upload fails, the script prints the directory containing both files.
-Use `gh release upload` with the files still missing from the release, then
-rerun `bash scripts/release/upload-macos.sh "$tag"` to notify GitHub. If the
-script warns that the Homebrew notification failed, rerun the same command.
-When both files are already attached, the script skips the build and upload
-and sends the notification. The command exits successfully once both files
-are attached, even if the notification fails.
 
 ## Failure modes
 

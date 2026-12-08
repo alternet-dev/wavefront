@@ -61,12 +61,22 @@ It IS NOT:
 
 ## Install
 
-The `wavefront-bundle` CLI is published to the alternet-dev Homebrew tap as a
-prebuilt binary (no Go toolchain required):
+The alternet-dev Homebrew tap installs the `wavefront-bundle` CLI. It uses a
+prebuilt binary on Linux and builds from the tagged source with Go on macOS.
 
 ```bash
 brew install alternet-dev/tap/wavefront-bundle
 ```
+
+To build the CLI directly on macOS, install the Go toolchain version listed in
+[`go.mod`](go.mod) at the release tag and run:
+
+```bash
+tag=v0.7.4 # Replace with the release tag you want to install.
+CGO_ENABLED=0 go install "github.com/alternet-dev/wavefront/cmd/wavefront-bundle@$tag"
+```
+
+Go places the executable in `GOBIN` or, if unset, in `$(go env GOPATH)/bin`.
 
 The Homebrew formula installs only the CLI. The proxy server is distributed
 exclusively as the multi-arch container image at

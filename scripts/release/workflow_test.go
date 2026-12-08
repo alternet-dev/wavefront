@@ -12,14 +12,21 @@ import (
 )
 
 type releaseWorkflow struct {
-	On struct {
-		RepositoryDispatch struct{ Types []string } `yaml:"repository_dispatch"`
-	}
+	On   map[string]yaml.Node
 	Jobs map[string]struct {
 		If          string
+		RunsOn      string `yaml:"runs-on"`
 		Needs       yaml.Node
 		Concurrency yaml.Node
-		Steps       []struct{ Name, Run, If string }
+		Strategy    struct {
+			Matrix struct {
+				Include []struct{ Runner, Platform, Goos, Target string }
+			}
+		}
+		Steps []struct {
+			Name, Run string
+			Env       map[string]string
+		}
 	}
 }
 
@@ -36,138 +43,61 @@ func readReleaseWorkflow(t *testing.T) releaseWorkflow {
 	return workflow
 }
 
-func TestTapPublicationRequiresHostedRelease(t *testing.T) {
-	for _, tool := range []string{"bash", "jq"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s is required for the tap publication test", tool)
+func TestReleasePublishesOnLinux(t *testing.T) {
+	workflow := readReleaseWorkflow(t)
+	push, ok := workflow.On["push"]
+	var trigger struct{ Tags []string }
+	if !ok || len(workflow.On) != 1 || push.Decode(&trigger) != nil || strings.Join(trigger.Tags, " ") != "v*" {
+		t.Error("expected tag pushes to be the only release trigger")
+	}
+	for name, job := range workflow.Jobs {
+		if job.RunsOn == "${{ matrix.runner }}" {
+			if len(job.Strategy.Matrix.Include) == 0 {
+				t.Errorf("%s has no matrix runners", name)
+			}
+			for _, entry := range job.Strategy.Matrix.Include {
+				if !strings.HasPrefix(entry.Runner, "ubuntu-") {
+					t.Errorf("%s uses a non-Linux runner: %q", name, entry.Runner)
+				}
+				if entry.Target != "" && (entry.Goos != "linux" || !strings.HasSuffix(entry.Target, "-linux-gnu")) {
+					t.Errorf("%s publishes a non-Linux binary: %q", name, entry.Target)
+				}
+				if entry.Platform != "" && !strings.HasPrefix(entry.Platform, "linux/") {
+					t.Errorf("%s publishes a non-Linux image: %q", name, entry.Platform)
+				}
+			}
+		} else if !strings.HasPrefix(job.RunsOn, "ubuntu-") {
+			t.Errorf("%s uses a non-Linux runner: %q", name, job.RunsOn)
 		}
 	}
-
-	workflow := readReleaseWorkflow(t)
-	types := workflow.On.RepositoryDispatch.Types
-	if len(types) != 1 || types[0] != "macos-release-uploaded" {
-		t.Errorf("expected the release workflow to listen for the macOS upload, got %v", types)
+	for _, step := range workflow.Jobs["gh-release"].Steps {
+		if strings.Contains(step.Run, "upload-macos") {
+			t.Errorf("%s refers to the retired macOS upload", step.Name)
+		}
 	}
-	tap := workflow.Jobs["update-tap"]
+	if _, err := os.Stat("upload-macos.sh"); !os.IsNotExist(err) {
+		t.Errorf("expected the macOS upload script to be absent, got %v", err)
+	}
+}
+
+func TestTapPublicationRequiresHostedRelease(t *testing.T) {
+	tap := readReleaseWorkflow(t).Jobs["update-tap"]
 	var needs []string
 	if err := tap.Needs.Decode(&needs); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(tap.If, "github.event_name == 'repository_dispatch'") ||
-		!strings.Contains(tap.If, "needs.manifest.result == 'success'") ||
-		!strings.Contains(tap.If, "needs.gh-release.result == 'success'") ||
-		strings.Join(needs, " ") != "manifest gh-release" {
-		t.Errorf("the tap job must also run after a successful hosted release, got if %q, needs %v", tap.If, needs)
+	if strings.Join(needs, " ") != "manifest gh-release" || tap.If != "" {
+		t.Errorf("expected tap publication after the image and Linux assets publish, got if %q, needs %v", tap.If, needs)
 	}
-	var gate string
 	for _, step := range tap.Steps {
-		if step.Name == "Check tap prerequisites" {
-			gate = step.Run
-		}
-		if step.Name == "Mint tap-write token" || step.Name == "Publish formula to homebrew-tap" {
-			if gate == "" || step.If != "steps.ready.outputs.publish == 'true'" {
-				t.Errorf("%s must follow the readiness check and run only when ready", step.Name)
+		if step.Name == "Publish formula to homebrew-tap" {
+			if step.Env["TAG_PUSH_RUN"] != "${{ github.run_number }}" {
+				t.Errorf("expected the tap to record the tag-push run directly, got %q", step.Env["TAG_PUSH_RUN"])
 			}
+			return
 		}
 	}
-	if gate == "" {
-		t.Fatal("expected update-tap to check the hosted release before publishing")
-	}
-
-	bin := t.TempDir()
-	writeReleaseFixture(t, filepath.Join(bin, "git"), `#!/bin/bash
-set -eu
-[[ $# == 2 && $1 == rev-parse && $2 == HEAD ]]
-printf '%s\n' "$CHECKOUT_COMMIT"
-`, 0o755)
-	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
-set -eu
-case "$*" in
-  *"/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$TAG --data-urlencode head_sha=$COMMIT --data-urlencode per_page=1")
-    if [[ -n "$RELEASE_JOBS" ]]; then
-      printf '{"workflow_runs":[{"id":123,"run_number":17,"status":"%s"}]}\n' "$RELEASE_STATUS"
-    else
-      printf '{"workflow_runs":[]}\n'
-    fi ;;
-  *"/runs/123/jobs")
-    printf '{"jobs":%s}\n' "$RELEASE_JOBS" ;;
-  *) exit 1 ;;
-esac
-`, 0o755)
-	writeReleaseFixture(t, filepath.Join(bin, "gh"), `#!/bin/bash
-set -eu
-[[ $# == 7 && $1 == release && $2 == view && $3 == "$TAG" ]]
-[[ $4 == --repo && $5 == "$REPO" && $6 == --json && $7 == assets ]]
-printf '{"assets":%s}\n' "$RELEASE_ASSETS"
-`, 0o755)
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("TAG", "v2.0@rc1")
-	t.Setenv("COMMIT", strings.Repeat("a", 40))
-	t.Setenv("REPO", "alternet-dev/wavefront")
-	t.Setenv("GITHUB_RUN_NUMBER", "27")
-
-	const successfulJobs = `[{"name":"manifest","conclusion":"success"},{"name":"gh-release","conclusion":"success"}]`
-	const incompleteJobs = `[{"name":"manifest","conclusion":null},{"name":"gh-release","conclusion":null}]`
-	const archive = "wavefront-bundle-v2.0@rc1-aarch64-apple-darwin.tar.gz"
-	const partialAssets = `[{"name":"` + archive + `","state":"uploaded"}]`
-	const completeAssets = `[{"name":"` + archive + `","state":"uploaded"},{"name":"` + archive + `.sha256","state":"uploaded"}]`
-	for _, test := range []struct {
-		name, event, status, jobs, assets, wantError string
-		publish                                      bool
-	}{
-		{name: "early upload defers to hosted release", status: "in_progress", jobs: incompleteJobs, assets: completeAssets},
-		{name: "hosted release picks up early upload", event: "push", assets: completeAssets, publish: true},
-		{name: "hosted release precedes macOS upload", event: "push", assets: "[]"},
-		{name: "late upload publishes", status: "completed", jobs: successfulJobs, assets: completeAssets, publish: true},
-		{name: "prerequisites complete while run is still active", status: "in_progress", jobs: successfulJobs, assets: completeAssets, publish: true},
-		{name: "partial upload", status: "completed", jobs: successfulJobs, assets: partialAssets},
-		{name: "no matching run", status: "completed", wantError: "No tag-push release run"},
-		{name: "failed image manifest", status: "completed", jobs: `[{"name":"manifest","conclusion":"failure"},{"name":"gh-release","conclusion":"success"}]`, wantError: "Both manifest and gh-release must succeed"},
-		{name: "failed GitHub release", status: "completed", jobs: `[{"name":"manifest","conclusion":"success"},{"name":"gh-release","conclusion":"failure"}]`, wantError: "Both manifest and gh-release must succeed"},
-		{name: "tag moved", status: "completed", jobs: successfulJobs, wantError: "Tag commit changed"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			commit := os.Getenv("COMMIT")
-			if test.name == "tag moved" {
-				commit = strings.Repeat("b", 40)
-			}
-			t.Setenv("CHECKOUT_COMMIT", commit)
-			t.Setenv("RELEASE_JOBS", test.jobs)
-			t.Setenv("RELEASE_STATUS", test.status)
-			t.Setenv("RELEASE_ASSETS", test.assets)
-			event := test.event
-			if event == "" {
-				event = "repository_dispatch"
-			}
-			t.Setenv("GITHUB_EVENT_NAME", event)
-			output := filepath.Join(t.TempDir(), "github-output")
-			writeReleaseFixture(t, output, "", 0o600)
-			t.Setenv("GITHUB_OUTPUT", output)
-			out, err := exec.Command("bash", "-c", gate).CombinedOutput()
-			if test.wantError == "" {
-				if err != nil {
-					t.Fatalf("expected tap publication to proceed, got %v\n%s", err, out)
-				}
-			} else if err == nil || !strings.Contains(string(out), test.wantError) {
-				t.Fatalf("expected tap publication to fail with %q, got %v\n%s", test.wantError, err, out)
-			}
-			result, err := os.ReadFile(output)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var wantOutput string
-			if test.publish {
-				run := "17"
-				if event == "push" {
-					run = "27"
-				}
-				wantOutput = "publish=true\ntag_push_run=" + run + "\n"
-			}
-			if string(result) != wantOutput {
-				t.Fatalf("expected output %q, got %q\n%s", wantOutput, result, out)
-			}
-		})
-	}
+	t.Fatal("expected update-tap to publish the formula")
 }
 
 func TestTapPublicationFollowsTagPushOrder(t *testing.T) {
@@ -212,7 +142,7 @@ exec "$REAL_GIT" \
 	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
 set -eu
 [[ -n "$LEGACY_RUNS" ]]
-[[ "$*" == "--get https://api.github.com/repos/$REPO/actions/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$INSTALLED_TAG --data-urlencode per_page=1" ]]
+[[ "$*" == "-fsS --get https://api.github.com/repos/$REPO/actions/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$INSTALLED_TAG --data-urlencode per_page=1" ]] || exit 1
 printf '%s\n' "$LEGACY_RUNS"
 `, 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -225,7 +155,7 @@ printf '%s\n' "$LEGACY_RUNS"
 	t.Setenv("REPO", repo)
 	formula := func(tag string) string {
 		return `      url "https://github.com/` + repo + `/releases/download/` + tag +
-			`/wavefront-bundle-` + tag + `-aarch64-apple-darwin.tar.gz"` + "\n"
+			`/wavefront-bundle-` + tag + `-aarch64-unknown-linux-gnu.tar.gz"` + "\n"
 	}
 
 	for _, test := range []struct {
@@ -234,7 +164,7 @@ printf '%s\n' "$LEGACY_RUNS"
 		maintainerEdit, push                                   bool
 	}{
 		{name: "first publication", candidate: "v0.9.0", candidateRun: "17", push: true},
-		{name: "older upload cannot replace the legacy formula", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
+		{name: "older tag push cannot replace the legacy formula", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
 			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`},
 		{name: "later maintenance release can replace the legacy formula", installed: "v0.10.0@rc1", candidate: "v0.9.1", candidateRun: "19",
 			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`, push: true},
@@ -245,8 +175,8 @@ printf '%s\n' "$LEGACY_RUNS"
 		{name: "ambiguous legacy run leaves the tap unchanged", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
 			legacyRuns: `{"total_count":2,"workflow_runs":[{"run_number":16}]}`, wantError: "Could not identify a single tag-push release run"},
 		{name: "maintenance tag pushed later", installed: "v0.10.0", installedRun: "17", candidate: "v0.9.1", candidateRun: "18", push: true},
-		{name: "first upload from an earlier tag push arrived late", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17"},
-		{name: "maintainer edit preserves the stale upload guard", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
+		{name: "earlier tag push finished late", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17"},
+		{name: "maintainer edit preserves the tag order guard", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
 		{name: "retry preserves maintainer edits", installed: "v0.10.0", installedRun: "17", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -342,7 +272,7 @@ func TestPackageLinuxRelease(t *testing.T) {
 		}
 	}
 	if !strings.Contains(packageStep, "scripts/release/package-cli.sh") {
-		t.Fatal("the hosted workflow must build and package the CLI with the shared script")
+		t.Fatal("the hosted workflow must use the Linux CLI packaging script")
 	}
 
 	repo := t.TempDir()
@@ -383,5 +313,44 @@ func TestPackageLinuxRelease(t *testing.T) {
 	defer binary.Close()
 	if binary.Machine != elf.EM_X86_64 {
 		t.Fatalf("expected x86-64 ELF binary, got %s", binary.Machine)
+	}
+}
+
+func writeCLISource(t *testing.T, repo string) {
+	t.Helper()
+	for _, dir := range []string{"cmd/wavefront-bundle", "scripts/release"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range map[string]string{
+		"README.md":                    "release notes\n",
+		"LICENSE-MIT":                  "MIT\n",
+		"LICENSE-APACHE":               "Apache\n",
+		"go.mod":                       "module example.com/wavefront\n\ngo 1.25.0\n",
+		"cmd/wavefront-bundle/main.go": "package main\n\nfunc main() {}\n",
+	} {
+		writeReleaseFixture(t, filepath.Join(repo, name), body, 0o644)
+	}
+	data, err := os.ReadFile("package-cli.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeReleaseFixture(t, filepath.Join(repo, "scripts", "release", "package-cli.sh"), string(data), 0o644)
+}
+
+func runReleaseCommand(t *testing.T, dir string, name string, args ...string) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, out)
+	}
+}
+
+func writeReleaseFixture(t *testing.T, name, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte(body), mode); err != nil {
+		t.Fatal(err)
 	}
 }

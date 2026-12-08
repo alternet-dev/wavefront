@@ -1,8 +1,7 @@
 // Package release_test pins the output of render-homebrew-formula.sh against
 // a checked-in fixture. The script is the source of truth for the formula
 // shape; when it changes, regenerate the fixture and commit both. The test
-// is fully offline: per-arch shas are injected via WAVEFRONT_SHA_OVERRIDE_*
-// env vars instead of curl'ing the GitHub Release.
+// is fully offline: a curl fixture serves the Linux checksums.
 package release_test
 
 import (
@@ -27,12 +26,21 @@ func TestRenderHomebrewFormulaMatchesGolden(t *testing.T) {
 		t.Fatalf("stat script: %v", err)
 	}
 
-	cmd := exec.Command("bash", script, "v0.5.0", "alternet-dev/wavefront")
-	cmd.Env = append(os.Environ(),
-		"WAVEFRONT_SHA_OVERRIDE_AARCH64_APPLE_DARWIN="+strings.Repeat("a", 64),
-		"WAVEFRONT_SHA_OVERRIDE_X86_64_UNKNOWN_LINUX_GNU="+strings.Repeat("c", 64),
-		"WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU="+strings.Repeat("d", 64),
-	)
+	bin := t.TempDir()
+	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
+case "$*" in
+  *"https://github.com/alternet-dev/wavefront/releases/download/v0.5.0/wavefront-bundle-v0.5.0-x86_64-unknown-linux-gnu.tar.gz.sha256")
+    printf '%s  dist/linux-amd64.tar.gz\n' '`+strings.Repeat("c", 64)+`' ;;
+  *"https://github.com/alternet-dev/wavefront/releases/download/v0.5.0/wavefront-bundle-v0.5.0-aarch64-unknown-linux-gnu.tar.gz.sha256")
+    printf '%s  dist/linux-arm64.tar.gz\n' '`+strings.Repeat("d", 64)+`' ;;
+  *) printf 'Unexpected checksum request: %s\n' "$*" >&2; exit 1 ;;
+esac
+`, 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WAVEFRONT_SHA_OVERRIDE_X86_64_UNKNOWN_LINUX_GNU", "")
+	t.Setenv("WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU", "")
+
+	cmd := exec.Command("bash", script, "v0.5.0", "alternet-dev/wavefront", strings.Repeat("b", 40))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
