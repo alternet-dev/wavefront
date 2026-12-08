@@ -29,8 +29,6 @@ func TestRenderHomebrewFormulaMatchesGolden(t *testing.T) {
 	bin := t.TempDir()
 	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
 case "$*" in
-  *"https://github.com/alternet-dev/wavefront/releases/download/v0.5.0/wavefront-bundle-v0.5.0-aarch64-apple-darwin.tar.gz.sha256")
-    printf '%s  darwin-arm64.tar.gz\n' '`+strings.Repeat("a", 64)+`' ;;
   *"https://github.com/alternet-dev/wavefront/releases/download/v0.5.0/wavefront-bundle-v0.5.0-x86_64-unknown-linux-gnu.tar.gz.sha256")
     printf '%s  dist/linux-amd64.tar.gz\n' '`+strings.Repeat("c", 64)+`' ;;
   *"https://github.com/alternet-dev/wavefront/releases/download/v0.5.0/wavefront-bundle-v0.5.0-aarch64-unknown-linux-gnu.tar.gz.sha256")
@@ -39,7 +37,6 @@ case "$*" in
 esac
 `, 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("WAVEFRONT_SHA_OVERRIDE_AARCH64_APPLE_DARWIN", "")
 	t.Setenv("WAVEFRONT_SHA_OVERRIDE_X86_64_UNKNOWN_LINUX_GNU", "")
 	t.Setenv("WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU", "")
 
