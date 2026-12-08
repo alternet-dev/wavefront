@@ -294,15 +294,15 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	//
 	// No-body rule: with no bytes there is no request envelope to negotiate;
 	// protobuf is the compatibility fallback decoder, and Accept still chooses
-	// the response. With bytes, an absent Content-Type is unsupported just like
-	// any other media type not present in the registry.
+	// the response. With bytes, the request must declare a single Content-Type
+	// field with a media type from the registry.
 	// Include every header that selects the codec or contract, even when the
 	// request omits it. Set Vary here so the 415 and 406 responses carry it too.
 	addVary(w.Header(), headerAccept, headerContentType, s.cfg.ContractVersionHeader,
 		s.cfg.ProfileHeader, s.cfg.TenantHeader, s.cfg.CohortHeader)
-	requestCodec, ok := resolver.RequestCodec(r.Header.Get(headerContentType), hasRequestBody(r))
+	requestCodec, ok := resolver.RequestCodec(r.Header.Values(headerContentType), hasRequestBody(r))
 	if !ok {
-		fail(wireerror.UnsupportedMediaType("request Content-Type must be "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
+		fail(wireerror.UnsupportedMediaType("request body requires a single Content-Type of "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
 		return
 	}
 	responseCodec, ok := resolver.ResponseCodec(r.Header.Values(headerAccept), requestCodec)

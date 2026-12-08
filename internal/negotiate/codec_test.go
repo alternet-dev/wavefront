@@ -11,17 +11,18 @@ func TestRequestCodecUsesContentTypeOnlyWhenBodyIsPresent(t *testing.T) {
 	r := NewResolver(nil)
 	cases := []struct {
 		name        string
-		contentType string
+		contentType []string
 		hasBody     bool
 		want        string
 		ok          bool
 	}{
-		{name: "protobuf", contentType: "application/protobuf", hasBody: true, want: adapter.MediaTypeProtobuf, ok: true},
-		{name: "protobuf parameters", contentType: "APPLICATION/PROTOBUF; charset=binary", hasBody: true, want: adapter.MediaTypeProtobuf, ok: true},
-		{name: "json", contentType: "application/json; charset=utf-8", hasBody: true, want: adapter.MediaTypeJSON, ok: true},
+		{name: "protobuf", contentType: []string{"application/protobuf"}, hasBody: true, want: adapter.MediaTypeProtobuf, ok: true},
+		{name: "protobuf parameters", contentType: []string{"APPLICATION/PROTOBUF; charset=binary"}, hasBody: true, want: adapter.MediaTypeProtobuf, ok: true},
+		{name: "json", contentType: []string{"application/json; charset=utf-8"}, hasBody: true, want: adapter.MediaTypeJSON, ok: true},
 		{name: "missing with body", hasBody: true, ok: false},
-		{name: "unsupported with body", contentType: "text/plain", hasBody: true, ok: false},
-		{name: "bodyless defaults protobuf", contentType: "text/plain", hasBody: false, want: adapter.MediaTypeProtobuf, ok: true},
+		{name: "unsupported with body", contentType: []string{"text/plain"}, hasBody: true, ok: false},
+		{name: "bodyless defaults protobuf", contentType: []string{"text/plain"}, hasBody: false, want: adapter.MediaTypeProtobuf, ok: true},
+		{name: "bodyless with duplicate fields", contentType: []string{"application/json", "application/protobuf"}, want: adapter.MediaTypeProtobuf, ok: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

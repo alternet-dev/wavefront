@@ -74,13 +74,16 @@ func (r *Resolver) Resolve(s Selector) (Resolution, *wireerror.Error) {
 	return Resolution{Contract: c, Decoder: decoder, Encoder: encoder}, nil
 }
 
-// RequestCodec normalizes Content-Type to a supported selector value. A
-// bodyless request uses the historical protobuf fallback.
-func (r *Resolver) RequestCodec(contentType string, hasBody bool) (string, bool) {
+// RequestCodec selects the decoder from the single Content-Type field on a
+// request with a body. A bodyless request uses the protobuf fallback.
+func (r *Resolver) RequestCodec(contentTypes []string, hasBody bool) (string, bool) {
 	if !hasBody {
 		return adapter.MediaTypeProtobuf, true
 	}
-	mediaType, _, err := mime.ParseMediaType(contentType)
+	if len(contentTypes) != 1 {
+		return "", false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
 	if err != nil || r.codec(mediaType) == nil {
 		return "", false
 	}
