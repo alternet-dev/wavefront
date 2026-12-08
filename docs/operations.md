@@ -151,6 +151,40 @@ and checksum from the tagged commit on a Mac. The Linux tap job updates the
 Homebrew formula after the container image and all three CLI downloads are
 available.
 
+### Attach the Apple Silicon CLI
+
+On the maintainer's Mac, install the Go version listed in `go.mod` at the
+release tag and authenticate `gh` with an account that can upload release
+assets to `alternet-dev/wavefront`. Once the GitHub Release is visible, run
+these commands from a clean checkout:
+
+```bash
+tag=v0.7.5 # Replace with the tag you just pushed.
+git fetch origin tag "$tag"
+git switch --detach "$tag"
+bash scripts/release/upload-macos.sh "$tag"
+```
+
+The script checks that the working tree is clean and `HEAD` matches the pushed
+tag. It builds the `darwin/arm64` CLI and attaches the tarball and its `.sha256`
+file to the existing release. Rerun the same command after a partial upload to
+attach a matching pair. If the script reports that the Homebrew notification
+failed, rerun it to send the notification again using the attached files.
+
+### Verify a CLI download
+
+On Apple Silicon macOS, download both files into an empty directory and verify
+the checksum before extracting the archive:
+
+```bash
+tag=v0.7.5 # Replace with the release tag.
+archive="wavefront-bundle-${tag}-aarch64-apple-darwin.tar.gz"
+gh release download "$tag" --repo alternet-dev/wavefront \
+  --pattern "$archive" --pattern "$archive.sha256"
+shasum -a 256 -c "$archive.sha256"
+tar -xzf "$archive"
+```
+
 For a Linux CLI download, put the archive and its checksum in `dist/` and run
 the checksum verification from the parent directory:
 

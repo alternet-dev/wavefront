@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+  repository_dispatch:
+    types: [macos-release-uploaded]
 
 permissions:
   contents: write
@@ -19,6 +21,7 @@ jobs:
   # arches build natively in parallel.
   build:
     name: build (${{ matrix.arch }})
+    if: github.event_name == 'push'
     strategy:
       fail-fast: true
       matrix:
@@ -111,6 +114,7 @@ jobs:
   # container image built above (see issue #73).
   build-binaries:
     name: build-binary (${{ matrix.target }})
+    if: github.event_name == 'push'
     strategy:
       fail-fast: true
       matrix:
@@ -155,6 +159,7 @@ jobs:
   # missing/changed binaries to the existing release entry (--clobber)
   # rather than duplicating or failing.
   gh-release:
+    if: github.event_name == 'push'
     needs: [manifest, build-binaries]
     runs-on: ubuntu-latest
     permissions:
@@ -191,6 +196,7 @@ jobs:
           # at (an unannotated/commit-only fetch yields the commit subject).
           git fetch --tags --force
           git tag -l --format='%(contents)' "$REF_NAME" > /tmp/release-notes.md
+          printf '%s\n' '' "The maintainer attaches the Apple Silicon macOS CLI archive and checksum separately with \`scripts/release/upload-macos.sh\`." >> /tmp/release-notes.md
           flags=()
           [[ "$REF_NAME" == *-* ]] && flags+=(--prerelease)
           gh release create "$REF_NAME" \
@@ -201,20 +207,71 @@ jobs:
             /tmp/binaries/*.tar.gz \
             /tmp/binaries/*.sha256
 
-  # Publish the formula after the image and Linux CLI assets are available.
+  # Check when either prerequisite arrives. The tag-push run handles uploads
+  # that finish early, and the maintainer's notification handles late uploads.
   update-tap:
     needs: [manifest, gh-release]
+    if: >-
+      !cancelled() && (github.event_name == 'repository_dispatch' ||
+      (needs.manifest.result == 'success' && needs.gh-release.result == 'success'))
     runs-on: ubuntu-latest
     concurrency:
       group: update-wavefront-bundle-formula
       queue: max
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.client_payload.tag }}
       REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'repository_dispatch' && format('refs/tags/{0}', env.TAG) || '' }}
+
+      - name: Check tap prerequisites
+        id: ready
+        env:
+          COMMIT: ${{ github.event.client_payload.commit }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            checkout_commit=$(git rev-parse HEAD)
+            if [[ "$checkout_commit" != "$COMMIT" ]]; then
+              echo "Tag commit changed since the macOS upload." >&2
+              exit 1
+            fi
+            api="https://api.github.com/repos/$REPO/actions"
+            runs=$(curl -fsS --get "$api/workflows/release.yml/runs" \
+              --data-urlencode event=push --data-urlencode "branch=$TAG" \
+              --data-urlencode "head_sha=$COMMIT" --data-urlencode per_page=1)
+            run_id=$(jq -r '.workflow_runs[0].id // empty' <<< "$runs")
+            if [[ -z "$run_id" ]]; then
+              echo "No tag-push release run for $TAG at $COMMIT." >&2
+              exit 1
+            fi
+
+            jobs=$(curl -fsS "$api/runs/$run_id/jobs")
+            if ! jq -e '(["manifest", "gh-release"] - [.jobs[] | select(.conclusion == "success") | .name]) == []' <<< "$jobs" >/dev/null; then
+              if [[ "$(jq -r '.workflow_runs[0].status' <<< "$runs")" == completed ]]; then
+                echo "Both manifest and gh-release must succeed in release run $run_id." >&2
+                exit 1
+              fi
+              echo "The hosted release will check for the macOS assets after its jobs succeed."
+              exit 0
+            fi
+          fi
+
+          archive="wavefront-bundle-$TAG-aarch64-apple-darwin.tar.gz"
+          release=$(gh release view "$TAG" --repo "$REPO" --json assets)
+          if jq -e --arg archive "$archive" '
+            ([$archive, ($archive + ".sha256")] - [.assets[] | select(.state == "uploaded") | .name]) == []
+          ' <<< "$release" >/dev/null; then
+            printf 'publish=true\n' >> "$GITHUB_OUTPUT"
+          else
+            echo "Waiting for both macOS release assets."
+          fi
 
       - name: Mint tap-write token
+        if: steps.ready.outputs.publish == 'true'
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
@@ -224,6 +281,7 @@ jobs:
           repositories: homebrew-tap
 
       - name: Resolve App bot user id
+        if: steps.ready.outputs.publish == 'true'
         id: bot
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -233,67 +291,35 @@ jobs:
           user_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
           echo "user-id=${user_id}" >> "$GITHUB_OUTPUT"
 
-      - name: Render formula from tagged source and Linux release artifacts
+      - name: Render formula from release artifacts
+        if: steps.ready.outputs.publish == 'true'
         run: |
           set -euo pipefail
           mkdir -p rendered
           bash scripts/release/render-homebrew-formula.sh \
-            "$TAG" "$REPO" "$(git rev-parse HEAD)" \
+            "$TAG" "$REPO" \
             > rendered/wavefront-bundle.rb
           echo "--- rendered formula ---"
           cat rendered/wavefront-bundle.rb
 
       - name: Publish formula to homebrew-tap
+        if: steps.ready.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
-          TAG_PUSH_RUN: ${{ github.run_number }}
         run: |
           set -euo pipefail
           git_auth=(-c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')
-          git "${git_auth[@]}" clone https://github.com/alternet-dev/homebrew-tap.git tap
+          git "${git_auth[@]}" clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
           cd tap
           formula=Formula/wavefront-bundle.rb
-          # Keep the highest published run even when a maintainer edits the formula.
-          release_runs=$(git log --full-history --format='%(trailers:key=Wavefront-Release-Run,valueonly)' -- "$formula")
-          published_run=0
-          while IFS= read -r run; do
-            if [[ "$run" =~ ^[1-9][0-9]*$ ]] && (( run > published_run )); then
-              published_run=$run
-            fi
-          done <<< "$release_runs"
-          if (( published_run == 0 )) && [[ -f "$formula" ]]; then
-            # Older formula updates have no trailer. Recover their order from the release URL.
-            published_tag=$(awk -F '"' -v prefix="https://github.com/$REPO/releases/download/" '
-              $1 ~ /^[[:space:]]*url[[:space:]]+$/ && index($2, prefix) == 1 {
-                split(substr($2, length(prefix) + 1), path, "/")
-                print path[1]
-              }
-            ' "$formula" | sort -u)
-            if [[ "$published_tag" != v* || "$published_tag" == */* ]] ||
-              ! git check-ref-format "refs/tags/$published_tag"; then
-              echo "Could not identify a single release tag in $formula." >&2
-              exit 1
-            fi
-            if ! published_run=$(curl -fsS --get "https://api.github.com/repos/$REPO/actions/workflows/release.yml/runs" \
-              --data-urlencode event=push --data-urlencode "branch=$published_tag" \
-              --data-urlencode per_page=1 | jq -er 'select(.total_count == 1) | .workflow_runs[0].run_number') ||
-              [[ ! "$published_run" =~ ^[1-9][0-9]*$ ]]; then
-              echo "Could not identify a single tag-push release run for the installed formula ($published_tag)." >&2
-              exit 1
-            fi
-          fi
-          if (( TAG_PUSH_RUN <= published_run )); then
-            echo "The tap already published release run $published_run. Skipping $TAG from run $TAG_PUSH_RUN."
-            exit 0
-          fi
           mkdir -p Formula
           cp ../rendered/wavefront-bundle.rb "$formula"
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${BOT_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
           git add "$formula"
           git diff --staged --quiet && echo "no formula change" && exit 0
-          git commit -m "wavefront-bundle ${TAG}" -m "Wavefront-Release-Run: ${TAG_PUSH_RUN}"
+          git commit -m "wavefront-bundle ${TAG}"
           BRANCH="$(git symbolic-ref --short HEAD)"
           git "${git_auth[@]}" push origin HEAD:"${BRANCH}"
