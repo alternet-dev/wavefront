@@ -146,9 +146,10 @@ request.
 
 Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
 and publishes the two Linux CLI tarballs and the multi-architecture container
-image. After both are published, the Linux tap job updates the Homebrew formula
-with the Linux checksums and the source revision for macOS. For a direct source
-build on macOS, see the [installation instructions](../README.md#install).
+image. The maintainer then builds and uploads the Apple Silicon CLI archive
+and checksum from the tagged commit on a Mac. The Linux tap job updates the
+Homebrew formula after the container image and all three CLI downloads are
+available.
 
 For a Linux CLI download, put the archive and its checksum in `dist/` and run
 the checksum verification from the parent directory:

@@ -14,18 +14,16 @@ import (
 type releaseWorkflow struct {
 	On   map[string]yaml.Node
 	Jobs map[string]struct {
-		If          string
-		RunsOn      string `yaml:"runs-on"`
-		Needs       yaml.Node
-		Concurrency yaml.Node
-		Strategy    struct {
+		If       string
+		RunsOn   string `yaml:"runs-on"`
+		Needs    yaml.Node
+		Strategy struct {
 			Matrix struct {
 				Include []struct{ Runner, Platform, Goos, Target string }
 			}
 		}
 		Steps []struct {
-			Name, Run string
-			Env       map[string]string
+			Name, Run, If string
 		}
 	}
 }
@@ -47,8 +45,8 @@ func TestReleasePublishesOnLinux(t *testing.T) {
 	workflow := readReleaseWorkflow(t)
 	push, ok := workflow.On["push"]
 	var trigger struct{ Tags []string }
-	if !ok || len(workflow.On) != 1 || push.Decode(&trigger) != nil || strings.Join(trigger.Tags, " ") != "v*" {
-		t.Error("expected tag pushes to be the only release trigger")
+	if !ok || push.Decode(&trigger) != nil || strings.Join(trigger.Tags, " ") != "v*" {
+		t.Error("expected release workflow to run on v* tag pushes")
 	}
 	for name, job := range workflow.Jobs {
 		if job.RunsOn == "${{ matrix.runner }}" {
@@ -70,189 +68,164 @@ func TestReleasePublishesOnLinux(t *testing.T) {
 			t.Errorf("%s uses a non-Linux runner: %q", name, job.RunsOn)
 		}
 	}
-	for _, step := range workflow.Jobs["gh-release"].Steps {
-		if strings.Contains(step.Run, "upload-macos") {
-			t.Errorf("%s refers to the retired macOS upload", step.Name)
+	for _, name := range []string{"build", "build-binaries", "gh-release"} {
+		if workflow.Jobs[name].If != "github.event_name == 'push'" {
+			t.Errorf("%s must run only on a tag push", name)
 		}
 	}
-	if _, err := os.Stat("upload-macos.sh"); !os.IsNotExist(err) {
-		t.Errorf("expected the macOS upload script to be absent, got %v", err)
-	}
-}
-
-func TestTapPublicationRequiresHostedRelease(t *testing.T) {
-	tap := readReleaseWorkflow(t).Jobs["update-tap"]
+	release := workflow.Jobs["gh-release"]
 	var needs []string
-	if err := tap.Needs.Decode(&needs); err != nil {
+	if err := release.Needs.Decode(&needs); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(needs, " ") != "manifest gh-release" || tap.If != "" {
-		t.Errorf("expected tap publication after the image and Linux assets publish, got if %q, needs %v", tap.If, needs)
+	if strings.Join(needs, " ") != "manifest build-binaries" {
+		t.Errorf("GitHub Release must depend only on the hosted builds, got %v", needs)
 	}
-	for _, step := range tap.Steps {
-		if step.Name == "Publish formula to homebrew-tap" {
-			if step.Env["TAG_PUSH_RUN"] != "${{ github.run_number }}" {
-				t.Errorf("expected the tap to record the tag-push run directly, got %q", step.Env["TAG_PUSH_RUN"])
+	for _, step := range release.Steps {
+		if step.Name == "Create or update release" {
+			if !strings.Contains(step.Run, "The maintainer attaches the Apple Silicon macOS CLI") ||
+				!strings.Contains(step.Run, ">> /tmp/release-notes.md") {
+				t.Error("expected the release notes to announce the separate macOS attachment")
 			}
 			return
 		}
 	}
-	t.Fatal("expected update-tap to publish the formula")
+	t.Fatal("expected the workflow to publish the GitHub Release")
 }
 
-func TestTapPublicationFollowsTagPushOrder(t *testing.T) {
-	tap := readReleaseWorkflow(t).Jobs["update-tap"]
-	t.Run("shared queue", func(t *testing.T) {
-		var queue struct{ Group, Queue string }
-		if err := tap.Concurrency.Decode(&queue); err != nil {
-			t.Fatalf("expected one tap publication queue for every tag: %v", err)
-		}
-		if queue.Group == "" || strings.Contains(queue.Group, "${{") || queue.Queue != "max" {
-			t.Fatalf("expected one tap publication queue for every tag, got %+v", queue)
-		}
-	})
-
+func TestTapPublicationRequiresHostedRelease(t *testing.T) {
 	for _, tool := range []string{"bash", "jq"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s is required to run the tap publication step", tool)
+			t.Skipf("%s is required for the tap publication test", tool)
 		}
 	}
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git is required to run the tap publication step")
+
+	workflow := readReleaseWorkflow(t)
+	var dispatch struct{ Types []string }
+	dispatchNode := workflow.On["repository_dispatch"]
+	if err := dispatchNode.Decode(&dispatch); err != nil {
+		t.Fatal(err)
 	}
-	var publish string
+	types := dispatch.Types
+	if len(types) != 1 || types[0] != "macos-release-uploaded" {
+		t.Errorf("expected the release workflow to listen for the macOS upload, got %v", types)
+	}
+	tap := workflow.Jobs["update-tap"]
+	var needs []string
+	if err := tap.Needs.Decode(&needs); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(tap.If, "github.event_name == 'repository_dispatch'") ||
+		!strings.Contains(tap.If, "needs.manifest.result == 'success'") ||
+		!strings.Contains(tap.If, "needs.gh-release.result == 'success'") ||
+		strings.Join(needs, " ") != "manifest gh-release" {
+		t.Errorf("the tap job must also run after a successful hosted release, got if %q, needs %v", tap.If, needs)
+	}
+	var gate string
 	for _, step := range tap.Steps {
-		if step.Name == "Publish formula to homebrew-tap" {
-			publish = step.Run
+		if step.Name == "Check tap prerequisites" {
+			gate = step.Run
+		}
+		if step.Name == "Publish formula to homebrew-tap" &&
+			(strings.Contains(step.Run, "Wavefront-Release-Run") || strings.Contains(step.Run, "api.github.com")) {
+			t.Error("tap publication must work with existing formulas and no release-run history")
+		}
+		if step.Name == "Mint tap-write token" || step.Name == "Publish formula to homebrew-tap" {
+			if gate == "" || step.If != "steps.ready.outputs.publish == 'true'" {
+				t.Errorf("%s must follow the readiness check and run only when ready", step.Name)
+			}
 		}
 	}
-	if publish == "" {
-		t.Fatal("expected the workflow to publish the tap formula")
+	if gate == "" {
+		t.Fatal("expected update-tap to check the hosted release before publishing")
 	}
 
 	bin := t.TempDir()
 	writeReleaseFixture(t, filepath.Join(bin, "git"), `#!/bin/bash
 set -eu
-exec "$REAL_GIT" \
-  -c "url.$TAP_FIXTURE.insteadOf=https://github.com/alternet-dev/homebrew-tap.git" \
-  -c "url.$TAP_FIXTURE.insteadOf=https://x-access-token:${GH_TOKEN}@github.com/alternet-dev/homebrew-tap.git" \
-  "$@"
+[[ $# == 2 && $1 == rev-parse && $2 == HEAD ]]
+printf '%s\n' "$CHECKOUT_COMMIT"
 `, 0o755)
 	writeReleaseFixture(t, filepath.Join(bin, "curl"), `#!/bin/bash
 set -eu
-[[ -n "$LEGACY_RUNS" ]]
-[[ "$*" == "-fsS --get https://api.github.com/repos/$REPO/actions/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$INSTALLED_TAG --data-urlencode per_page=1" ]] || exit 1
-printf '%s\n' "$LEGACY_RUNS"
+case "$*" in
+  *"/workflows/release.yml/runs --data-urlencode event=push --data-urlencode branch=$TAG --data-urlencode head_sha=$COMMIT --data-urlencode per_page=1")
+    if [[ -n "$RELEASE_JOBS" ]]; then
+      printf '{"workflow_runs":[{"id":123,"status":"%s"}]}\n' "$RELEASE_STATUS"
+    else
+      printf '{"workflow_runs":[]}\n'
+    fi ;;
+  *"/runs/123/jobs")
+    printf '{"jobs":%s}\n' "$RELEASE_JOBS" ;;
+  *) exit 1 ;;
+esac
+`, 0o755)
+	writeReleaseFixture(t, filepath.Join(bin, "gh"), `#!/bin/bash
+set -eu
+[[ $# == 7 && $1 == release && $2 == view && $3 == "$TAG" ]]
+[[ $4 == --repo && $5 == "$REPO" && $6 == --json && $7 == assets ]]
+printf '{"assets":%s}\n' "$RELEASE_ASSETS"
 `, 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("REAL_GIT", realGit)
-	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
-	t.Setenv("GH_TOKEN", "fixture")
-	t.Setenv("APP_SLUG", "fixture")
-	t.Setenv("BOT_USER_ID", "123")
-	const repo = "alternet-dev/wavefront"
-	t.Setenv("REPO", repo)
-	formula := func(tag string) string {
-		return `      url "https://github.com/` + repo + `/releases/download/` + tag +
-			`/wavefront-bundle-` + tag + `-aarch64-unknown-linux-gnu.tar.gz"` + "\n"
-	}
+	t.Setenv("TAG", "v2.0@rc1")
+	t.Setenv("COMMIT", strings.Repeat("a", 40))
+	t.Setenv("REPO", "alternet-dev/wavefront")
 
+	const successfulJobs = `[{"name":"manifest","conclusion":"success"},{"name":"gh-release","conclusion":"success"}]`
+	const incompleteJobs = `[{"name":"manifest","conclusion":null},{"name":"gh-release","conclusion":null}]`
+	const archive = "wavefront-bundle-v2.0@rc1-aarch64-apple-darwin.tar.gz"
+	const partialAssets = `[{"name":"` + archive + `","state":"uploaded"}]`
+	const completeAssets = `[{"name":"` + archive + `","state":"uploaded"},{"name":"` + archive + `.sha256","state":"uploaded"}]`
 	for _, test := range []struct {
-		name, installed, candidate, installedRun, candidateRun string
-		legacyRuns, wantError                                  string
-		maintainerEdit, push                                   bool
+		name, event, status, jobs, assets, wantError string
+		publish                                      bool
 	}{
-		{name: "first publication", candidate: "v0.9.0", candidateRun: "17", push: true},
-		{name: "older tag push cannot replace the legacy formula", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
-			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`},
-		{name: "later maintenance release can replace the legacy formula", installed: "v0.10.0@rc1", candidate: "v0.9.1", candidateRun: "19",
-			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`, push: true},
-		{name: "retry preserves legacy formula edits", installed: "v0.10.0", candidate: "v0.10.0", candidateRun: "18",
-			legacyRuns: `{"total_count":1,"workflow_runs":[{"run_number":18}]}`, maintainerEdit: true},
-		{name: "missing legacy run leaves the tap unchanged", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
-			legacyRuns: `{"total_count":0,"workflow_runs":[]}`, wantError: "Could not identify a single tag-push release run"},
-		{name: "ambiguous legacy run leaves the tap unchanged", installed: "v0.10.0", candidate: "v0.9.1", candidateRun: "17",
-			legacyRuns: `{"total_count":2,"workflow_runs":[{"run_number":16}]}`, wantError: "Could not identify a single tag-push release run"},
-		{name: "maintenance tag pushed later", installed: "v0.10.0", installedRun: "17", candidate: "v0.9.1", candidateRun: "18", push: true},
-		{name: "earlier tag push finished late", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17"},
-		{name: "maintainer edit preserves the tag order guard", installed: "v0.9.1", installedRun: "18", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
-		{name: "retry preserves maintainer edits", installed: "v0.10.0", installedRun: "17", candidate: "v0.10.0", candidateRun: "17", maintainerEdit: true},
+		{name: "early upload defers to hosted release", status: "in_progress", jobs: incompleteJobs, assets: completeAssets},
+		{name: "hosted release picks up early upload", event: "push", assets: completeAssets, publish: true},
+		{name: "hosted release precedes macOS upload", event: "push", assets: "[]"},
+		{name: "late upload publishes", status: "completed", jobs: successfulJobs, assets: completeAssets, publish: true},
+		{name: "prerequisites complete while run is still active", status: "in_progress", jobs: successfulJobs, assets: completeAssets, publish: true},
+		{name: "partial upload", status: "completed", jobs: successfulJobs, assets: partialAssets},
+		{name: "no matching run", status: "completed", wantError: "No tag-push release run"},
+		{name: "failed image manifest", status: "completed", jobs: `[{"name":"manifest","conclusion":"failure"},{"name":"gh-release","conclusion":"success"}]`, wantError: "Both manifest and gh-release must succeed"},
+		{name: "failed GitHub release", status: "completed", jobs: `[{"name":"manifest","conclusion":"success"},{"name":"gh-release","conclusion":"failure"}]`, wantError: "Both manifest and gh-release must succeed"},
+		{name: "tag moved", status: "completed", jobs: successfulJobs, wantError: "Tag commit changed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			remote := t.TempDir()
-			t.Setenv("TAP_FIXTURE", remote)
-			runReleaseCommand(t, remote, realGit, "init", "-b", "main")
-			runReleaseCommand(t, remote, realGit, "config", "receive.denyCurrentBranch", "updateInstead")
-			formulaPath := filepath.Join(remote, "Formula", "wavefront-bundle.rb")
-			var installed string
-			if test.installed != "" {
-				if err := os.Mkdir(filepath.Dir(formulaPath), 0o755); err != nil {
-					t.Fatal(err)
+			commit := os.Getenv("COMMIT")
+			if test.name == "tag moved" {
+				commit = strings.Repeat("b", 40)
+			}
+			t.Setenv("CHECKOUT_COMMIT", commit)
+			t.Setenv("RELEASE_JOBS", test.jobs)
+			t.Setenv("RELEASE_STATUS", test.status)
+			t.Setenv("RELEASE_ASSETS", test.assets)
+			event := test.event
+			if event == "" {
+				event = "repository_dispatch"
+			}
+			t.Setenv("GITHUB_EVENT_NAME", event)
+			output := filepath.Join(t.TempDir(), "github-output")
+			writeReleaseFixture(t, output, "", 0o600)
+			t.Setenv("GITHUB_OUTPUT", output)
+			out, err := exec.Command("bash", "-c", gate).CombinedOutput()
+			if test.wantError == "" {
+				if err != nil {
+					t.Fatalf("expected tap publication to proceed, got %v\n%s", err, out)
 				}
-				installed = formula(test.installed) + "# Initial checksums\n"
-				writeReleaseFixture(t, formulaPath, installed, 0o644)
-				runReleaseCommand(t, remote, realGit, "add", "Formula/wavefront-bundle.rb")
+			} else if err == nil || !strings.Contains(string(out), test.wantError) {
+				t.Fatalf("expected tap publication to fail with %q, got %v\n%s", test.wantError, err, out)
 			}
-			commit := []string{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-m", "Initialize tap fixture"}
-			if test.installedRun != "" {
-				commit = append(commit, "-m", "Wavefront-Release-Run: "+test.installedRun)
-			}
-			runReleaseCommand(t, remote, realGit, commit...)
-			if test.maintainerEdit {
-				installed += "# Maintainer edit\n"
-				writeReleaseFixture(t, formulaPath, installed, 0o644)
-				runReleaseCommand(t, remote, realGit, "-c", "user.name=Maintainer", "-c", "user.email=maintainer@example.com",
-					"commit", "-am", "Edit formula")
-			}
-			headBefore, err := exec.Command(realGit, "-C", remote, "rev-parse", "HEAD").Output()
+			result, err := os.ReadFile(output)
 			if err != nil {
 				t.Fatal(err)
 			}
-
-			dir := t.TempDir()
-			rendered := filepath.Join(dir, "rendered")
-			if err := os.Mkdir(rendered, 0o755); err != nil {
-				t.Fatal(err)
+			var wantOutput string
+			if test.publish {
+				wantOutput = "publish=true\n"
 			}
-			candidate := formula(test.candidate)
-			writeReleaseFixture(t, filepath.Join(rendered, "wavefront-bundle.rb"), candidate, 0o644)
-			t.Setenv("TAG", test.candidate)
-			t.Setenv("TAG_PUSH_RUN", test.candidateRun)
-			t.Setenv("INSTALLED_TAG", test.installed)
-			t.Setenv("LEGACY_RUNS", test.legacyRuns)
-			cmd := exec.Command("bash", "-c", publish)
-			cmd.Dir = dir
-			out, err := cmd.CombinedOutput()
-			switch {
-			case test.wantError == "" && err != nil:
-				t.Errorf("publish formula failed: %v\n%s", err, out)
-			case test.wantError != "" && (err == nil || !strings.Contains(string(out), test.wantError)):
-				t.Errorf("expected publication to fail with %q, got %v\n%s", test.wantError, err, out)
-			}
-			want := candidate
-			if !test.push {
-				want = installed
-			}
-			got, err := os.ReadFile(formulaPath)
-			if err != nil || string(got) != want {
-				t.Errorf("expected published formula %q, got %q (%v)", want, got, err)
-			}
-			if test.push {
-				recordedRun, err := exec.Command(realGit, "-C", remote, "log", "-1",
-					"--format=%(trailers:key=Wavefront-Release-Run,valueonly)").Output()
-				if err != nil || strings.TrimSpace(string(recordedRun)) != test.candidateRun {
-					t.Errorf("expected the tap to record tag-push run %s, got %q (%v)", test.candidateRun, recordedRun, err)
-				}
-			} else {
-				head, err := exec.Command(realGit, "-C", remote, "rev-parse", "HEAD").Output()
-				if err != nil || string(head) != string(headBefore) {
-					t.Errorf("expected publication to leave tap HEAD at %s, got %s (%v)", headBefore, head, err)
-				}
-			}
-			remoteURL, err := exec.Command(realGit, "-C", filepath.Join(dir, "tap"), "config", "--local", "--get", "remote.origin.url").Output()
-			if err != nil || strings.TrimSpace(string(remoteURL)) != "https://github.com/alternet-dev/homebrew-tap.git" {
-				t.Error("expected the saved tap remote URL to contain no credentials")
+			if string(result) != wantOutput {
+				t.Fatalf("expected output %q, got %q\n%s", wantOutput, result, out)
 			}
 		})
 	}
