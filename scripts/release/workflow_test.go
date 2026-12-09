@@ -189,48 +189,47 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const explicitFormula = "  version \"0.10.0\"\n"
-	const prereleaseFormula = "  version \"0.10.0-rc.1\"\n"
-	const legacyMacURL = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"`
-	const legacyLinuxURL = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
+	rendered, err := os.ReadFile("testdata/expected-formula.rb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	formulaAt := func(version string) string {
+		return strings.ReplaceAll(string(rendered), "0.5.0", version)
+	}
+	formula := formulaAt("0.10.0")
+	const legacyMacURL = `      url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"`
+	const legacyLinuxURL = `      url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
 	const legacyFormula = legacyMacURL + "\n" + legacyLinuxURL + "\n"
-	const legacySingleQuotedURL = `  url 'https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz'`
+	const decisionError = "Cannot determine the current version"
 	for _, tc := range []struct {
 		name, tag, formula, skipLog, errorLog string
-		failSort                              bool
+		skipBeforeClone, failSort             bool
 	}{
-		{name: "newer stable", tag: "v0.11.0", formula: explicitFormula},
-		{name: "older stable", tag: "v0.9.9", formula: explicitFormula, skipLog: "is already at 0.10.0"},
-		{name: "same stable", tag: "v0.10.0", formula: explicitFormula, skipLog: "is already at 0.10.0"},
-		{name: "release candidate", tag: "v0.11.0-rc.1", formula: explicitFormula, skipLog: "is not a stable release"},
-		{name: "incomplete tag on an empty tap", tag: "v1.2", skipLog: "is not a stable release"},
-		{name: "same stable with tag build metadata", tag: "v0.10.0+build.2", formula: explicitFormula, skipLog: "is already at 0.10.0"},
-		{name: "same stable with formula build metadata", tag: "v0.10.0", formula: "  version \"0.10.0+build.1\"\n", skipLog: "is already at 0.10.0+build.1"},
-		{name: "newer stable with build metadata", tag: "v0.11.0+build.2", formula: explicitFormula},
+		{name: "newer stable", tag: "v0.11.0", formula: formula},
+		{name: "older stable", tag: "v0.9.9", formula: formula, skipLog: "is already at 0.10.0"},
+		{name: "same stable", tag: "v0.10.0", formula: formula, skipLog: "is already at 0.10.0"},
+		{name: "release candidate", tag: "v0.11.0-rc.1", formula: formula, skipLog: "is not a stable release", skipBeforeClone: true},
+		{name: "hyphen in build metadata", tag: "v0.11.0+build-2", formula: formula, skipLog: "is not a stable release", skipBeforeClone: true},
+		{name: "incomplete tag on an empty tap", tag: "v1.2", skipLog: "is not a stable release", skipBeforeClone: true},
+		{name: "same stable with tag build metadata", tag: "v0.10.0+build.2", formula: formula, skipLog: "is already at 0.10.0"},
+		{name: "same stable with formula build metadata", tag: "v0.10.0", formula: formulaAt("0.10.0+build.1"), skipLog: "is already at 0.10.0+build.1"},
+		{name: "newer stable with build metadata", tag: "v0.11.0+build.2", formula: formula},
 		{name: "newer than legacy formula", tag: "v0.11.0", formula: legacyFormula},
-		{name: "newer than commented legacy formula", tag: "v0.11.0", formula: legacyMacURL + " # macOS archive\n" + legacyLinuxURL + " # Linux archive\n"},
-		{name: "newer than legacy formula with single quotes", tag: "v0.11.0", formula: legacySingleQuotedURL + "\n"},
-		{name: "newer than legacy formula with mixed quotes", tag: "v0.11.0", formula: legacyMacURL + "\n" + legacySingleQuotedURL + " # Linux archive\n"},
-		{name: "newer than legacy formula with parenthesized URL", tag: "v0.11.0", formula: strings.Replace(legacySingleQuotedURL, "url ", "url(", 1) + ") # Linux archive\n"},
-		{name: "older than legacy formula", tag: "v0.9.9", formula: legacyFormula, skipLog: "is already at 0.10.0"},
-		{name: "older than commented explicit version", tag: "v0.11.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
-		{name: "newer than commented explicit version", tag: "v0.13.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula},
-		{name: "older than parenthesized explicit version", tag: "v0.11.0", formula: "  version('0.12.0') # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
-		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: prereleaseFormula},
-		{name: "older than prerelease formula", tag: "v0.9.9", formula: prereleaseFormula, skipLog: "is already at 0.10.0-rc.1"},
-		{name: "supersedes alphanumeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-01rc\"\n"},
+		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: formulaAt("0.10.0-rc.1")},
+		{name: "older than prerelease formula", tag: "v0.9.9", formula: formulaAt("0.10.0-rc.1"), skipLog: "is already at 0.10.0-rc.1"},
 		{name: "first formula", tag: "v0.10.0"},
-		{name: "malformed explicit version", tag: "v0.11.0", formula: "  version \"unknown\"\n" + legacyFormula, errorLog: "Cannot determine the current version"},
-		{name: "unrecognized explicit version", tag: "v0.11.0", formula: "  version ENV.fetch(\"WAVEFRONT_VERSION\")\n" + legacyFormula, errorLog: "Cannot determine the current version"},
-		{name: "empty explicit version", tag: "v0.11.0", formula: "  version \"\"\n" + legacyFormula, errorLog: "Cannot determine the current version"},
-		{name: "conflicting explicit versions", tag: "v0.13.0", formula: explicitFormula + "  version \"0.12.0\" # pinned\n" + legacyFormula, errorLog: "Cannot determine the current version"},
-		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-rc.01\"\n", errorLog: "Cannot determine the current version"},
-		{name: "conflicting legacy URLs", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyFormula, "0.10.0", "0.9.0"), errorLog: "Cannot determine the current version"},
-		{name: "conflicting legacy URLs with inline comment", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacyLinuxURL, "0.10.0", "0.12.0") + " # Linux archive\n", errorLog: "Cannot determine the current version"},
-		{name: "conflicting legacy URLs with mixed quotes", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacySingleQuotedURL, "0.10.0", "0.12.0") + "\n", errorLog: "release URL versions 0.10.0 and 0.12.0 disagree"},
-		{name: "malformed legacy URL alongside valid URL", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.TrimSuffix(legacyLinuxURL, `"`) + "'\n", errorLog: "unsupported legacy URL declaration"},
-		{name: "unrecognized legacy URL alongside valid URL", tag: "v0.11.0", formula: legacyMacURL + "\n  url linux_archive", errorLog: "unsupported legacy URL declaration"},
-		{name: "comparison error", tag: "v0.9.9", formula: explicitFormula, failSort: true, errorLog: "Cannot compare"},
+		{name: "no archive URL", tag: "v0.11.0", formula: "  version \"0.10.0\"\n", errorLog: decisionError},
+		{name: "commented version declaration", tag: "v0.11.0", formula: "  version \"0.10.0\" # pinned\n" + legacyFormula, errorLog: decisionError},
+		{name: "parenthesized version declaration", tag: "v0.11.0", formula: "  version('0.10.0')\n" + legacyFormula, errorLog: decisionError},
+		{name: "conflicting version declaration", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version "0.12.0"`, 1), errorLog: decisionError},
+		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: formulaAt("0.10.0-rc.01"), errorLog: decisionError},
+		{name: "conflicting archive URLs", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacyLinuxURL, "0.10.0", "0.12.0"), errorLog: decisionError},
+		{name: "conflicting source tag", tag: "v0.11.0", formula: strings.Replace(formula, `tag: "v0.10.0"`, `tag: "v0.12.0"`, 1), errorLog: decisionError},
+		{name: "commented archive URL", tag: "v0.11.0", formula: legacyFormula + legacyLinuxURL + " # Linux archive\n", errorLog: decisionError},
+		{name: "single quoted archive URL", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyLinuxURL, `"`, "'") + "\n", errorLog: decisionError},
+		{name: "archive filename tag disagrees", tag: "v0.11.0", formula: legacyFormula + strings.Replace(legacyLinuxURL, "bundle-v0.10.0", "bundle-v0.12.0", 1), errorLog: decisionError},
+		{name: "unrecognized URL declaration", tag: "v0.11.0", formula: formula + "  url linux_archive", errorLog: decisionError},
+		{name: "comparison error", tag: "v0.9.9", formula: formula, failSort: true, errorLog: "Cannot compare"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -333,6 +332,13 @@ echo 123
 			}
 			if tc.skipLog != "" && !strings.Contains(logs.String(), tc.skipLog) {
 				t.Errorf("expected a skip log containing %q, got %q", tc.skipLog, logs.String())
+			}
+			_, err := os.Stat(filepath.Join(dir, "tap"))
+			if tc.skipBeforeClone && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected the tap clone to be skipped, got %v", err)
+			}
+			if !tc.skipBeforeClone && err != nil {
+				t.Errorf("expected the tap to be cloned, got %v", err)
 			}
 
 			published, err := os.ReadFile(filepath.Join(dir, "published.rb"))

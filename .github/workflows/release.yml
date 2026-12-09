@@ -252,48 +252,44 @@ jobs:
           git clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
           formula=tap/Formula/wavefront-bundle.rb
           if [[ -f "$formula" ]]; then
-            declaration='^[[:blank:]]*version'
-            explicit="$(sed -nE "/${declaration}([^[:alnum:]_]|$)/p" "$formula")"
-            tail='[[:blank:]]*(#.*)?$'
+            invalid_formula() {
+              echo "Cannot determine the current version from $formula: $1." >&2
+              exit 1
+            }
+            # Accept the renderer's archive URLs, including the old macOS tarball.
+            # The archive filename must repeat the URL's release tag.
+            declaration='^[[:blank:]]*(self\.)?(url|version)([^[:alnum:]_]|$)'
+            release_version='([0-9A-Za-z.+-]+)'
+            repo_url='https://github\.com/alternet-dev/wavefront'
+            platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
+            archive_url="^      url \"${repo_url}/releases/download/v${release_version}/wavefront-bundle-v${release_version}-${platform}\.tar\.gz\"$"
+            source_url='    url "https://github.com/alternet-dev/wavefront.git",'
+            source_tag="^        tag: \"v${release_version}\",$"
+            source_revision='^        revision: "[0-9a-f]{40}"$'
+            version_line="^  version \"${release_version}\"$"
             current=''
-            if [[ -z "$explicit" ]]; then
-              # Every legacy URL declaration must yield the same version.
-              url_declaration='^[[:blank:]]*url'
-              archive='https://github\.com/alternet-dev/wavefront/releases/download/v([0-9A-Za-z.+-]+)/'
-              quoted_url="([\"'])${archive}[0-9A-Za-z._%+-]+([\"'])"
-              while IFS= read -r line || [[ -n "$line" ]]; do
-                [[ "$line" =~ ${url_declaration}([^[:alnum:]_]|$) ]] || continue
-                if ! {
-                  [[ "$line" =~ ${url_declaration}[[:blank:]]+${quoted_url}${tail} ]] ||
-                  [[ "$line" =~ ${url_declaration}[[:blank:]]*\([[:blank:]]*${quoted_url}[[:blank:]]*\)${tail} ]]
-                } || [[ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[3]}" ]]; then
-                  echo "Cannot determine the current version from $formula: unsupported legacy URL declaration." >&2
-                  exit 1
-                fi
-                url_version="${BASH_REMATCH[2]}"
-                if [[ -n "$current" && "$current" != "$url_version" ]]; then
-                  echo "Cannot determine the current version from $formula: release URL versions $current and $url_version disagree." >&2
-                  exit 1
-                fi
-                current="$url_version"
-              done < "$formula"
-            else
-              # Read one quoted literal, optionally parenthesized or followed by a comment.
-              literal="(\"[0-9A-Za-z.+-]+\"|'[0-9A-Za-z.+-]+')"
-              if [[ "$explicit" != *$'\n'* ]] && {
-                [[ "$explicit" =~ ${declaration}[[:blank:]]+${literal}${tail} ]] ||
-                [[ "$explicit" =~ ${declaration}[[:blank:]]*\([[:blank:]]*${literal}[[:blank:]]*\)${tail} ]]
-              }; then
-                current="${BASH_REMATCH[1]:1}"
-                current="${current%?}"
+            declared=''
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              [[ "$line" =~ $declaration ]] || continue
+              if [[ "$line" =~ $archive_url ]]; then
+                [[ "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] || invalid_formula "archive URL tags disagree"
+                current="${BASH_REMATCH[1]}"
+              elif [[ "$line" == "$source_url" ]]; then
+                IFS= read -r tag_line && IFS= read -r revision_line &&
+                  [[ "$revision_line" =~ $source_revision && "$tag_line" =~ $source_tag ]] ||
+                  invalid_formula "unsupported source URL declaration"
+              elif [[ ! "$line" =~ $version_line ]]; then
+                invalid_formula "unsupported URL or version declaration"
               fi
-            fi
+              if [[ -n "$declared" && "$declared" != "${BASH_REMATCH[1]}" ]]; then
+                invalid_formula "versions $declared and ${BASH_REMATCH[1]} disagree"
+              fi
+              declared="${BASH_REMATCH[1]}"
+            done < "$formula"
+            [[ -n "$current" ]] || invalid_formula "no release archive URL"
             prerelease_id="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
             prerelease="(-${prerelease_id}(\\.${prerelease_id})*)?"
-            if [[ ! "$current" =~ ^${core}${prerelease}${build}$ ]]; then
-              echo "Cannot determine the current version from $formula." >&2
-              exit 1
-            fi
+            [[ "$current" =~ ^${core}${prerelease}${build}$ ]] || invalid_formula "invalid release version $current"
             current_tag="${current%%+*}"
             current_core="${current_tag%%-*}"
             if sort -VC <<< "$version"$'\n'"$current_core"; then

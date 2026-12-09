@@ -200,13 +200,16 @@ request.
 Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
 and publishes the Linux CLI tarballs and their SHA-256 checksums, and it
 publishes the multi-architecture container image. After both are published,
-the workflow queues Homebrew formula updates one at a time. A stable tag
-updates the formula when it is newer than the version in the tap. The
-workflow logs a skip for prerelease tags and tags at or below the tap's
-current version. It reads the formula's explicit version. For legacy
-formulas without a version declaration, every URL declaration must point
-to a release archive for the same version. An unreadable or conflicting
-version stops the update before the workflow requests tap write access.
+the workflow queues Homebrew formula updates one at a time. It treats any
+tag containing a hyphen as a prerelease, including `v0.11.0+build-2`. It skips
+prerelease and malformed tags before reading the tap and ignores build
+metadata when comparing versions. A stable tag publishes the first formula
+or replaces an older one.
+
+For an existing formula, the workflow reads the tag from the renderer's
+release archive URLs. Those URLs, any macOS source tag, and any explicit
+version must agree. Missing archive URLs or unsupported URL or version
+declarations stop the update before it requests tap write access.
 The formula downloads a Linux archive on Linux and builds the tagged source
 on Apple Silicon Macs.
 
