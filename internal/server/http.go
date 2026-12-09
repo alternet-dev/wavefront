@@ -451,15 +451,16 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// wavefront does not own CORS; the upstream is the source of truth (#147).
 	copyCORSHeaders(w.Header(), uresp.Header)
 
-	hasDeclaredLength := r.ContentLength >= 0 && r.Header.Get(headerContentLength) != ""
 	writeUpstreamStatus := func() {
-		if stableReadCodec && (hasDeclaredLength || len(body) == 0) {
+		// Equal Content-Length values can carry different payloads. Only
+		// empty reads can safely inherit the upstream's cache directives.
+		if stableReadCodec && len(body) == 0 {
 			h := w.Header()
 			h.Del(headerCacheControl)
 			for _, value := range uresp.Header.Values(headerCacheControl) {
 				h.Add(headerCacheControl, value)
 			}
-			if !hasDeclaredLength {
+			if r.ContentLength != 0 || r.Header.Get(headerContentLength) == "" {
 				// A bodyless read and one with an unknown-length body can
 				// match the same Vary fields. Require validation before reuse.
 				h.Add(headerCacheControl, "no-cache")

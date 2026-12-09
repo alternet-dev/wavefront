@@ -131,22 +131,39 @@ func TestGETCacheControlForFramingAndEncoding(t *testing.T) {
 			_, _ = io.WriteString(w, `{"text":7}`)
 			return
 		}
-		_, _ = io.WriteString(w, pongJSON)
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode upstream request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(payload)
 	}))
 	defer upstream.Close()
 	s := server.New(baseCfg(upstream.URL))
 	s.SetBundle(b)
-	payload := string(pingBytes(t, b, "ping", 1))
+	pong, err := b.Message("acme.v1.Pong")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ping := string(pingBytes(t, b, "ping", 1))
+	pang := string(pingBytes(t, b, "pang", 1))
+	if len(ping) != len(pang) {
+		t.Fatal("test requests must have the same Content-Length")
+	}
 
 	for _, tc := range []struct {
-		name, path, contentType, body, wantCache, wantError string
-		wantStatus                                          int
+		name, path, contentType, body, wantCache, wantError, wantText string
+		wantStatus                                                    int
 	}{
-		{"explicit zero length", "/v3/echo", "application/protobuf", "", "max-age=60", "", http.StatusOK},
-		{"positive length and stable codec", "/v3/echo", "application/protobuf", payload, "max-age=60", "", http.StatusOK},
-		{"positive length and different decoder", "/v3/echo", "application/json", `{}`, "no-store", "", http.StatusOK},
-		{"encoding failure", "/v3/echo?unencodable", "application/protobuf", "", "no-store", "upstream_error", http.StatusBadGateway},
-		{"malformed request", "/v3/echo", "application/protobuf", "\xff", "no-store", "decode_failed", http.StatusBadRequest},
+		{"explicit zero length", "/v3/echo", "application/protobuf", "", "max-age=60", "", "", http.StatusOK},
+		{"protobuf body ping", "/v3/echo", "application/protobuf", ping, "no-store", "", "ping", http.StatusOK},
+		{"protobuf body pang", "/v3/echo", "application/protobuf", pang, "no-store", "", "pang", http.StatusOK},
+		{"positive length and different decoder", "/v3/echo", "application/json", `{}`, "no-store", "", "", http.StatusOK},
+		{"encoding failure", "/v3/echo?unencodable", "application/protobuf", "", "no-store", "upstream_error", "", http.StatusBadGateway},
+		{"malformed request", "/v3/echo", "application/protobuf", strings.Repeat("\xff", len(ping)), "no-store", "decode_failed", "", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := "GET " + tc.path + " HTTP/1.1\r\nHost: example.test\r\nContent-Length: " + strconv.Itoa(len(tc.body)) + "\r\n" +
@@ -157,14 +174,25 @@ func TestGETCacheControlForFramingAndEncoding(t *testing.T) {
 			}
 			resp := httptest.NewRecorder()
 			s.DataHandler().ServeHTTP(resp, req)
-			if got := resp.Header().Get("X-Wavefront-Error"); resp.Code != tc.wantStatus || got != tc.wantError {
+			result := resp.Result()
+			defer result.Body.Close()
+			if got := result.Header.Get("X-Wavefront-Error"); resp.Code != tc.wantStatus || got != tc.wantError {
 				t.Fatalf("status = %d, X-Wavefront-Error = %q, want %d and %q", resp.Code, got, tc.wantStatus, tc.wantError)
 			}
-			if got := resp.Header().Get("Cache-Control"); got != tc.wantCache {
+			if got := strings.Join(result.Header.Values("Cache-Control"), ", "); got != tc.wantCache {
 				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
-			if vary := resp.Header().Values("Vary"); !headerValuesContainToken(vary, "Content-Length") {
+			if vary := result.Header.Values("Vary"); !headerValuesContainToken(vary, "Content-Length") {
 				t.Errorf("Vary = %q, missing Content-Length", vary)
+			}
+			if tc.wantStatus == http.StatusOK {
+				message := dynamicpb.NewMessage(pong)
+				if err := proto.Unmarshal(resp.Body.Bytes(), message); err != nil {
+					t.Fatalf("decode response: %v", err)
+				}
+				if got := message.Get(pong.Fields().ByName("text")).String(); got != tc.wantText {
+					t.Errorf("response text = %q, want %q", got, tc.wantText)
+				}
 			}
 		})
 	}
@@ -190,7 +218,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 		body                                        io.Reader
 	}{
 		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60", nil},
-		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "max-age=60", bytes.NewReader(payload)},
+		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "no-store", bytes.NewReader(payload)},
 		{"omitted length and stable codec", "application/protobuf", "", "max-age=60, no-cache", nil},
 		{"unknown length and empty stream", "application/protobuf", "", "max-age=60, no-cache", io.NopCloser(strings.NewReader(""))},
 		{"unknown length with body", "application/protobuf", "", "no-store", io.NopCloser(bytes.NewReader(payload))},
