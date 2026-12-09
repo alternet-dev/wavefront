@@ -209,7 +209,8 @@ jobs:
           printf '\nBuild the macOS CLI from the tagged source. See the [build instructions](%s/%s/blob/%s/docs/operations.md#build-the-cli-on-macos).\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REF_NAME" >> /tmp/release-notes.md
           flags=()
-          [[ "$REF_NAME" == *-* ]] && flags+=(--prerelease)
+          source scripts/release/tag.sh
+          is_prerelease "$REF_NAME" && flags+=(--prerelease)
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \
             --notes-file /tmp/release-notes.md \
@@ -238,70 +239,61 @@ jobs:
         run: |
           set -euo pipefail
           export LC_ALL=C
+          source scripts/release/tag.sh
           number='(0|[1-9][0-9]*)'
           core="${number}\\.${number}\\.${number}"
+          prerelease_id="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          prerelease="(-${prerelease_id}(\\.${prerelease_id})*)?"
           build='(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
-          # The release job marks any tag containing a hyphen as a prerelease.
-          if [[ "$TAG" == *-* || ! "$TAG" =~ ^v${core}${build}$ ]]; then
+          release_tag="^v(${core})${prerelease}${build}$"
+          if is_prerelease "$TAG" || [[ ! "$TAG" =~ $release_tag ]]; then
             echo "Skipping Homebrew formula update: $TAG is not a stable release."
             exit 0
           fi
-          version="${TAG#v}"
-          version="${version%%+*}"
+          version="${BASH_REMATCH[1]}"
 
           git clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
           formula=tap/Formula/wavefront-bundle.rb
-          if [[ -f "$formula" ]]; then
+          if [[ -e "$formula" || -L "$formula" ]]; then
             invalid_formula() {
               echo "Cannot determine the current version from $formula: $1." >&2
               exit 1
             }
-            # Accept the renderer's archive URLs, including the old macOS tarball.
-            # The archive filename must repeat the URL's release tag.
-            declaration='^[[:blank:]]*(self\.)?(url|version)([^[:alnum:]_]|$)'
-            release_version='([0-9A-Za-z.+-]+)'
-            repo_url='https://github\.com/alternet-dev/wavefront'
+            [[ -f "$formula" && ! -L "$formula" ]] || invalid_formula "expected a regular file"
             platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
-            archive_url="^      url \"${repo_url}/releases/download/v${release_version}/wavefront-bundle-v${release_version}-${platform}\.tar\.gz\"$"
-            source_url='    url "https://github.com/alternet-dev/wavefront.git",'
-            source_tag="^        tag: \"v${release_version}\",$"
-            source_revision='^        revision: "[0-9a-f]{40}"$'
-            version_line="^  version \"${release_version}\"$"
-            current=''
-            declared=''
-            while IFS= read -r line || [[ -n "$line" ]]; do
-              [[ "$line" =~ $declaration ]] || continue
-              if [[ "$line" =~ $archive_url ]]; then
-                [[ "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] || invalid_formula "archive URL tags disagree"
-                current="${BASH_REMATCH[1]}"
-              elif [[ "$line" == "$source_url" ]]; then
-                IFS= read -r tag_line && IFS= read -r revision_line &&
-                  [[ "$revision_line" =~ $source_revision && "$tag_line" =~ $source_tag ]] ||
-                  invalid_formula "unsupported source URL declaration"
-              elif [[ ! "$line" =~ $version_line ]]; then
-                invalid_formula "unsupported URL or version declaration"
-              fi
-              if [[ -n "$declared" && "$declared" != "${BASH_REMATCH[1]}" ]]; then
-                invalid_formula "versions $declared and ${BASH_REMATCH[1]} disagree"
-              fi
-              declared="${BASH_REMATCH[1]}"
-            done < "$formula"
-            [[ -n "$current" ]] || invalid_formula "no release archive URL"
-            prerelease_id="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-            prerelease="(-${prerelease_id}(\\.${prerelease_id})*)?"
-            [[ "$current" =~ ^${core}${prerelease}${build}$ ]] || invalid_formula "invalid release version $current"
-            current_tag="${current%%+*}"
-            current_core="${current_tag%%-*}"
-            if sort -VC <<< "$version"$'\n'"$current_core"; then
-              if [[ "$version" != "$current_core" || "$current_tag" != *-* ]]; then
-                echo "Skipping Homebrew formula update for $TAG: the tap is already at $current."
+            archive="^      url \"https://github\.com/alternet-dev/wavefront/releases/download/(v[0-9A-Za-z.+-]+)/wavefront-bundle-v[0-9A-Za-z.+-]+-$platform\.tar\.gz\"$"
+            current_tag=$(sed -nE "s@${archive}@\\1@p" "$formula" | uniq)
+            [[ "$current_tag" =~ $release_tag ]] || invalid_formula "missing, conflicting, or invalid archive tags"
+            current_version="${BASH_REMATCH[1]}"
+
+            # Match a complete renderer output so quoted or commented-out Ruby
+            # cannot supply a release URL. Checksums and revisions vary by build.
+            normalized=$(mktemp .homebrew-formula.XXXXXXXX)
+            trap 'rm -- "$normalized"' EXIT
+            printf -v sha '%064d' 0
+            printf -v revision '%040d' 0
+            sed -E -e "s/^(      sha256 )\"[0-9a-f]{64}\"$/\\1\"$sha\"/" \
+              -e "s/^(        revision: )\"[0-9a-f]{40}\"$/\\1\"$revision\"/" \
+              "$formula" > "$normalized"
+            if ! WAVEFRONT_SHA_OVERRIDE_X86_64_UNKNOWN_LINUX_GNU="$sha" \
+              WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU="$sha" \
+              bash scripts/release/render-homebrew-formula.sh "$current_tag" alternet-dev/wavefront "$revision" |
+              cmp -s "$normalized" -; then
+              # The previous renderer shipped a macOS tarball alongside Linux.
+              sed "s/v0\.0\.0/$current_tag/g" scripts/release/legacy-homebrew-formula.rb |
+                cmp -s "$normalized" - || invalid_formula "unsupported formula declarations"
+            fi
+
+            if sort -VC <<< "$version"$'\n'"$current_version"; then
+              if [[ "$version" != "$current_version" ]] || ! is_prerelease "$current_tag"; then
+                echo "Skipping Homebrew formula update for $TAG: the tap is already at ${current_tag#v}."
                 exit 0
               fi
             else
               status=$?
               # Status 1 means the incoming version sorts after the tap version.
               if [[ "$status" -ne 1 ]]; then
-                echo "Cannot compare release version $version with tap version $current (sort exited $status)." >&2
+                echo "Cannot compare release version $version with tap version ${current_tag#v} (sort exited $status)." >&2
                 exit "$status"
               fi
             fi

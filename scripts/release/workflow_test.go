@@ -185,7 +185,7 @@ func TestTapVersionUsesTagName(t *testing.T) {
 
 func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
-	renderer, err := filepath.Abs("render-homebrew-formula.sh")
+	releaseDir, err := filepath.Abs(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,13 +197,16 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		return strings.ReplaceAll(string(rendered), "0.5.0", version)
 	}
 	formula := formulaAt("0.10.0")
-	const legacyMacURL = `      url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"`
-	const legacyLinuxURL = `      url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
-	const legacyFormula = legacyMacURL + "\n" + legacyLinuxURL + "\n"
+	legacy, err := os.ReadFile("legacy-homebrew-formula.rb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyFormula := strings.ReplaceAll(string(legacy), "v0.0.0", "v0.10.0")
+	const linuxURL = `      url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
 	const decisionError = "Cannot determine the current version"
 	for _, tc := range []struct {
 		name, tag, formula, skipLog, errorLog string
-		skipBeforeClone, failSort             bool
+		skipBeforeClone, failSort, directory  bool
 	}{
 		{name: "newer stable", tag: "v0.11.0", formula: formula},
 		{name: "older stable", tag: "v0.9.9", formula: formula, skipLog: "is already at 0.10.0"},
@@ -216,38 +219,45 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "newer stable with build metadata", tag: "v0.11.0+build.2", formula: formula},
 		{name: "newer than legacy formula", tag: "v0.11.0", formula: legacyFormula},
 		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: formulaAt("0.10.0-rc.1")},
+		{name: "supersedes formula with hyphenated build metadata", tag: "v0.10.0", formula: formulaAt("0.10.0+build-2")},
 		{name: "older than prerelease formula", tag: "v0.9.9", formula: formulaAt("0.10.0-rc.1"), skipLog: "is already at 0.10.0-rc.1"},
 		{name: "first formula", tag: "v0.10.0"},
+		{name: "formula path is a directory", tag: "v0.11.0", directory: true, errorLog: decisionError},
 		{name: "no archive URL", tag: "v0.11.0", formula: "  version \"0.10.0\"\n", errorLog: decisionError},
-		{name: "commented version declaration", tag: "v0.11.0", formula: "  version \"0.10.0\" # pinned\n" + legacyFormula, errorLog: decisionError},
-		{name: "parenthesized version declaration", tag: "v0.11.0", formula: "  version('0.10.0')\n" + legacyFormula, errorLog: decisionError},
+		{name: "formula inside a Ruby block comment", tag: "v0.11.0", formula: "=begin\n" + formula + "=end\n", errorLog: decisionError},
+		{name: "formula inside a heredoc", tag: "v0.11.0", formula: "ignored = <<~FORMULA\n" + formula + "FORMULA\n", errorLog: decisionError},
+		{name: "parenthesized version declaration", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version("0.10.0")`, 1), errorLog: decisionError},
 		{name: "conflicting version declaration", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version "0.12.0"`, 1), errorLog: decisionError},
 		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: formulaAt("0.10.0-rc.01"), errorLog: decisionError},
-		{name: "conflicting archive URLs", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacyLinuxURL, "0.10.0", "0.12.0"), errorLog: decisionError},
+		{name: "conflicting archive URLs", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.ReplaceAll(linuxURL, "0.10.0", "0.12.0"), 1), errorLog: decisionError},
 		{name: "conflicting source tag", tag: "v0.11.0", formula: strings.Replace(formula, `tag: "v0.10.0"`, `tag: "v0.12.0"`, 1), errorLog: decisionError},
-		{name: "commented archive URL", tag: "v0.11.0", formula: legacyFormula + legacyLinuxURL + " # Linux archive\n", errorLog: decisionError},
-		{name: "single quoted archive URL", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyLinuxURL, `"`, "'") + "\n", errorLog: decisionError},
-		{name: "archive filename tag disagrees", tag: "v0.11.0", formula: legacyFormula + strings.Replace(legacyLinuxURL, "bundle-v0.10.0", "bundle-v0.12.0", 1), errorLog: decisionError},
+		{name: "single quoted archive URL", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.ReplaceAll(linuxURL, `"`, "'"), 1), errorLog: decisionError},
+		{name: "archive filename tag disagrees", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.Replace(linuxURL, "bundle-v0.10.0", "bundle-v0.12.0", 1), 1), errorLog: decisionError},
 		{name: "unrecognized URL declaration", tag: "v0.11.0", formula: formula + "  url linux_archive", errorLog: decisionError},
 		{name: "comparison error", tag: "v0.9.9", formula: formula, failSort: true, errorLog: "Cannot compare"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.MkdirAll(filepath.Join(dir, "scripts", "release"), 0o755); err != nil {
+			if err := os.Mkdir(filepath.Join(dir, "scripts"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink(renderer, filepath.Join(dir, "scripts", "release", "render-homebrew-formula.sh")); err != nil {
+			if err := os.Symlink(releaseDir, filepath.Join(dir, "scripts", "release")); err != nil {
 				t.Fatal(err)
 			}
-			if tc.formula != "" {
-				writeReleaseFixture(t, filepath.Join(dir, "current.rb"), tc.formula, 0o644)
+			current := filepath.Join(dir, "current.rb")
+			if tc.directory {
+				if err := os.Mkdir(current, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.formula != "" {
+				writeReleaseFixture(t, current, tc.formula, 0o644)
 			}
 			writeReleaseFixture(t, filepath.Join(dir, "git"), `#!/bin/bash
 set -euo pipefail
 case " $* " in
   *" clone "*)
     mkdir -p tap/Formula
-    if [[ -f current.rb ]]; then cp current.rb tap/Formula/wavefront-bundle.rb; fi ;;
+    if [[ -e current.rb ]]; then cp -R current.rb tap/Formula/wavefront-bundle.rb; fi ;;
   " rev-parse HEAD ") printf '%040d\n' 1 ;;
   " symbolic-ref --short HEAD ") echo main ;;
   " diff --staged --quiet ") exit 1 ;;
