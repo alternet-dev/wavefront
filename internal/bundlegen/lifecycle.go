@@ -2,6 +2,7 @@ package bundlegen
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,7 @@ const resolutionName = "resolution.yaml"
 
 // Retire appends a transform override targeting the immediate newer layer.
 func Retire(bundleDir, version string) error {
-	layers, err := sortedLayers(bundleDir)
+	layers, err := bundle.DirectoryLayers(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -64,7 +65,7 @@ func Retire(bundleDir, version string) error {
 // Remove deletes the oldest layer and its overrides, provided at least one
 // layer remains and no remaining transform targets the removed version.
 func Remove(bundleDir, version string) error {
-	layers, err := sortedLayers(bundleDir)
+	layers, err := bundle.DirectoryLayers(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -96,21 +97,6 @@ func Remove(bundleDir, version string) error {
 	}
 	resolution.overrides.Content = kept
 	return resolution.apply(bundleDir, version, len(kept) != len(entries))
-}
-
-func sortedLayers(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("read bundle dir: %w", err)
-	}
-	var layers []string
-	for _, entry := range entries {
-		if entry.IsDir() && !strings.HasPrefix(entry.Name(), bundle.TemporaryEntryPrefix) {
-			layers = append(layers, entry.Name())
-		}
-	}
-	bundle.SortVersions(layers)
-	return layers, nil
 }
 
 type overrideReference struct {
@@ -244,7 +230,7 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) error 
 
 	var stagedFile string
 	if changed {
-		stage, err := os.MkdirTemp(dir, bundle.TemporaryEntryPrefix)
+		stage, err := makeStagingDirectory(dir)
 		if err != nil {
 			return fmt.Errorf("stage resolution.yaml: %w", err)
 		}
@@ -278,14 +264,20 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) error 
 	return publish()
 }
 
+func makeStagingDirectory(bundleDir string) (string, error) {
+	dir := filepath.Join(bundleDir, bundle.TemporaryEntryPrefix+rand.Text())
+	// Readers of the bundle must be able to check the directory for a manifest.
+	return dir, os.Mkdir(dir, 0o755)
+}
+
 // withLayerBackup makes the old layer recoverable until the new state is
 // published. Leave the backup available if restoration itself fails.
 func withLayerBackup(layer string, publish func() error) error {
-	dir, err := os.MkdirTemp(filepath.Dir(layer), bundle.TemporaryEntryPrefix)
+	dir, err := makeStagingDirectory(filepath.Dir(layer))
 	if err != nil {
 		return fmt.Errorf("stage layer backup: %w", err)
 	}
-	backup := filepath.Join(dir, filepath.Base(layer))
+	backup := filepath.Join(dir, "layer")
 	if err := os.Rename(layer, backup); err != nil {
 		_ = os.RemoveAll(dir)
 		return fmt.Errorf("back up layer: %w", err)

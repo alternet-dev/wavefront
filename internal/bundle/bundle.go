@@ -1,6 +1,6 @@
 // Package bundle loads and validates the read-only descriptor bundle
 // (descriptors.binpb + openapi.json + versions.yaml) at boot, fail-fast. The
-// route → message binding is read verbatim (zero inference); every binding is
+// route → message binding is explicit (zero inference); every binding is
 // resolved against the FileDescriptorSet here so the runtime never has to.
 // Transform stanzas live in the operator-owned resolution.yaml at the bundle
 // root; the per-version layer manifests are binding-only. Unknown keys are
@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -275,7 +276,7 @@ func (b *Bundle) Versions() []string {
 	for cv := range b.byVersion {
 		out = append(out, cv)
 	}
-	SortVersions(out)
+	sortVersions(out)
 	return out
 }
 
@@ -786,28 +787,6 @@ func resolveChains(contracts []*Contract, byVersion map[string][]*Contract) erro
 	return nil
 }
 
-// layerDirs returns the sorted names of the top-level subdirectory entries
-// of source, each a bundle layer. A source whose root cannot be listed, or
-// one with no subdirectory, is a hard error; label names the bundle in the
-// root-listing read error, and the no-layer validation error does not
-// carry it.
-func layerDirs(source bundleSource, label string) ([]string, error) {
-	entries, err := source.readDir(".")
-	if err != nil {
-		return nil, &ReadError{File: label, Err: err}
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() && !strings.HasPrefix(e.Name(), TemporaryEntryPrefix) {
-			names = append(names, e.Name())
-		}
-	}
-	if len(names) == 0 {
-		return nil, &ValidationError{Reason: "bundle directory contains no layers"}
-	}
-	return names, nil
-}
-
 // loadLayerDescriptors reads one layer's descriptors.binpb and returns its
 // FileDescriptorProtos. They are merged across layers (and only then built
 // into a registry) by mergeDescriptors.
@@ -1153,7 +1132,7 @@ func validateContract(yc yamlContract) (*Contract, error) {
 	cv := strings.TrimSpace(yc.ContractVersion)
 	c := &Contract{
 		contractVersion: cv,
-		route:           yc.Route,
+		route:           strings.TrimLeftFunc(yc.Route, unicode.IsSpace),
 		method:          strings.ToUpper(strings.TrimSpace(yc.Method)),
 		requestMessage:  strings.TrimSpace(yc.RequestMessage),
 		responseMessage: strings.TrimSpace(yc.ResponseMessage),

@@ -7,30 +7,42 @@ import (
 	"strings"
 )
 
-// TemporaryEntryPrefix is reserved for staging files and backing up layers.
-const TemporaryEntryPrefix = ".wavefront-tmp-"
-
 var semanticVersion = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
-// SortVersions orders version names from oldest to newest. Non-semantic
-// names compare lexically with digit runs compared by numeric value.
-func SortVersions(versions []string) {
-	// Both directory listings and unordered map keys start from the same
-	// order before applying the semantic and natural comparisons.
-	slices.Sort(versions)
-	slices.SortStableFunc(versions, compareVersions)
+func sortVersions(versions []string) {
+	slices.SortFunc(versions, compareVersions)
 }
 
 func compareVersions(a, b string) int {
 	left, right := parseSemanticVersion(a), parseSemanticVersion(b)
-	if left != nil && right != nil {
-		for i := 1; i <= 3; i++ {
-			if order := compareNumbers(left[i], right[i]); order != 0 {
-				return order
-			}
-		}
-		return comparePrereleases(left[4], right[4])
+	var order int
+	// Ordering the two classes explicitly keeps the comparison transitive.
+	switch {
+	case left != nil && right != nil:
+		order = compareSemanticVersions(left, right)
+	case left != nil:
+		return -1
+	case right != nil:
+		return 1
+	default:
+		order = compareNatural(a, b)
 	}
+	if order != 0 {
+		return order
+	}
+	return strings.Compare(a, b)
+}
+
+func compareSemanticVersions(left, right []string) int {
+	for i := 1; i <= 3; i++ {
+		if order := compareNumbers(left[i], right[i]); order != 0 {
+			return order
+		}
+	}
+	return comparePrereleases(left[4], right[4])
+}
+
+func compareNatural(a, b string) int {
 	for len(a) > 0 && len(b) > 0 {
 		if isDigit(a[0]) && isDigit(b[0]) {
 			i, j := digitRun(a), digitRun(b)

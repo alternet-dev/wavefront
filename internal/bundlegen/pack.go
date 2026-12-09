@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -125,8 +124,22 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
-		if prefix == "" && strings.HasPrefix(entry.Name(), bundle.TemporaryEntryPrefix) {
-			continue
+		if prefix == "" {
+			temporary, err := bundle.IsTemporaryEntry(entry, func(manifest string) error {
+				fd, err := unix.Openat(dir, entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+				if err != nil {
+					return err
+				}
+				defer unix.Close(fd)
+				var info unix.Stat_t
+				return unix.Fstatat(fd, manifest, &info, unix.AT_SYMLINK_NOFOLLOW)
+			})
+			if err != nil {
+				return fmt.Errorf("check bundle entry %s: %w", entry.Name(), err)
+			}
+			if temporary {
+				continue
+			}
 		}
 		// O_NONBLOCK prevents blocking when the entry is a FIFO that has no
 		// writer; fstat below then rejects it as a non-regular file.

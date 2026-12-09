@@ -5,7 +5,7 @@ silently. The compatibility promise is stated in the
 [stability declaration](#stability-declaration).
 
 `wavefront` performs **zero inference**: the route → message binding is
-materialized in the bundle by the generator and read verbatim.
+materialized by the generator and loaded from the bundle manifest.
 
 ## The bundle
 
@@ -28,15 +28,18 @@ anti-corruption guarantee. `resolution.yaml` is optional; absent, every
 version routes to the default backend with its body untouched.
 
 The bundle lists contract versions from oldest to newest. `remove` and
-`retire` use the same order. When both names are semantic versions, compare
-them by semantic-version precedence, so `1.9.0` precedes `1.10.0` and a
-prerelease precedes its release. A leading `v` is accepted, and build metadata
-does not affect precedence. Otherwise, compare digit runs by numeric value
-and other characters lexically. Date-style names such as `2024-11` and
-`2025-01` stay in chronological order. Names that tie keep lexical order.
+`retire` use the same order. Semantic versions come first and follow
+semantic-version precedence, so `1.9.0` precedes `1.10.0` and a prerelease
+precedes its release. A leading `v` is accepted, and build metadata does
+not affect precedence. Other names follow, with digit runs compared by
+numeric value and other characters compared lexically. Date-style names
+such as `2024-11` and `2025-01` stay in chronological order. Names that
+tie within either group are ordered lexically.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for staging entries.
-These entries are skipped when loading, editing, or packing a bundle.
+`add` rejects new versions with that prefix. Loading, editing, and packing
+skip those entries unless the entry is a directory with its own
+`versions.yaml` at the top level, which identifies an existing layer.
 
 Per-version proto packages are version-namespaced (the `wavefront.gen.v<version>`
 convention) so layers are disjoint by construction. `bundle.Load` additionally
@@ -72,7 +75,9 @@ method)` is invalid — the binding would be ambiguous.
 `route`, `method`, `request_message`, `response_message` are the binding.
 When generating a layer, `add` requires OpenAPI path keys to start with
 `/` and contain no control characters.
-Cardinality is **1:1** — exactly one upstream call per inbound request, and
+The loader ignores leading whitespace in manifest routes for compatibility
+with older bundles and preserves trailing whitespace. Cardinality is
+**1:1** — exactly one upstream call per inbound request, and
 the inbound `(URL.Path, Method)` must match a contract's `(route, method)`
 verbatim. A request that doesn't match any binding — unknown path, or known
 path with a wrong method — returns `unknown_route` 404 (see the error

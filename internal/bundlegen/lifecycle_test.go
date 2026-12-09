@@ -187,6 +187,7 @@ func TestLifecycleVersionOrder(t *testing.T) {
 		want []string
 	}{
 		{"semantic", []string{"1.9.0", "1.10.0-rc.2", "1.10.0-rc.10", "1.10.0"}},
+		{"mixed", []string{"v1.0.0", "2.0.0", "2024-11"}},
 		{"natural", []string{"build9", "build10", "build11"}},
 		{"date", []string{"2024-11", "2025-01", "2026-06"}},
 	} {
@@ -202,6 +203,9 @@ func TestLifecycleVersionOrder(t *testing.T) {
 			}
 			if got := b.Versions(); !slices.Equal(got, tc.want) {
 				t.Errorf("Versions = %v, want %v", got, tc.want)
+			}
+			if err := bundlegen.Remove(dir, next); err == nil {
+				t.Fatal("Remove accepted a layer newer than the oldest")
 			}
 			if err := bundlegen.Retire(dir, oldest); err != nil {
 				t.Errorf("Retire oldest: %v", err)
@@ -257,6 +261,46 @@ func TestLifecycleIgnoresTemporaryEntries(t *testing.T) {
 	}
 }
 
+func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "legacy", "/v3/echo")
+	legacy := lifecycleTempPrefix + "legacy"
+	manifest := filepath.Join(dir, "legacy", "versions.yaml")
+	raw := readLifecycleFile(t, manifest)
+	raw = bytes.Replace(raw, []byte(`contract_version: "legacy"`), []byte(`contract_version: "`+legacy+`"`), 1)
+	if err := os.WriteFile(manifest, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "legacy"), filepath.Join(dir, legacy)); err != nil {
+		t.Fatal(err)
+	}
+
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Errorf("Pack: %v", err)
+	}
+	for _, source := range []string{dir, archive} {
+		b, err := bundle.Load(source)
+		if err != nil {
+			t.Errorf("Load %s: %v", source, err)
+			continue
+		}
+		if _, ok := b.Lookup("/v3/echo", "POST", legacy); !ok {
+			t.Errorf("Load %s lost the binding for %q", source, legacy)
+		}
+	}
+	if err := bundlegen.Retire(dir, "1.0.0"); err != nil {
+		t.Fatalf("Retire: %v", err)
+	}
+	if got := resolutionTransformFor(t, dir, "1.0.0").Target; got != legacy {
+		t.Errorf("Retire targets %q, want %q", got, legacy)
+	}
+	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+}
+
 func TestLifecycleRouteYAML(t *testing.T) {
 	for _, route := range []string{"/catalog/items: special # detail", "/catalog/items ", "/catalog/\u2028items"} {
 		t.Run(route, func(t *testing.T) {
@@ -271,11 +315,29 @@ func TestLifecycleRouteYAML(t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"catalog/items", "/catalog\nitems", "/catalog\u0085items"} {
+	for _, path := range []string{"catalog/items", " /catalog/items", "/catalog\nitems", "/catalog\u0085items"} {
 		t.Run(path, func(t *testing.T) {
 			if err := bundlegen.Add(lifecycleOpenAPI(t, "1.0.0", path), t.TempDir(), false); err == nil {
 				t.Error("Add accepted an invalid path key")
 			}
 		})
+	}
+}
+
+func TestLifecycleLoadsLegacyRouteWithLeadingSpace(t *testing.T) {
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/catalog/items")
+	manifest := filepath.Join(dir, "1.0.0", "versions.yaml")
+	raw := readLifecycleFile(t, manifest)
+	raw = bytes.Replace(raw, []byte("route: /catalog/items"), []byte(`route: " /catalog/items"`), 1)
+	if err := os.WriteFile(manifest, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := bundle.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.Lookup("/catalog/items", "POST", "1.0.0"); !ok {
+		t.Error("bundle did not bind the legacy route after trimming leading space")
 	}
 }

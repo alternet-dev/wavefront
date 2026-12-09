@@ -442,7 +442,7 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory: %w", err)
 	}
-	stage, err := os.MkdirTemp(bundleDir, bundle.TemporaryEntryPrefix)
+	stage, err := makeStagingDirectory(bundleDir)
 	if err != nil {
 		return fmt.Errorf("stage layer: %w", err)
 	}

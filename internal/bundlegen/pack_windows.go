@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/alternet-dev/wavefront/internal/bundle"
@@ -120,11 +119,20 @@ func writePackedBundle(dst *os.File, bundleDir string) error {
 		if err != nil {
 			return err
 		}
-		if filepath.Dir(name) == filepath.Clean(bundleDir) && strings.HasPrefix(entry.Name(), bundle.TemporaryEntryPrefix) {
-			if entry.IsDir() {
-				return filepath.SkipDir
+		if name != bundleDir && filepath.Dir(name) == filepath.Clean(bundleDir) {
+			temporary, err := bundle.IsTemporaryEntry(entry, func(manifest string) error {
+				_, err := os.Lstat(filepath.Join(name, manifest))
+				return err
+			})
+			if err != nil {
+				return err
 			}
-			return nil
+			if temporary {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 		}
 		entryCount++
 		if entryCount > maxPackEntries {
