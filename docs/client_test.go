@@ -71,7 +71,7 @@ func TestClientCodegenExamples(t *testing.T) {
 		{
 			lang: "Python", fence: "python", generator: "python", outDir: "gen",
 			generatedFile: "gen/" + stem + "_pb2.py",
-			importPattern: `(?m)^items_pb2\s*=\s*import_module\("([^"]+)"\)`, importName: pythonModule,
+			importPattern: `(?m)^items_pb2[ \t]*=[ \t]*import_module\("([^"]+)"\)[ \t]*(?:#.*)?$`, importName: pythonModule,
 		},
 		{
 			lang: "Rust", fence: "rust", generator: "prost", outDir: "src/generated",
@@ -97,6 +97,9 @@ func TestClientCodegenExamples(t *testing.T) {
 			if len(match) == 0 || match[len(match)-1] != tc.importName {
 				t.Fatalf("HTTP example import %q must name generated file %s (expected %q)", match, tc.generatedFile, tc.importName)
 			}
+			if tc.generator == "python" && !regexp.MustCompile(`(?m)^from[ \t]+importlib[ \t]+import[ \t]+import_module[ \t]*(?:#.*)?$`).MatchString(example) {
+				t.Fatal("HTTP example must import import_module from importlib")
+			}
 			if tc.generator == "es" {
 				bindings := strings.Split(match[1], ",")
 				for _, schema := range []string{"CreateItemRequestSchema", "CreateItemResponseSchema"} {
@@ -115,15 +118,7 @@ func TestClientCodegenExamples(t *testing.T) {
 				if err := os.CopyFS(filepath.Join(dir, "bundle"), os.DirFS(filepath.Join(fixture, "bundle"))); err != nil {
 					t.Fatal(err)
 				}
-				mkdirArgs := strings.Fields(setup)[1:]
-				if mkdir, err := exec.LookPath("mkdir"); err == nil {
-					runCommand(t, dir, exec.Command(mkdir, mkdirArgs...))
-				} else {
-					// Native Windows may only provide mkdir as a shell builtin.
-					if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(mkdirArgs[1])), 0o755); err != nil {
-						t.Fatal(err)
-					}
-				}
+				runCommand(t, dir, exec.Command("mkdir", strings.Fields(setup)[1:]...))
 				runCommand(t, dir, exec.Command("protoc", strings.Fields(generate)[1:]...))
 				outputPath := filepath.Join(dir, filepath.FromSlash(tc.generatedFile))
 				generated, err := os.Stat(outputPath)
@@ -140,7 +135,7 @@ func TestClientCodegenExamples(t *testing.T) {
 				case "go":
 					buildGoExample(t, dir, example)
 				case "python":
-					t.Run("import", func(t *testing.T) { importPythonExample(t, dir, example) })
+					t.Run("import", func(t *testing.T) { importPythonExample(t, dir, match[1]) })
 				case "prost":
 					t.Run("compile", func(t *testing.T) { buildRustImports(t, dir, example) })
 				}
@@ -275,19 +270,21 @@ func buildGoExample(t *testing.T, dir, example string) {
 	runCommand(t, dir, cmd)
 }
 
-func importPythonExample(t *testing.T, dir, example string) {
+func importPythonExample(t *testing.T, dir, module string) {
 	t.Helper()
 	requireTool(t, "python3")
 	if err := exec.Command("python3", "-c", "import google.protobuf").Run(); err != nil {
 		t.Skip("Python protobuf runtime is unavailable")
 	}
-	// The HTTP function is never called, so its requests dependency is optional.
-	source := strings.Replace(example, "\nimport requests\n", "\n\n", 1)
 	const check = `
+import sys
+from importlib import import_module
+
+items_pb2 = import_module(sys.argv[1])
 items_pb2.CreateItemRequest(name="example")
 items_pb2.CreateItemResponse(id="example")
 `
-	runCommand(t, dir, exec.Command("python3", "-c", source+"\n"+check))
+	runCommand(t, dir, exec.Command("python3", "-c", check, module))
 }
 
 func buildRustImports(t *testing.T, dir, example string) {
@@ -304,21 +301,23 @@ prost = "0.14"
 	// Keep the module and imports in their original context. The HTTP code
 	// starts at the URL constant and uses a separate dependency.
 	source, _, _ := strings.Cut(example, "\nconst WAVEFRONT_URL:")
-	source = strings.Replace(source, "\nuse reqwest::header::{HeaderMap, HeaderValue};\n", "\n\n", 1)
+	source = regexp.MustCompile(`(?m)^[ \t]*use\s+reqwest\s*::[^;]+;`).ReplaceAllString(source, "")
 	const messageTypes = "pub fn message_types(_: CreateItemRequest, _: CreateItemResponse) {}\n"
 	writeFile(t, filepath.Join(dir, "Cargo.toml"), []byte(manifest))
 	writeFile(t, filepath.Join(dir, "src", "lib.rs"), []byte(source+"\n"+messageTypes))
 	cmd := exec.Command("cargo", "check", "--offline")
 	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if bytes.HasPrefix(output, []byte("error: no matching package named ")) ||
-			bytes.HasPrefix(output, []byte("error: failed to select a version for the requirement ")) ||
-			bytes.Contains(output, []byte("attempting to make an HTTP request, but --offline was specified")) {
-			t.Skipf("Rust dependencies are unavailable offline:\n%s", output)
-		}
-		t.Fatalf("cargo check --offline: %v\n%s", err, output)
+	if err == nil {
+		return
 	}
+	if bytes.HasPrefix(output, []byte("error: no matching package named ")) ||
+		bytes.HasPrefix(output, []byte("error: failed to select a version for the requirement ")) ||
+		bytes.Contains(output, []byte("attempting to make an HTTP request, but --offline was specified")) {
+		runCommand(t, dir, exec.Command("cargo", "check"))
+		return
+	}
+	t.Fatalf("cargo check --offline: %v\n%s", err, output)
 }
 
 func runCommand(t *testing.T, dir string, cmd *exec.Cmd) []byte {
