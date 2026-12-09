@@ -7,35 +7,53 @@ import (
 	"strings"
 )
 
-var semanticVersion = regexp.MustCompile(`^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+var semanticVersionPattern = regexp.MustCompile(`^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
-func sortVersions(versions []string) {
-	slices.SortFunc(versions, compareVersions)
+type semanticVersion struct {
+	name       string
+	core       string
+	prerelease string
 }
 
-func compareVersions(a, b string) int {
-	left, right := parseSemanticVersion(a), parseSemanticVersion(b)
-	leftKey, rightKey := a, b
-	// Versions with the same semantic core must stay together when mixed
-	// with other names, even if they differ in prefix or prerelease.
-	if left != nil {
-		leftKey = left[1]
+func sortVersions(versions []string) {
+	var semantic []semanticVersion
+	var other []string
+	for _, name := range versions {
+		if parsed, ok := parseSemanticVersion(name); ok {
+			semantic = append(semantic, parsed)
+		} else {
+			other = append(other, name)
+		}
 	}
-	if right != nil {
-		rightKey = right[1]
+	slices.SortFunc(semantic, compareSemanticVersions)
+	slices.SortFunc(other, compareNaturalNames)
+
+	// Mixed comparisons can conflict with semantic precedence. Merge the
+	// sorted lists by full name at their heads to preserve both list orders.
+	for i := range versions {
+		if len(other) == 0 || (len(semantic) > 0 && compareNaturalNames(semantic[0].name, other[0]) < 0) {
+			versions[i] = semantic[0].name
+			semantic = semantic[1:]
+		} else {
+			versions[i] = other[0]
+			other = other[1:]
+		}
 	}
-	if order := compareNatural(leftKey, rightKey); order != 0 {
+}
+
+func compareSemanticVersions(a, b semanticVersion) int {
+	if order := compareNatural(a.core, b.core); order != 0 {
 		return order
 	}
-	switch {
-	case left != nil && right != nil:
-		if order := comparePrereleases(left[2], right[2]); order != 0 {
-			return order
-		}
-	case left != nil:
-		return -1
-	case right != nil:
-		return 1
+	if order := comparePrereleases(a.prerelease, b.prerelease); order != 0 {
+		return order
+	}
+	return strings.Compare(a.name, b.name)
+}
+
+func compareNaturalNames(a, b string) int {
+	if order := compareNatural(a, b); order != 0 {
+		return order
 	}
 	return strings.Compare(a, b)
 }
@@ -58,17 +76,17 @@ func compareNatural(a, b string) int {
 	return cmp.Compare(len(a), len(b))
 }
 
-func parseSemanticVersion(version string) []string {
-	parts := semanticVersion.FindStringSubmatch(version)
+func parseSemanticVersion(version string) (semanticVersion, bool) {
+	parts := semanticVersionPattern.FindStringSubmatch(version)
 	if parts == nil {
-		return nil
+		return semanticVersion{}, false
 	}
 	for part := range strings.SplitSeq(parts[2], ".") {
 		if len(part) > 1 && part[0] == '0' && digitRun(part) == len(part) {
-			return nil
+			return semanticVersion{}, false
 		}
 	}
-	return parts
+	return semanticVersion{name: version, core: parts[1], prerelease: parts[2]}, true
 }
 
 func comparePrereleases(a, b string) int {

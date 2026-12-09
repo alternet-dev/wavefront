@@ -28,15 +28,17 @@ anti-corruption guarantee. `resolution.yaml` is optional; absent, every
 version routes to the default backend with its body untouched.
 
 The bundle lists contract versions from oldest to newest. `remove` and
-`retire` use the same order. Compare digit runs by numeric value and other
-characters lexically. Use the `major.minor.patch` core for a semantic
-version and the full name for other versions. This puts `2024-11` before
-`2025.1.0` and keeps date-style names in chronological order.
+`retire` use the same order. Semantic versions follow semantic-version
+precedence, so a prerelease comes before its release. A leading `v` is
+accepted, and build metadata does not affect precedence. For other
+comparisons, use the full names, comparing digit runs by numeric value
+and other characters lexically. This keeps date-style names in
+chronological order. Break ties lexically by full name.
 
-When the comparison ties, semantic versions precede other names and
-follow semantic-version precedence, so a prerelease precedes its release.
-A leading `v` is accepted, and build metadata does not affect precedence.
-Any remaining ties are resolved lexically by the full name.
+Mixed-name comparisons can conflict with semantic-version precedence.
+To preserve the order within each group, sort semantic versions and
+other names separately. Merge the lists oldest first by comparing the
+full names of the first remaining version in each list.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for staging entries.
 `add` rejects new versions with that prefix. Loading, editing, and packing
