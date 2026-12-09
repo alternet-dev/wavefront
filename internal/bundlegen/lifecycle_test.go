@@ -188,8 +188,11 @@ func TestLifecycleVersionOrder(t *testing.T) {
 	}{
 		{"semantic", []string{"1.9.0", "1.10.0-rc.2", "1.10.0-rc.10", "1.10.0"}},
 		{"mixed date and semantic", []string{"2024-11", "2025.1.0"}},
-		{"mixed interleaved", []string{"v1.0.0", "2.0.0", "2024-11", "v2025.1.0"}},
-		{"mixed prerelease", []string{"1.2.3-z", "1.2.3", "1.02.3", "1.2.3-file_1", "1.2.4"}},
+		{"mixed natural suffix", []string{"1.2.3-file_1", "1.2.3-z"}},
+		{"mixed natural prefix", []string{"2.0", "v1.0.0"}},
+		{"mixed interleaved", []string{"1.0.0", "build9", "v2.0.0"}},
+		{"mixed prefix cycle", []string{"2024-11", "v1.0.0", "2.0.0", "v2025.1.0"}},
+		{"mixed prerelease cycle", []string{"1.02.3", "1.2.3-file_1", "1.2.3-z", "1.2.3", "1.2.4"}},
 		{"natural", []string{"build9", "build10", "build11"}},
 		{"date", []string{"2024-11", "2025-01", "2026-06"}},
 	} {
@@ -219,6 +222,13 @@ func TestLifecycleVersionOrder(t *testing.T) {
 			}
 			if err := bundlegen.Remove(dir, oldest); err != nil {
 				t.Errorf("Remove oldest: %v", err)
+			}
+			b, err = bundle.Load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := b.Versions(); !slices.Equal(got, tc.want[1:]) {
+				t.Errorf("Versions after Remove = %v, want %v", got, tc.want[1:])
 			}
 		})
 	}
