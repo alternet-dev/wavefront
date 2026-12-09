@@ -237,6 +237,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           number='(0|[1-9][0-9]*)'
           core="${number}\\.${number}\\.${number}"
           build='(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
@@ -251,12 +252,26 @@ jobs:
           git clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
           formula=tap/Formula/wavefront-bundle.rb
           if [[ -f "$formula" ]]; then
-            current="$(sed -nE 's/^[[:space:]]*version "([^"]+)"[[:space:]]*$/\1/p' "$formula")"
-            if [[ -z "$current" ]]; then
-              # Older formulas derive their version from the archive URLs.
+            declaration='^[[:blank:]]*version'
+            explicit="$(sed -nE "/${declaration}([^[:alnum:]_]|$)/p" "$formula")"
+            current=''
+            if [[ -z "$explicit" ]]; then
+              # Older formulas without a version declaration use the archive URLs.
               current="$(sed -nE 's@^[[:space:]]*url "https://github\.com/alternet-dev/wavefront/releases/download/v([^/]+)/[^"]+"[[:space:]]*$@\1@p' "$formula" | sort -u)"
+            else
+              # Read one quoted literal, optionally parenthesized or followed by a comment.
+              literal="(\"[0-9A-Za-z.+-]+\"|'[0-9A-Za-z.+-]+')"
+              tail='[[:blank:]]*(#.*)?$'
+              if [[ "$explicit" != *$'\n'* ]] && {
+                [[ "$explicit" =~ ${declaration}[[:blank:]]+${literal}${tail} ]] ||
+                [[ "$explicit" =~ ${declaration}[[:blank:]]*\([[:blank:]]*${literal}[[:blank:]]*\)${tail} ]]
+              }; then
+                current="${BASH_REMATCH[1]:1}"
+                current="${current%?}"
+              fi
             fi
-            prerelease='(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+            prerelease_id="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+            prerelease="(-${prerelease_id}(\\.${prerelease_id})*)?"
             if [[ ! "$current" =~ ^${core}${prerelease}${build}$ ]]; then
               echo "Cannot determine the current version from $formula." >&2
               exit 1

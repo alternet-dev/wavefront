@@ -23,7 +23,7 @@ type releaseWorkflow struct {
 		Needs       yaml.Node
 		If          string
 		Strategy    struct{ Matrix yaml.Node }
-		Steps       []struct{ Name, Run, If, Uses string }
+		Steps       []struct{ Name, ID, Run, If, Uses string }
 		Concurrency struct {
 			Group, Queue     string
 			CancelInProgress bool `yaml:"cancel-in-progress"`
@@ -185,11 +185,23 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "older stable", tag: "v0.9.9", formula: explicitFormula, skipLog: "is already at 0.10.0"},
 		{name: "same stable", tag: "v0.10.0", formula: explicitFormula, skipLog: "is already at 0.10.0"},
 		{name: "release candidate", tag: "v0.11.0-rc.1", formula: explicitFormula, skipLog: "is not a stable release"},
+		{name: "incomplete tag on an empty tap", tag: "v1.2", skipLog: "is not a stable release"},
+		{name: "same stable with tag build metadata", tag: "v0.10.0+build.2", formula: explicitFormula, skipLog: "is already at 0.10.0"},
+		{name: "same stable with formula build metadata", tag: "v0.10.0", formula: "  version \"0.10.0+build.1\"\n", skipLog: "is already at 0.10.0+build.1"},
+		{name: "newer stable with build metadata", tag: "v0.11.0+build.2", formula: explicitFormula},
 		{name: "newer than legacy formula", tag: "v0.11.0", formula: legacyFormula},
 		{name: "older than legacy formula", tag: "v0.9.9", formula: legacyFormula, skipLog: "is already at 0.10.0"},
+		{name: "older than commented explicit version", tag: "v0.11.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
+		{name: "newer than commented explicit version", tag: "v0.13.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula},
+		{name: "older than parenthesized explicit version", tag: "v0.11.0", formula: "  version('0.12.0') # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
 		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: "  version \"0.10.0-rc.1\"\n"},
+		{name: "supersedes alphanumeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-01rc\"\n"},
 		{name: "first formula", tag: "v0.10.0"},
 		{name: "malformed explicit version", tag: "v0.11.0", formula: "  version \"unknown\"\n" + legacyFormula, errorLog: "Cannot determine the current version"},
+		{name: "unrecognized explicit version", tag: "v0.11.0", formula: "  version ENV.fetch(\"WAVEFRONT_VERSION\")\n" + legacyFormula, errorLog: "Cannot determine the current version"},
+		{name: "empty explicit version", tag: "v0.11.0", formula: "  version \"\"\n" + legacyFormula, errorLog: "Cannot determine the current version"},
+		{name: "conflicting explicit versions", tag: "v0.13.0", formula: explicitFormula + "  version \"0.12.0\" # pinned\n" + legacyFormula, errorLog: "Cannot determine the current version"},
+		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-rc.01\"\n", errorLog: "Cannot determine the current version"},
 		{name: "conflicting legacy URLs", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyFormula, "0.10.0", "0.9.0"), errorLog: "Cannot determine the current version"},
 		{name: "comparison error", tag: "v0.9.9", formula: explicitFormula, failSort: true, errorLog: "Cannot compare"},
 	} {
@@ -226,8 +238,6 @@ echo 123
 			if tc.failSort {
 				writeReleaseFixture(t, filepath.Join(dir, "sort"), "#!/bin/bash\necho 'simulated sort failure' >&2\nexit 2\n", 0o755)
 			}
-			output := filepath.Join(dir, "output")
-			writeReleaseFixture(t, output, "", 0o644)
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("REF_NAME", tc.tag)
 			t.Setenv("TAG", tc.tag)
@@ -240,6 +250,8 @@ echo 123
 			var logs strings.Builder
 			var ran []string
 			var stepErr error
+			stepOutputs := make(map[string]string)
+			stepOutput := filepath.Join(dir, "step-output")
 			for _, step := range tap.Steps {
 				switch step.Name {
 				case "Check whether the tag advances the tap", "Mint tap-write token", "Resolve App bot user id", "Render formula from release artifacts", "Publish formula to homebrew-tap":
@@ -250,11 +262,7 @@ echo 123
 					if step.If != "steps.tap-version.outputs.update == 'true'" {
 						t.Fatalf("unexpected condition on %q: %s", step.Name, step.If)
 					}
-					decision, err := os.ReadFile(output)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if string(decision) != "update=true\n" {
+					if stepOutputs["tap-version"] != "update=true\n" {
 						continue
 					}
 				}
@@ -265,13 +273,17 @@ echo 123
 				}
 				cmd := exec.Command("bash", "-c", step.Run)
 				cmd.Dir = dir
-				stepOutput := filepath.Join(dir, "step-output")
-				if step.Name == "Check whether the tag advances the tap" {
-					stepOutput = output
-				}
+				writeReleaseFixture(t, stepOutput, "", 0o644)
 				cmd.Env = append(os.Environ(), "GITHUB_OUTPUT="+stepOutput)
 				out, err := cmd.CombinedOutput()
 				logs.Write(out)
+				if step.ID != "" {
+					output, readErr := os.ReadFile(stepOutput)
+					if readErr != nil {
+						t.Fatal(readErr)
+					}
+					stepOutputs[step.ID] = string(output)
+				}
 				if err != nil {
 					stepErr = err
 					break
@@ -301,9 +313,8 @@ echo 123
 				if !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("expected no formula push for %s, got %v\n%s", tc.tag, err, published)
 				}
-				decision, err := os.ReadFile(output)
-				if err != nil || len(decision) != 0 {
-					t.Errorf("expected no tap update output, got %q, %v", decision, err)
+				if decision := stepOutputs["tap-version"]; decision != "" {
+					t.Errorf("expected no tap update output, got %q", decision)
 				}
 				return
 			}
