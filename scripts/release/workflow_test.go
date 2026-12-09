@@ -222,6 +222,8 @@ func TestWorkflowRunnerLabelsReportNonLabels(t *testing.T) {
 		{"[self-hosted, true]", "runs-on[1]", false},
 		{"{group: macos-latest, labels: {os: macos-latest}}", "runs-on.labels", false},
 		{"{labels: ubuntu-latest, group: [macos-latest]}", "runs-on.group", false},
+		{"{}", "runs-on", false},
+		{"{runner: macos-latest}", "runs-on", false},
 		{"[true, macos-latest]", "runs-on[0]", true},
 		{"{group: build-runners, labels: [42, windows-latest]}", "runs-on.labels[0]", true},
 	} {
@@ -244,6 +246,7 @@ func TestWorkflowRunnerLabelsReportMatrixTypes(t *testing.T) {
 	}{
 		{"scalar-matrix", "42", "strategy.matrix"},
 		{"null-matrix", "null", "strategy.matrix"},
+		{"aliased-sequence-matrix", "*runner-labels", "strategy.matrix"},
 		{"scalar-axis", "{runner: [ubuntu-latest], target: macos}", "strategy.matrix.target"},
 		{"scalar-include", "{runner: [ubuntu-latest], include: 42}", "strategy.matrix.include"},
 		{"mapping-exclude", "{runner: [ubuntu-latest], exclude: {runner: ubuntu-latest}}", "strategy.matrix.exclude"},
@@ -253,11 +256,13 @@ func TestWorkflowRunnerLabelsReportMatrixTypes(t *testing.T) {
 		{"null-resolved-runner", "{runner: [null]}", "runs-on"},
 		{"invalid-resolved-label", "{runner: [[ubuntu-latest, true]]}", "runs-on[1]"},
 		{"invalid-resolved-group", "{runner: [{group: false, labels: ubuntu-latest}]}", "runs-on.group"},
+		{"missing-resolved-selector", "{runner: [{runner: macos-latest}]}", "runs-on"},
 		{"invalid-included-runner", "{include: [{runner: false}]}", "runs-on"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const file = "matrix.yml"
 			data := `
+runner-labels: &runner-labels [windows-latest]
 jobs:
   build:
     runs-on: ${{ matrix.runner }}
@@ -381,6 +386,7 @@ func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
         build:
           - runner: windows-latest
             runner.label: macos-15
+            labels: [macos-latest, ubuntu-latest]
         target: [ubuntu-latest]
 `
 	for _, test := range []struct {
@@ -388,8 +394,13 @@ func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
 		wantNonLinux bool
 	}{
 		{"matrix['runner']", true},
+		{"matrix.RUNNER", true},
+		{"MATRIX['BUild'].RUNNER", true},
 		{"matrix['build'].runner", true},
 		{"matrix.build[ 'runner.label' ]", true},
+		{"matrix.build.labels[ 0 ]", true},
+		{"matrix.build.labels[1]", false},
+		{"matrix.build.labels[2]", false},
 		{"matrix['target']", false},
 		{"matrix['runner'] && 'ubuntu-latest'", false},
 	} {
@@ -403,6 +414,63 @@ func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
 			}
 			assertRunnerCheck(t, got, file, wantJobs, "")
 		})
+	}
+}
+
+func TestWorkflowRunnerLabelsReportMalformedJobs(t *testing.T) {
+	const file = "jobs.yml"
+	data := []byte("jobs:\n  build: 42\n  later:\n    runs-on: windows-latest\n")
+	assertRunnerCheck(t, checkWorkflowRunners(file, data), file, []string{"later"}, "job")
+}
+
+func TestWorkflowRunnerLabelsReportInvalidMatrixAccess(t *testing.T) {
+	for _, test := range []struct{ path, build string }{
+		{"runner", "42"},
+		{"labels[0]", "{labels: 42}"},
+		{"labels[0]", "{labels: [true]}"},
+	} {
+		t.Run(test.path+" in "+test.build, func(t *testing.T) {
+			const file = "paths.yml"
+			data := `
+jobs:
+  build:
+    runs-on: ${{ matrix.build.` + test.path + ` }}
+    strategy:
+      matrix:
+        build: [` + test.build + `]
+  later:
+    runs-on: windows-latest
+`
+			assertRunnerCheck(t, checkWorkflowRunners(file, []byte(data)), file, []string{"later"}, "runs-on")
+		})
+	}
+}
+
+func TestWorkflowRunnerLabelsBoundMatrixAllocations(t *testing.T) {
+	const file = "large-matrix.yml"
+	var fixture strings.Builder
+	fixture.WriteString(`
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, windows-latest, macos-latest]
+        channel: [stable, preview]
+        exclude:
+          - runner: macos-latest
+          - runner: windows-latest
+            channel: stable
+`)
+	for i := range 12 {
+		fmt.Fprintf(&fixture, "        target%d: [a, b]\n", i)
+	}
+	data := []byte(fixture.String())
+	allocations := testing.AllocsPerRun(3, func() {
+		assertRunnerCheck(t, checkWorkflowRunners(file, data), file, []string{"build"}, "")
+	})
+	if allocations > 2_000 {
+		t.Errorf("runner resolution allocated %.0f objects, want at most 2000", allocations)
 	}
 }
 
