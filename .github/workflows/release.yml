@@ -263,10 +263,17 @@ jobs:
             fi
             current_tag="${current%%+*}"
             current_core="${current_tag%%-*}"
-            if printf '%s\n' "$version" "$current_core" | sort -VC; then
+            if sort -VC <<< "$version"$'\n'"$current_core"; then
               if [[ "$version" != "$current_core" || "$current_tag" != *-* ]]; then
                 echo "Skipping Homebrew formula update for $TAG: the tap is already at $current."
                 exit 0
+              fi
+            else
+              status=$?
+              # Status 1 means the incoming version sorts after the tap version.
+              if [[ "$status" -ne 1 ]]; then
+                echo "Cannot compare release version $version with tap version $current (sort exited $status)." >&2
+                exit "$status"
               fi
             fi
           fi

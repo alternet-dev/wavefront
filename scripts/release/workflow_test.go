@@ -23,7 +23,7 @@ type releaseWorkflow struct {
 		Needs       yaml.Node
 		If          string
 		Strategy    struct{ Matrix yaml.Node }
-		Steps       []struct{ Name, Run, If string }
+		Steps       []struct{ Name, Run, If, Uses string }
 		Concurrency struct {
 			Group, Queue     string
 			CancelInProgress bool `yaml:"cancel-in-progress"`
@@ -178,7 +178,8 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
   url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"
 `
 	for _, tc := range []struct {
-		name, tag, formula, skipLog string
+		name, tag, formula, skipLog, errorLog string
+		failSort                              bool
 	}{
 		{name: "newer stable", tag: "v0.11.0", formula: explicitFormula},
 		{name: "older stable", tag: "v0.9.9", formula: explicitFormula, skipLog: "is already at 0.10.0"},
@@ -188,6 +189,9 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "older than legacy formula", tag: "v0.9.9", formula: legacyFormula, skipLog: "is already at 0.10.0"},
 		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: "  version \"0.10.0-rc.1\"\n"},
 		{name: "first formula", tag: "v0.10.0"},
+		{name: "malformed explicit version", tag: "v0.11.0", formula: "  version \"unknown\"\n" + legacyFormula, errorLog: "Cannot determine the current version"},
+		{name: "conflicting legacy URLs", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyFormula, "0.10.0", "0.9.0"), errorLog: "Cannot determine the current version"},
+		{name: "comparison error", tag: "v0.9.9", formula: explicitFormula, failSort: true, errorLog: "Cannot compare"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -214,9 +218,16 @@ case " $* " in
   *) printf 'Unexpected git command: %s\n' "$*" >&2; exit 1 ;;
 esac
 `, 0o755)
+			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
+set -euo pipefail
+[[ "$*" == 'api /users/test-app[bot] --jq .id' ]]
+echo 123
+`, 0o755)
+			if tc.failSort {
+				writeReleaseFixture(t, filepath.Join(dir, "sort"), "#!/bin/bash\necho 'simulated sort failure' >&2\nexit 2\n", 0o755)
+			}
 			output := filepath.Join(dir, "output")
 			writeReleaseFixture(t, output, "", 0o644)
-			t.Setenv("GITHUB_OUTPUT", output)
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("REF_NAME", tc.tag)
 			t.Setenv("TAG", tc.tag)
@@ -227,9 +238,11 @@ esac
 			t.Setenv("WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU", strings.Repeat("d", 64))
 
 			var logs strings.Builder
+			var ran []string
+			var stepErr error
 			for _, step := range tap.Steps {
 				switch step.Name {
-				case "Check whether the tag advances the tap", "Render formula from release artifacts", "Publish formula to homebrew-tap":
+				case "Check whether the tag advances the tap", "Mint tap-write token", "Resolve App bot user id", "Render formula from release artifacts", "Publish formula to homebrew-tap":
 				default:
 					continue
 				}
@@ -245,22 +258,52 @@ esac
 						continue
 					}
 				}
+				ran = append(ran, step.Name)
+				if step.Name == "Mint tap-write token" && step.Uses != "" {
+					// Record the action without contacting GitHub or minting a token.
+					continue
+				}
 				cmd := exec.Command("bash", "-c", step.Run)
 				cmd.Dir = dir
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s: %v\n%s", step.Name, err, out)
+				stepOutput := filepath.Join(dir, "step-output")
+				if step.Name == "Check whether the tag advances the tap" {
+					stepOutput = output
 				}
+				cmd.Env = append(os.Environ(), "GITHUB_OUTPUT="+stepOutput)
+				out, err := cmd.CombinedOutput()
 				logs.Write(out)
+				if err != nil {
+					stepErr = err
+					break
+				}
+			}
+
+			wantSteps := []string{"Check whether the tag advances the tap"}
+			if tc.skipLog == "" && tc.errorLog == "" {
+				wantSteps = append(wantSteps, "Mint tap-write token", "Resolve App bot user id", "Render formula from release artifacts", "Publish formula to homebrew-tap")
+			}
+			if !slices.Equal(ran, wantSteps) {
+				t.Errorf("steps run: got %q, want %q", ran, wantSteps)
+			}
+			if tc.errorLog != "" {
+				if stepErr == nil || !strings.Contains(logs.String(), tc.errorLog) {
+					t.Errorf("expected the version check to fail and log %q, got %v\n%s", tc.errorLog, stepErr, logs.String())
+				}
+			} else if stepErr != nil {
+				t.Fatalf("%s: %v\n%s", ran[len(ran)-1], stepErr, logs.String())
+			}
+			if tc.skipLog != "" && !strings.Contains(logs.String(), tc.skipLog) {
+				t.Errorf("expected a skip log containing %q, got %q", tc.skipLog, logs.String())
 			}
 
 			published, err := os.ReadFile(filepath.Join(dir, "published.rb"))
-			if tc.skipLog != "" {
+			if tc.skipLog != "" || tc.errorLog != "" {
 				if !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("expected no formula push for %s, got %v\n%s", tc.tag, err, published)
+					t.Errorf("expected no formula push for %s, got %v\n%s", tc.tag, err, published)
 				}
-				if !strings.Contains(logs.String(), tc.skipLog) {
-					t.Errorf("expected a skip log containing %q, got %q", tc.skipLog, logs.String())
+				decision, err := os.ReadFile(output)
+				if err != nil || len(decision) != 0 {
+					t.Errorf("expected no tap update output, got %q, %v", decision, err)
 				}
 				return
 			}
