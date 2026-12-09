@@ -328,6 +328,70 @@ jobs:
 	}
 }
 
+func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
+	const matrixAxes = `
+        runner: [macos-latest]
+        build:
+          - runner: windows-latest
+            runner.label: macos-15
+        target: [ubuntu-latest]
+`
+	for _, test := range []struct {
+		expression   string
+		wantNonLinux bool
+	}{
+		{"matrix['runner']", true},
+		{"matrix['build'].runner", true},
+		{"matrix.build[ 'runner.label' ]", true},
+		{"matrix['target']", false},
+		{"matrix['runner'] && 'ubuntu-latest'", false},
+	} {
+		t.Run(test.expression, func(t *testing.T) {
+			var workflow releaseWorkflow
+			data := "jobs:\n  build:\n    runs-on: ${{ " + test.expression + " }}\n    strategy:\n      matrix:" + matrixAxes
+			if err := yaml.Unmarshal([]byte(data), &workflow); err != nil {
+				t.Fatal(err)
+			}
+			if got := nonLinuxRunnerJobs(t, workflow); slices.Contains(got, "build") != test.wantNonLinux {
+				t.Errorf("jobs with macOS or Windows runners = %v, want build present: %t", got, test.wantNonLinux)
+			}
+		})
+	}
+}
+
+func TestWorkflowRunnerLabelsIgnoreNonMatrixEntries(t *testing.T) {
+	var workflow releaseWorkflow
+	err := yaml.Unmarshal([]byte(`
+jobs:
+  linux:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest]
+        exclude: 42
+  macos:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-latest]
+        include: {runner: ubuntu-latest}
+  excluded-macos:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+        exclude:
+          - 42
+          - runner: macos-latest
+`), &workflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := nonLinuxRunnerJobs(t, workflow); !slices.Equal(got, []string{"macos"}) {
+		t.Errorf("jobs with macOS or Windows runners = %v, want [macos]", got)
+	}
+}
+
 func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
 	t.Helper()
 	var jobs []string
@@ -341,19 +405,45 @@ func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
 
 var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
 
-// Resolve direct matrix references declared in the workflow YAML.
-var matrixRunnerRef = regexp.MustCompile(`^\$\{\{\s*matrix\.([\w-]+(?:\.[\w-]+)*)\s*\}\}$`)
+var matrixRunnerProperty = regexp.MustCompile(`^(?:\.([\w-]+)|\[\s*'((?:[^']|'')*)'\s*\])`)
+
+// Resolve direct matrix references with dot properties or quoted indexes.
+func matrixRunnerPath(label string) []string {
+	expr, ok := strings.CutPrefix(label, "${{")
+	if !ok || !strings.HasSuffix(expr, "}}") {
+		return nil
+	}
+	path, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimSuffix(expr, "}}")), "matrix")
+	if !ok {
+		return nil
+	}
+	var keys []string
+	path = strings.TrimSpace(path)
+	for path != "" {
+		property := matrixRunnerProperty.FindStringSubmatch(path)
+		if property == nil {
+			return nil
+		}
+		key := property[1]
+		if key == "" {
+			key = strings.ReplaceAll(property[2], "''", "'")
+		}
+		keys = append(keys, key)
+		path = strings.TrimSpace(path[len(property[0]):])
+	}
+	return keys
+}
 
 func hasNonLinuxRunner(t *testing.T, labels []runnerLabelCandidate, matrix yaml.Node) bool {
 	t.Helper()
 	return slices.ContainsFunc(labels, func(label runnerLabelCandidate) bool {
-		ref := matrixRunnerRef.FindStringSubmatch(label.text)
-		if ref == nil {
+		path := matrixRunnerPath(label.text)
+		if path == nil {
 			return nonLinuxLabel.MatchString(label.text)
 		}
 		for _, row := range matrixRows(t, matrix) {
 			var value any = row
-			for key := range strings.SplitSeq(ref[1], ".") {
+			for _, key := range path {
 				fields, _ := value.(map[string]any)
 				value = fields[key]
 			}
@@ -394,8 +484,8 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	if err := node.Decode(&matrix); err != nil {
 		t.Fatal(err)
 	}
-	includes := staticMatrixEntries(t, "include", matrix.Include)
-	excludes := staticMatrixEntries(t, "exclude", matrix.Exclude)
+	includes := staticMatrixEntries(matrix.Include)
+	excludes := staticMatrixEntries(matrix.Exclude)
 	if len(matrix.Axes) == 0 && len(includes) > 0 {
 		return includes
 	}
@@ -454,15 +544,26 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	return resolved
 }
 
-func staticMatrixEntries(t *testing.T, key string, node yaml.Node) []map[string]any {
-	t.Helper()
-	if isMatrixExpression(node) {
-		// Runtime entries cannot be inspected, but the static axes still can.
+func staticMatrixEntries(node yaml.Node) []map[string]any {
+	if node.Kind == yaml.AliasNode {
+		node = *node.Alias
+	}
+	if node.Kind != yaml.SequenceNode {
+		// Only static lists can supply include or exclude entries.
 		return nil
 	}
 	var entries []map[string]any
-	if err := node.Decode(&entries); err != nil {
-		t.Fatalf("matrix %s: %v", key, err)
+	for _, item := range node.Content {
+		if item.Kind == yaml.AliasNode {
+			item = item.Alias
+		}
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		var entry map[string]any
+		if err := item.Decode(&entry); err == nil {
+			entries = append(entries, entry)
+		}
 	}
 	return entries
 }
