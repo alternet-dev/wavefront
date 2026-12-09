@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var semanticVersion = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+var semanticVersion = regexp.MustCompile(`^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
 func sortVersions(versions []string) {
 	slices.SortFunc(versions, compareVersions)
@@ -15,31 +15,29 @@ func sortVersions(versions []string) {
 
 func compareVersions(a, b string) int {
 	left, right := parseSemanticVersion(a), parseSemanticVersion(b)
-	var order int
-	// Ordering the two classes explicitly keeps the comparison transitive.
+	leftKey, rightKey := a, b
+	// Versions with the same semantic core must stay together when mixed
+	// with other names, even if they differ in prefix or prerelease.
+	if left != nil {
+		leftKey = left[1]
+	}
+	if right != nil {
+		rightKey = right[1]
+	}
+	if order := compareNatural(leftKey, rightKey); order != 0 {
+		return order
+	}
 	switch {
 	case left != nil && right != nil:
-		order = compareSemanticVersions(left, right)
+		if order := comparePrereleases(left[2], right[2]); order != 0 {
+			return order
+		}
 	case left != nil:
 		return -1
 	case right != nil:
 		return 1
-	default:
-		order = compareNatural(a, b)
-	}
-	if order != 0 {
-		return order
 	}
 	return strings.Compare(a, b)
-}
-
-func compareSemanticVersions(left, right []string) int {
-	for i := 1; i <= 3; i++ {
-		if order := compareNumbers(left[i], right[i]); order != 0 {
-			return order
-		}
-	}
-	return comparePrereleases(left[4], right[4])
 }
 
 func compareNatural(a, b string) int {
@@ -65,7 +63,7 @@ func parseSemanticVersion(version string) []string {
 	if parts == nil {
 		return nil
 	}
-	for part := range strings.SplitSeq(parts[4], ".") {
+	for part := range strings.SplitSeq(parts[2], ".") {
 		if len(part) > 1 && part[0] == '0' && digitRun(part) == len(part) {
 			return nil
 		}

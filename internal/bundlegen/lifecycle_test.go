@@ -187,7 +187,9 @@ func TestLifecycleVersionOrder(t *testing.T) {
 		want []string
 	}{
 		{"semantic", []string{"1.9.0", "1.10.0-rc.2", "1.10.0-rc.10", "1.10.0"}},
-		{"mixed", []string{"v1.0.0", "2.0.0", "2024-11"}},
+		{"mixed date and semantic", []string{"2024-11", "2025.1.0"}},
+		{"mixed interleaved", []string{"v1.0.0", "2.0.0", "2024-11", "v2025.1.0"}},
+		{"mixed prerelease", []string{"1.2.3-z", "1.2.3", "1.02.3", "1.2.3-file_1", "1.2.4"}},
 		{"natural", []string{"build9", "build10", "build11"}},
 		{"date", []string{"2024-11", "2025-01", "2026-06"}},
 	} {
@@ -290,13 +292,13 @@ func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
 			t.Errorf("Load %s lost the binding for %q", source, legacy)
 		}
 	}
-	if err := bundlegen.Retire(dir, "1.0.0"); err != nil {
+	if err := bundlegen.Retire(dir, legacy); err != nil {
 		t.Fatalf("Retire: %v", err)
 	}
-	if got := resolutionTransformFor(t, dir, "1.0.0").Target; got != legacy {
-		t.Errorf("Retire targets %q, want %q", got, legacy)
+	if got := resolutionTransformFor(t, dir, legacy).Target; got != "1.0.0" {
+		t.Errorf("Retire targets %q, want 1.0.0", got)
 	}
-	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+	if err := bundlegen.Remove(dir, legacy); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 }
