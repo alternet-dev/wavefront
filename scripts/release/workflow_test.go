@@ -495,6 +495,57 @@ jobs:
 	assertRunnerCheck(t, checkWorkflowRunners(file, []byte(fixture.String())), file, []string{"build"}, "")
 }
 
+func TestWorkflowRunnerLabelsWithSharedExclusionAxis(t *testing.T) {
+	const file = "shared-exclusion-axis.yml"
+	var fixture strings.Builder
+	fixture.WriteString(`
+jobs:
+  build:
+    runs-on: ${{ matrix.z-runner }}
+    strategy:
+      matrix:
+        z-runner: [ubuntu-latest, macos-latest]
+`)
+	const axes = 28
+	for i := range axes {
+		fmt.Fprintf(&fixture, "        axis%d: [a, b]\n", i)
+	}
+	fixture.WriteString("        exclude:\n")
+	for i := range axes {
+		fmt.Fprintf(&fixture, "          - {axis%d: a, z-runner: macos-latest}\n", i)
+		fmt.Fprintf(&fixture, "          - {axis%d: b, z-runner: ubuntu-latest}\n", i)
+	}
+	assertRunnerCheck(t, checkWorkflowRunners(file, []byte(fixture.String())), file, []string{"build"}, "")
+}
+
+func TestWorkflowRunnerLabelsReportMatrixSearchLimit(t *testing.T) {
+	const file = "matrix-search-limit.yml"
+	var fixture strings.Builder
+	fixture.WriteString(`
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest]
+`)
+	const pairs = 13
+	for i := range pairs {
+		fmt.Fprintf(&fixture, "        pair%02d-a: [a, b]\n        pair%02d-b: [a, b]\n", i, i)
+	}
+	fixture.WriteString("        exclude:\n")
+	for i := range pairs {
+		fmt.Fprintf(&fixture, "          - {pair%02d-a: a, pair%02d-b: b}\n", i, i)
+		fmt.Fprintf(&fixture, "          - {pair%02d-a: b, pair%02d-b: a}\n", i, i)
+	}
+	fixture.WriteString("  later:\n    runs-on: windows-latest\n")
+	got := checkWorkflowRunners(file, []byte(fixture.String()))
+	assertRunnerCheck(t, got, file, []string{"later"}, "runs-on")
+	if len(got.typeErrors) == 1 && !strings.Contains(got.typeErrors[0].detail, "matrix search limit") {
+		t.Errorf("expected a matrix search limit diagnostic, got %q", got.typeErrors[0].detail)
+	}
+}
+
 type runnerTypeError struct{ file, job, field, detail string }
 
 type runnerCheckResult struct {
@@ -504,10 +555,14 @@ type runnerCheckResult struct {
 }
 
 type jobRunnerCheck struct {
-	report   func(field, detail string)
-	matrix   func() runnerMatrix
-	nonLinux bool
+	report           func(field, detail string)
+	matrix           func() runnerMatrix
+	matrixVisitsLeft int
+	nonLinux         bool
 }
+
+// Bound each job's search even when exclusions cannot prune early.
+const maxMatrixSearchVisits = 16_384
 
 func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 	// Decode jobs separately so a bad shape cannot stop the scan.
@@ -519,6 +574,7 @@ func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
 		node := workflow.Jobs[name]
 		check := jobRunnerCheck{
+			matrixVisitsLeft: maxMatrixSearchVisits,
 			report: func(field, detail string) {
 				issue := runnerTypeError{file, name, field, detail}
 				if !slices.Contains(result.typeErrors, issue) {
@@ -607,11 +663,14 @@ func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition
 	case string:
 		if resolveMatrix {
 			if path := matrixRunnerPath(value); len(path) > 0 {
-				check.matrix().eachValue(path[0].key, func(root any) {
+				complete := check.matrix().eachValue(path[0].key, &check.matrixVisitsLeft, func(root any) {
 					if resolved, ok := check.matrixRunnerValue(root, path[1:], field); ok {
 						check.runnerValue(resolved, position, field, false)
 					}
 				})
+				if !complete {
+					check.report(field, fmt.Sprintf("matrix search limit exceeded after %d visits for this job", maxMatrixSearchVisits))
+				}
 				return
 			}
 		}
@@ -752,7 +811,7 @@ func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
 	return result
 }
 
-func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
+func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield func(any)) bool {
 	key := strings.ToLower(property)
 	var includes []matrixInclude
 	relevant := map[string]bool{key: true}
@@ -765,11 +824,13 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 		}
 	}
 	if matrix.axes[key] == nil && len(includes) == 0 {
-		return
+		return true
 	}
+	exclusionCount := make(map[string]int)
 	for _, exclude := range matrix.excludes {
 		for axis := range exclude {
 			relevant[axis] = true
+			exclusionCount[axis]++
 		}
 	}
 
@@ -788,24 +849,36 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 			axes = append(axes, axis)
 		}
 	}
-	slices.Sort(axes)
+	// Try axes shared by many exclusions first so those rules can prune early.
+	slices.SortFunc(axes, func(a, b string) int {
+		if diff := exclusionCount[b] - exclusionCount[a]; diff != 0 {
+			return diff
+		}
+		return strings.Compare(a, b)
+	})
 	matched := make([]bool, len(includes))
 	row := make(map[string]any, len(axes))
-	var visit func(int)
-	visit = func(depth int) {
+	var visit func(int) bool
+	visit = func(depth int) bool {
+		if *visitsLeft == 0 {
+			return false
+		}
+		*visitsLeft--
 		for _, exclude := range matrix.excludes {
 			if matchesMatrix(row, exclude) {
-				return
+				return true
 			}
 		}
 		if depth < len(axes) {
 			axis := axes[depth]
 			for _, value := range matrix.axes[axis] {
 				row[axis] = value
-				visit(depth + 1)
+				if !visit(depth + 1) {
+					return false
+				}
 			}
 			delete(row, axis)
-			return
+			return true
 		}
 		value, found := row[key]
 		for i, include := range includes {
@@ -817,9 +890,10 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 		if found {
 			yield(value)
 		}
+		return true
 	}
-	if hasOriginalRows {
-		visit(0)
+	if hasOriginalRows && !visit(0) {
+		return false
 	}
 	// An include that did not match an original row is a standalone job.
 	for i, include := range includes {
@@ -827,6 +901,7 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 			yield(include.values[key])
 		}
 	}
+	return true
 }
 
 func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []map[string]any {
