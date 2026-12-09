@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,7 +20,7 @@ import (
 
 const pongJSON = `{"text":"pong","at":"2026-10-13T00:00:00Z"}`
 
-func TestBodyDependentGETCodecPreventsCacheReuse(t *testing.T) {
+func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 	versions := strings.Replace(bundletest.ValidVersions, "method: POST", "method: GET", 1)
 	b, err := bundle.Load(bundletest.Dir(t, versions))
 	if err != nil {
@@ -27,10 +28,15 @@ func TestBodyDependentGETCodecPreventsCacheReuse(t *testing.T) {
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Cache-Control", "max-age=60")
 		_, _ = io.WriteString(w, pongJSON)
 	}))
 	defer upstream.Close()
-	s := server.New(baseCfg(upstream.URL))
+	cfg := baseCfg(upstream.URL)
+	cfg.ProfileHeader = "X-Client-Profile"
+	cfg.TenantHeader = "X-Client-Tenant"
+	cfg.CohortHeader = "X-Client-Cohort"
+	s := server.New(cfg)
 	s.SetBundle(b)
 	data := s.DataHandler()
 	front := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,19 +50,52 @@ func TestBodyDependentGETCodecPreventsCacheReuse(t *testing.T) {
 	defer front.Close()
 
 	for _, tc := range []struct {
-		name, wantType string
-		body           io.Reader
+		name, contentType, accept, wantType, wantCache string
+		body                                           io.Reader
 	}{
-		{name: "bodyless", wantType: "application/protobuf"},
-		{name: "unknown-length body", wantType: "application/json", body: io.NopCloser(strings.NewReader(`{}`))},
+		{
+			name: "JSON without body", contentType: "application/json",
+			wantType: "application/protobuf", wantCache: "no-store",
+		},
+		{
+			name: "JSON with unknown-length body", contentType: "application/json",
+			wantType: "application/json", wantCache: "no-store",
+			body: io.NopCloser(strings.NewReader(`{}`)),
+		},
+		{
+			name: "protobuf without body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
+			wantType: "application/protobuf", wantCache: "max-age=60",
+		},
+		{
+			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
+			wantType: "application/protobuf", wantCache: "max-age=60",
+			body: io.NopCloser(bytes.NewReader(pingBytes(t, b, "ping", 1))),
+		},
+		{
+			name: "protobuf with default Accept", contentType: "application/protobuf",
+			wantType: "application/protobuf", wantCache: "max-age=60",
+		},
+		{
+			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
+			wantType: "application/protobuf", wantCache: "no-store",
+		},
+		{
+			name: "missing Content-Type", accept: "application/protobuf",
+			wantType: "application/protobuf", wantCache: "no-store",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, front.URL+"/v3/echo", tc.body)
 			if err != nil {
 				t.Fatal(err)
 			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Api-Contract-Version", "2024-11")
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			req.Header.Set(cfg.ContractVersionHeader, "2024-11")
 			resp, err := front.Client().Do(req)
 			if err != nil {
 				t.Fatal(err)
@@ -65,11 +104,48 @@ func TestBodyDependentGETCodecPreventsCacheReuse(t *testing.T) {
 			if got := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || got != tc.wantType {
 				t.Fatalf("status = %d, Content-Type = %q, want 200 and %s", resp.StatusCode, got, tc.wantType)
 			}
-			if got := resp.Header.Get("Cache-Control"); got != "no-store" {
-				t.Errorf("Cache-Control = %q, want no-store for requests that differ only by body presence", got)
+			if got := resp.Header.Get("Cache-Control"); got != tc.wantCache {
+				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
-			if !headerValuesContainToken(resp.Header.Values("Vary"), "Origin") {
-				t.Errorf("Vary = %q, want upstream Origin", resp.Header.Values("Vary"))
+			vary := resp.Header.Values("Vary")
+			for _, header := range []string{"Origin", "Accept", "Content-Type", cfg.ContractVersionHeader, cfg.ProfileHeader, cfg.TenantHeader, cfg.CohortHeader} {
+				if !headerValuesContainToken(vary, header) {
+					t.Errorf("Vary = %q, missing %s", vary, header)
+				}
+			}
+		})
+	}
+}
+
+func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
+	versions := strings.Replace(bundletest.ValidVersions, "method: POST", "method: HEAD", 1)
+	b, err := bundle.Load(bundletest.Dir(t, versions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	s := server.New(baseCfg(upstream.URL))
+	s.SetBundle(b)
+
+	for _, tc := range []struct{ contentType, wantCache string }{
+		{"application/protobuf", ""},
+		{"application/json", "no-store"},
+		{"text/plain", "no-store"},
+	} {
+		t.Run(tc.contentType, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodHead, "/v3/echo", nil)
+			req.Header.Set("X-Api-Contract-Version", "2024-11")
+			req.Header.Set("Content-Type", tc.contentType)
+			resp := httptest.NewRecorder()
+			s.DataHandler().ServeHTTP(resp, req)
+			if resp.Code != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204", resp.Code)
+			}
+			if got := resp.Header().Get("Cache-Control"); got != tc.wantCache {
+				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
 		})
 	}
