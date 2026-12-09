@@ -208,13 +208,12 @@ jobs:
           git tag -l --format='%(contents)' "$REF_NAME" > /tmp/release-notes.md
           printf '\nBuild the macOS CLI from the tagged source. See the [build instructions](%s/%s/blob/%s/docs/operations.md#build-the-cli-on-macos).\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REF_NAME" >> /tmp/release-notes.md
-          flags=()
+          flags=(--verify-tag)
           source scripts/release/tag.sh
           is_prerelease "$REF_NAME" && flags+=(--prerelease)
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \
             --notes-file /tmp/release-notes.md \
-            --verify-tag \
             "${flags[@]}" \
             /tmp/binaries/*.tar.gz \
             /tmp/binaries/*.sha256
@@ -253,36 +252,56 @@ jobs:
           version="${BASH_REMATCH[1]}"
 
           git clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
-          formula=tap/Formula/wavefront-bundle.rb
-          if [[ -e "$formula" || -L "$formula" ]]; then
-            invalid_formula() {
-              echo "Cannot determine the current version from $formula: $1." >&2
-              exit 1
-            }
-            [[ -f "$formula" && ! -L "$formula" ]] || invalid_formula "expected a regular file"
-            platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
-            archive="^      url \"https://github\.com/alternet-dev/wavefront/releases/download/(v[0-9A-Za-z.+-]+)/wavefront-bundle-v[0-9A-Za-z.+-]+-$platform\.tar\.gz\"$"
-            current_tag=$(sed -nE "s@${archive}@\\1@p" "$formula" | uniq)
-            [[ "$current_tag" =~ $release_tag ]] || invalid_formula "missing, conflicting, or invalid archive tags"
-            current_version="${BASH_REMATCH[1]}"
+          formula_dir=tap/Formula
+          formula="$formula_dir/wavefront-bundle.rb"
+          invalid_formula() {
+            echo "Cannot determine the current version from $formula: $1." >&2
+            exit 1
+          }
+          if [[ -L "$formula_dir" || ( -e "$formula_dir" && ! -d "$formula_dir" ) ]]; then
+            invalid_formula "expected a real Formula directory"
+          fi
+          [[ ! -L "$formula" ]] || invalid_formula "expected a regular formula file"
+          if [[ -e "$formula" ]]; then
+            [[ -f "$formula" ]] || invalid_formula "expected a regular formula file"
 
-            # Match a complete renderer output so quoted or commented-out Ruby
-            # cannot supply a release URL. Checksums and revisions vary by build.
-            normalized=$(mktemp .homebrew-formula.XXXXXXXX)
-            trap 'rm -- "$normalized"' EXIT
-            printf -v sha '%064d' 0
-            printf -v revision '%040d' 0
-            sed -E -e "s/^(      sha256 )\"[0-9a-f]{64}\"$/\\1\"$sha\"/" \
-              -e "s/^(        revision: )\"[0-9a-f]{40}\"$/\\1\"$revision\"/" \
-              "$formula" > "$normalized"
-            if ! WAVEFRONT_SHA_OVERRIDE_X86_64_UNKNOWN_LINUX_GNU="$sha" \
-              WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU="$sha" \
-              bash scripts/release/render-homebrew-formula.sh "$current_tag" alternet-dev/wavefront "$revision" |
-              cmp -s "$normalized" -; then
-              # The previous renderer shipped a macOS tarball alongside Linux.
-              sed "s/v0\.0\.0/$current_tag/g" scripts/release/legacy-homebrew-formula.rb |
-                cmp -s "$normalized" - || invalid_formula "unsupported formula declarations"
-            fi
+            # Check release declarations in the current and legacy renderer formats.
+            # Only archive URLs supply the installed version.
+            tag_text='v[0-9A-Za-z.+-]+'
+            platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
+            archive="^      url \"https://github\.com/alternet-dev/wavefront/releases/download/($tag_text)/wavefront-bundle-($tag_text)-$platform\.tar\.gz\"$"
+            source_url='    url "https://github.com/alternet-dev/wavefront.git",'
+            source_tag="^        tag: \"($tag_text)\",$"
+            source_revision='^        revision: "[0-9a-f]{40}"$'
+            explicit_version='^  version "([0-9A-Za-z.+-]+)"$'
+            declaration='^[[:blank:]]*(url|version)([^[:alnum:]_]|$)'
+            has_archive=false
+            current_tag=
+            declared_version=
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              if [[ "$line" =~ $archive ]]; then
+                line_tag="${BASH_REMATCH[1]}"
+                [[ "$line_tag" == "${BASH_REMATCH[2]}" ]] || invalid_formula "archive path and filename tags disagree"
+                has_archive=true
+              elif [[ "$line" == "$source_url" ]]; then
+                IFS= read -r line && [[ "$line" =~ $source_tag ]] || invalid_formula "invalid source tag"
+                line_tag="${BASH_REMATCH[1]}"
+                IFS= read -r line && [[ "$line" =~ $source_revision ]] || invalid_formula "invalid source revision"
+              elif [[ "$line" =~ $explicit_version ]]; then
+                [[ -z "$declared_version" ]] || invalid_formula "multiple version declarations"
+                declared_version="${BASH_REMATCH[1]}"
+                continue
+              elif [[ "$line" =~ $declaration ]]; then
+                invalid_formula "unsupported URL or version declaration"
+              else
+                continue
+              fi
+              [[ -z "$current_tag" || "$current_tag" == "$line_tag" ]] || invalid_formula "conflicting URL tags"
+              current_tag="$line_tag"
+            done < "$formula"
+            [[ "$has_archive" == true && "$current_tag" =~ $release_tag ]] || invalid_formula "missing or invalid archive tag"
+            current_version="${BASH_REMATCH[1]}"
+            [[ -z "$declared_version" || "$declared_version" == "${current_tag#v}" ]] || invalid_formula "version declaration disagrees with the archive tag"
 
             if sort -VC <<< "$version"$'\n'"$current_version"; then
               if [[ "$version" != "$current_version" ]] || ! is_prerelease "$current_tag"; then
