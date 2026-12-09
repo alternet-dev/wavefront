@@ -269,15 +269,13 @@ func selectorMatches(rule, request Selectors) bool {
 }
 
 // Versions returns the contract versions present in the bundle, sorted
-// lexically ascending. The last element is the "latest" layer — the
-// highest contract version — which is the default target for downstream
-// tooling that needs a stable "newest first" ordering.
+// from oldest to newest.
 func (b *Bundle) Versions() []string {
 	out := make([]string, 0, len(b.byVersion))
 	for cv := range b.byVersion {
 		out = append(out, cv)
 	}
-	sort.Strings(out)
+	SortVersions(out)
 	return out
 }
 
@@ -471,6 +469,10 @@ func Load(bundlePath string) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
+	return load(source, bundlePath)
+}
+
+func load(source bundleSource, bundlePath string) (*Bundle, error) {
 	layerNames, err := layerDirs(source, bundlePath)
 	if err != nil {
 		return nil, err
@@ -796,7 +798,7 @@ func layerDirs(source bundleSource, label string) ([]string, error) {
 	}
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), TemporaryEntryPrefix) {
 			names = append(names, e.Name())
 		}
 	}
@@ -1151,7 +1153,7 @@ func validateContract(yc yamlContract) (*Contract, error) {
 	cv := strings.TrimSpace(yc.ContractVersion)
 	c := &Contract{
 		contractVersion: cv,
-		route:           strings.TrimSpace(yc.Route),
+		route:           yc.Route,
 		method:          strings.ToUpper(strings.TrimSpace(yc.Method)),
 		requestMessage:  strings.TrimSpace(yc.RequestMessage),
 		responseMessage: strings.TrimSpace(yc.ResponseMessage),

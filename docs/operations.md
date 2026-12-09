@@ -160,9 +160,14 @@ request.
   `wavefront-bundle add`, commit, redeploy. `add` never rewrites existing
   layers — old versions keep working untouched.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
-  transform-shim override in `resolution.yaml`; the operator fills the
-  stanzas to re-point the retired version onto the current internal surface
-  (a shim chains through newer versions to reach the live backend).
+  transform override in `resolution.yaml` targeting the next newer version.
+  It preserves existing overrides and comments. Fill the request and response
+  stanzas to map the retired contract onto the current internal surface.
+- **Remove the oldest version.** `wavefront-bundle remove` removes its
+  layer and its overrides from `resolution.yaml`. If a remaining override
+  targets that version through `transform.target`, the command identifies
+  the override so you can change it before retrying. Both commands validate
+  the proposed bundle before publishing their edits.
 - **Route a version to a legacy backend.** Add the legacy backend to
   `WAVEFRONT_TARGETS`, then put a `route` override for that version in
   `resolution.yaml` selecting the named target. Other versions are

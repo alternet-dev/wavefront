@@ -227,7 +227,10 @@ func Add(openapiSrc, bundleDir string, force bool) error {
 		})
 	}
 
-	versions := renderVersionsYAML(version, entries)
+	versions, err := renderVersionsYAML(version, entries)
+	if err != nil {
+		return err
+	}
 	discriminators := renderDiscriminatorsYAML(metadata)
 	return writeLayer(bundleDir, version, raw, descBytes, versions, discriminators, force)
 }
@@ -248,8 +251,16 @@ func loadAndPrevalidate(openapiSrc string) (raw []byte, doc openAPI, version str
 	if version == "" {
 		return nil, openAPI{}, "", fmt.Errorf("openapi info.version is required (it is the contract version)")
 	}
+	if strings.HasPrefix(version, bundle.TemporaryEntryPrefix) {
+		return nil, openAPI{}, "", fmt.Errorf("contract version %q begins with the reserved prefix %q", version, bundle.TemporaryEntryPrefix)
+	}
 	if !safeLayerName(version) {
 		return nil, openAPI{}, "", fmt.Errorf("contract version %q is not a usable directory name", version)
+	}
+	for path := range doc.Paths {
+		if !strings.HasPrefix(path, "/") || strings.ContainsFunc(path, unicode.IsControl) {
+			return nil, openAPI{}, "", fmt.Errorf("invalid OpenAPI path %q: must begin with / and contain no control characters", path)
+		}
 	}
 	return raw, doc, version, nil
 }
@@ -377,17 +388,19 @@ type contractEntry struct {
 	ErrorMessages   map[string]string // status → fully-qualified message; nil when none
 }
 
-// renderVersionsYAML emits the versions.yaml body for one layer. The
-// printf-style template (rather than yaml.Marshal) keeps key order under
-// the generator's control — yaml.Marshal of a struct preserves struct field
-// order but yaml.Marshal of a map does not, and this same shape has to be
-// byte-reproducible run-to-run.
-func renderVersionsYAML(version string, entries []contractEntry) string {
+// renderVersionsYAML keeps the existing manifest layout and encodes route
+// scalars with YAML quoting when needed.
+func renderVersionsYAML(version string, entries []contractEntry) (string, error) {
 	var b strings.Builder
 	b.WriteString("version: 1\ncontracts:\n")
 	for _, e := range entries {
+		route, err := yaml.Marshal(e.Route)
+		if err != nil {
+			return "", fmt.Errorf("encode route %q: %w", e.Route, err)
+		}
 		fmt.Fprintf(&b, "  - contract_version: %q\n", version)
-		fmt.Fprintf(&b, "    route: %s\n", e.Route)
+		b.WriteString("    route: ")
+		b.Write(route)
 		fmt.Fprintf(&b, "    method: %s\n", e.Method)
 		fmt.Fprintf(&b, "    request_message: %s\n", e.RequestMessage)
 		fmt.Fprintf(&b, "    response_message: %s\n", e.ResponseMessage)
@@ -408,85 +421,64 @@ func renderVersionsYAML(version string, entries []contractEntry) string {
 			}
 		}
 	}
-	return b.String()
+	return b.String(), nil
 }
 
-// writeLayer emits one layer's three files into bundleDir/<version>/. By
-// default it refuses to overwrite a pre-existing layer: a frozen version
-// is never rewritten. When force is true, an existing same-version layer
-// dir is removed before the new one is written — the pre-commit-iteration
-// escape hatch.
-//
-// The forced removal goes through a defensive sanity check: the deletion
-// target must be exactly one path segment under bundleDir and must be a
-// directory. The check is belt-and-suspenders against a bug or future
-// caller that passes an unexpected version string; safeLayerName upstream
-// already rejects path separators and "." / "..", but os.RemoveAll is
-// destructive enough that one extra guard is worth the line.
+// writeLayer stages a complete layer before publishing it to the bundle.
 func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, versions, discriminators string, force bool) error {
 	layerDir := filepath.Join(bundleDir, version)
-	info, err := os.Stat(layerDir)
-	if err == nil {
+	info, err := os.Lstat(layerDir)
+	exists := err == nil
+	if exists {
 		if !force {
 			return fmt.Errorf("version %q already exists in the bundle; frozen versions are immutable", version)
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("refusing to overwrite %s: not a directory", layerDir)
 		}
-		if filepath.Dir(layerDir) != filepath.Clean(bundleDir) {
-			return fmt.Errorf("refusing to overwrite %s: not a direct child of bundle dir %s", layerDir, bundleDir)
-		}
-		if err := os.RemoveAll(layerDir); err != nil {
-			return fmt.Errorf("remove existing layer %s: %w", layerDir, err)
-		}
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("stat %s: %w", layerDir, err)
 	}
-	if err := os.MkdirAll(layerDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir layer: %w", err)
+	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
+		return fmt.Errorf("create bundle directory: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(layerDir, "descriptors.binpb"), descBytes, 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(layerDir, "openapi.json"), openapiRaw, 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(layerDir, "versions.yaml"), []byte(versions), 0o644); err != nil {
-		return err
-	}
-	// Only write the discriminators sidecar when the layer actually uses mapped
-	// discriminated unions. A layer with none stays byte-identical to a pre-#132
-	// bundle, so the consumer's buf-breaking story holds for unaffected bundles.
-	if discriminators != "" {
-		return os.WriteFile(filepath.Join(layerDir, "discriminators.yaml"), []byte(discriminators), 0o644)
-	}
-	return nil
-}
-
-// Remove hard-deletes a version's layer from bundleDir. It is oldest-only:
-// version must be the lexically-oldest layer present, and at least one other
-// layer must remain — the bundle is never emptied and the current version is
-// never removed. Any other request is a hard error.
-func Remove(bundleDir, version string) error {
-	entries, err := os.ReadDir(bundleDir)
+	stage, err := os.MkdirTemp(bundleDir, bundle.TemporaryEntryPrefix)
 	if err != nil {
-		return fmt.Errorf("read bundle dir: %w", err)
+		return fmt.Errorf("stage layer: %w", err)
 	}
-	var layers []string
-	for _, e := range entries {
-		if e.IsDir() {
-			layers = append(layers, e.Name())
+	defer os.RemoveAll(stage)
+	stagedLayer := filepath.Join(stage, "layer")
+	if err := os.Mkdir(stagedLayer, 0o755); err != nil {
+		return fmt.Errorf("create staged layer: %w", err)
+	}
+
+	type layerFile struct {
+		name string
+		data []byte
+	}
+	files := []layerFile{
+		{"descriptors.binpb", descBytes},
+		{"openapi.json", openapiRaw},
+		{"versions.yaml", []byte(versions)},
+	}
+	if discriminators != "" {
+		files = append(files, layerFile{"discriminators.yaml", []byte(discriminators)})
+	}
+	for _, file := range files {
+		if err := os.WriteFile(filepath.Join(stagedLayer, file.name), file.data, 0o644); err != nil {
+			return fmt.Errorf("write staged %s: %w", file.name, err)
 		}
 	}
-	// os.ReadDir returns entries sorted by name, so layers is already in
-	// lexical order: layers[0] is the oldest.
-	if len(layers) < 2 {
-		return fmt.Errorf("refusing to remove %q: a bundle must keep at least one layer", version)
+	publish := func() error {
+		if err := os.Rename(stagedLayer, layerDir); err != nil {
+			return fmt.Errorf("publish layer %q: %w", version, err)
+		}
+		return nil
 	}
-	if version != layers[0] {
-		return fmt.Errorf("refusing to remove %q: only the oldest layer (%q) may be removed", version, layers[0])
+	if exists {
+		return withLayerBackup(layerDir, publish)
 	}
-	return os.RemoveAll(filepath.Join(bundleDir, version))
+	return publish()
 }
 
 // safeLayerName reports whether name is usable as a single path segment: a
@@ -1453,127 +1445,6 @@ func sanitize(version string) string {
 		return s // already prefixed by the caller's "v"
 	}
 	return s
-}
-
-// --- resolution.yaml helpers for Retire ---
-//
-// These structs mirror the on-disk shape just enough to detect existing
-// overrides and append a new transform-shim stanza. The request/response
-// stanza arrays are held as raw yaml.Node so that existing verb lists are
-// round-tripped without losing their values. Note: operator comments in
-// resolution.yaml are NOT preserved across a retire rewrite.
-
-type resolutionFile struct {
-	Version   int               `yaml:"version"`
-	Overrides []resolutionEntry `yaml:"overrides"`
-}
-
-type resolutionEntry struct {
-	ContractVersion string               `yaml:"contract_version"`
-	Transform       *resolutionTransform `yaml:"transform,omitempty"`
-	Route           *resolutionRoute     `yaml:"route,omitempty"`
-}
-
-type resolutionTransform struct {
-	Target   string    `yaml:"target"`
-	Request  yaml.Node `yaml:"request"`
-	Response yaml.Node `yaml:"response"`
-}
-
-type resolutionRoute struct {
-	Target string `yaml:"target"`
-}
-
-// emptySeqNode returns a YAML sequence node with no items (marshals as []).
-func emptySeqNode() yaml.Node {
-	return yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-}
-
-// Retire scaffolds a transform-shim override for version in bundleDir. It
-// converts version from the default (direct-route) behaviour to a transform
-// that chains to its immediate newer neighbour, leaving the request and
-// response stanza arrays empty for a human to fill.
-//
-// Hard errors:
-//   - version is not a layer in bundleDir
-//   - version is the newest layer (the current version is never retired)
-//   - version already has an override in resolution.yaml
-//
-// Any existing overrides for other versions are preserved verbatim.
-// Operator comments in resolution.yaml are not preserved across the rewrite.
-func Retire(bundleDir, version string) error {
-	entries, err := os.ReadDir(bundleDir)
-	if err != nil {
-		return fmt.Errorf("read bundle dir: %w", err)
-	}
-	var layers []string
-	for _, e := range entries {
-		if e.IsDir() {
-			layers = append(layers, e.Name())
-		}
-	}
-	// os.ReadDir returns entries sorted by name.
-	found := false
-	idx := -1
-	for i, l := range layers {
-		if l == version {
-			found = true
-			idx = i
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("version %q is not a layer in the bundle", version)
-	}
-	if idx == len(layers)-1 {
-		return fmt.Errorf("refusing to retire the current version %q", version)
-	}
-	neighbour := layers[idx+1]
-
-	// Read existing resolution.yaml if present.
-	resPath := filepath.Join(bundleDir, "resolution.yaml")
-	var rf resolutionFile
-	raw, err := os.ReadFile(resPath)
-	if err != nil && !isNotExist(err) {
-		return fmt.Errorf("read resolution.yaml: %w", err)
-	}
-	if err == nil {
-		// File exists — parse it.
-		dec := yaml.NewDecoder(bytes.NewReader(raw))
-		if derr := dec.Decode(&rf); derr != nil {
-			return fmt.Errorf("parse resolution.yaml: %w", derr)
-		}
-	} else {
-		// File absent — start with schema version 1 and no overrides.
-		rf.Version = 1
-	}
-
-	// Check for a pre-existing override for version.
-	for _, ov := range rf.Overrides {
-		if ov.ContractVersion == version {
-			return fmt.Errorf("version %q already has an override in resolution.yaml; retire only scaffolds a fresh override", version)
-		}
-	}
-
-	// Append the transform-shim override.
-	rf.Overrides = append(rf.Overrides, resolutionEntry{
-		ContractVersion: version,
-		Transform: &resolutionTransform{
-			Target:   neighbour,
-			Request:  emptySeqNode(),
-			Response: emptySeqNode(),
-		},
-	})
-
-	out, merr := yaml.Marshal(&rf)
-	if merr != nil {
-		return fmt.Errorf("marshal resolution.yaml: %w", merr)
-	}
-	return os.WriteFile(resPath, out, 0o644)
-}
-
-func isNotExist(err error) bool {
-	return err != nil && (os.IsNotExist(err) || errors.Is(err, fs.ErrNotExist))
 }
 
 // Verify loads the bundle at bundleDir via bundle.Load and returns the typed

@@ -11,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
+
+	"github.com/alternet-dev/wavefront/internal/bundle"
 )
 
 // Pack writes a deterministic archive on Windows. Windows does not expose
@@ -116,6 +119,12 @@ func writePackedBundle(dst *os.File, bundleDir string) error {
 	err := filepath.WalkDir(bundleDir, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if filepath.Dir(name) == filepath.Clean(bundleDir) && strings.HasPrefix(entry.Name(), bundle.TemporaryEntryPrefix) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		entryCount++
 		if entryCount > maxPackEntries {

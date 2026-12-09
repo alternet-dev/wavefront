@@ -11,9 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/alternet-dev/wavefront/internal/bundle"
 )
 
 // Pack writes a deterministic archive. Source entries are opened through
@@ -122,6 +125,9 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
+		if prefix == "" && strings.HasPrefix(entry.Name(), bundle.TemporaryEntryPrefix) {
+			continue
+		}
 		// O_NONBLOCK prevents blocking when the entry is a FIFO that has no
 		// writer; fstat below then rejects it as a non-regular file.
 		fd, err := unix.Openat(dir, entry.Name(), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
