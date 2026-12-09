@@ -158,9 +158,13 @@ func TestGraphQLEncodeResponseRejectsInvalidEnvelope(t *testing.T) {
 		"path null":                 []byte(`{"errors":[{"message":"not found","path":null}]}`),
 		"path empty":                []byte(`{"errors":[{"message":"not found","path":[]}]}`),
 		"path starts with index":    []byte(`{"errors":[{"message":"not found","path":[0]}]}`),
+		"path empty field name":     []byte(`{"errors":[{"message":"not found","path":[""]}]}`),
+		"path digit-prefixed name":  []byte(`{"errors":[{"message":"not found","path":["1item"]}]}`),
+		"path dotted field name":    []byte(`{"errors":[{"message":"not found","path":["item","a.b"]}]}`),
+		"path non-ASCII field name": []byte(`{"errors":[{"message":"not found","path":["item","caf\u00e9"]}]}`),
 		"path null segment":         []byte(`{"errors":[{"message":"not found","path":["item",null]}]}`),
 		"path negative index":       []byte(`{"errors":[{"message":"not found","path":["item",-1]}]}`),
-		"path boolean segment":      []byte(`{"errors":[{"message":"not found","path":[true]}]}`),
+		"path boolean segment":      []byte(`{"errors":[{"message":"not found","path":["item",true]}]}`),
 		"locations object":          []byte(`{"errors":[{"message":"not found","locations":{}}]}`),
 		"locations null":            []byte(`{"errors":[{"message":"not found","locations":null}]}`),
 		"location missing column":   []byte(`{"errors":[{"message":"not found","locations":[{"line":2}]}]}`),
@@ -188,35 +192,48 @@ func TestGraphQLEncodeResponseRejectsInvalidEnvelope(t *testing.T) {
 
 func TestGraphQLEncodeResponseRejectsInvalidErrorExtensions(t *testing.T) {
 	a := NewGraphQL()
-	in := []byte(`{"errors":[{"message":"not found","extensions":["invalid"]}]}`)
 
-	_, _, werr := a.EncodeResponse(tb{}, in)
-	if werr == nil || werr.Code() != "upstream_error" {
-		t.Fatalf("EncodeResponse error = %v, want upstream_error", werr)
+	for name, in := range map[string]string{
+		"array": `{"errors":[{"message":"not found","extensions":["invalid"]}]}`,
+		"null":  `{"errors":[{"message":"not found","extensions":null}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, werr := a.EncodeResponse(tb{}, []byte(in))
+			if werr == nil || werr.Code() != "upstream_error" {
+				t.Fatalf("EncodeResponse error = %v, want upstream_error", werr)
+			}
+		})
 	}
 }
 
 func TestGraphQLEncodeErrorUsesGraphQLEnvelope(t *testing.T) {
 	a := NewGraphQL()
-	const want = `{"errors":[{"message":"rate limited"}]}`
-
-	out, ct, werr := a.EncodeError(tb{}, 429, []byte(want))
-	if werr != nil {
-		t.Fatalf("EncodeError: %v", werr)
-	}
-	if ct != "application/graphql-response+json" {
-		t.Errorf("contentType = %q, want application/graphql-response+json", ct)
-	}
-	if string(out) != want {
-		t.Errorf("response changed: got %s, want %s", out, want)
+	for name, want := range map[string]string{
+		"absent data": `{"errors":[{"message":"rate limited"}]}`,
+		"null data":   `{"data":null,"errors":[{"message":"rate limited"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, ct, werr := a.EncodeError(tb{}, 429, []byte(want))
+			if werr != nil {
+				t.Fatalf("EncodeError: %v", werr)
+			}
+			if ct != "application/graphql-response+json" {
+				t.Errorf("contentType = %q, want application/graphql-response+json", ct)
+			}
+			if string(out) != want {
+				t.Errorf("response changed: got %s, want %s", out, want)
+			}
+		})
 	}
 }
 
 func TestGraphQLEncodeErrorRejectsInvalidEnvelope(t *testing.T) {
 	tests := map[string][]byte{
-		"malformed JSON":   []byte(`{"errors":`),
-		"no result member": []byte(`{"extensions":{"cost":1}}`),
-		"empty errors":     []byte(`{"errors":[]}`),
+		"malformed JSON":            []byte(`{"errors":`),
+		"no result member":          []byte(`{"extensions":{"cost":1}}`),
+		"empty errors":              []byte(`{"errors":[]}`),
+		"non-null data":             []byte(`{"data":{"item":1}}`),
+		"non-null data with errors": []byte(`{"data":{"item":1},"errors":[{"message":"fetch warning"}]}`),
 	}
 
 	a := NewGraphQL()
@@ -233,7 +250,7 @@ func TestGraphQLEncodeErrorRejectsInvalidEnvelope(t *testing.T) {
 func TestGraphQLEncodeResponseAcceptsPartialResult(t *testing.T) {
 	a := NewGraphQL()
 	// GraphQL spec allows data and errors together for partial results.
-	const want = `{"data":{"item":{"id":"1"}},"errors":[{"message":"fetch warning","path":["item","extra"]}]}`
+	const want = `{"data":{"item":{"id":"1"}},"errors":[{"message":"fetch warning","path":["item","\u005fExtra1"]}]}`
 
 	out, ct, werr := a.EncodeResponse(tb{}, []byte(want))
 	if werr != nil {
