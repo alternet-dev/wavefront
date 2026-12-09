@@ -24,6 +24,7 @@ import (
 // path goes through wireerror.Write and never references these locally.
 const (
 	headerContentType     = wireerror.HeaderContentType
+	headerContentLength   = "Content-Length"
 	headerContractVersion = wireerror.HeaderContractVersion
 	headerAccept          = "Accept"
 	headerCacheControl    = "Cache-Control"
@@ -299,25 +300,28 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// field with a media type from the registry.
 	// Include every header that selects the codec or contract, even when the
 	// request omits it. Set Vary here so the 415 and 406 responses carry it too.
-	addVary(w.Header(), headerAccept, headerContentType, s.cfg.ContractVersionHeader,
-		s.cfg.ProfileHeader, s.cfg.TenantHeader, s.cfg.CohortHeader)
+	vary := []string{headerAccept, headerContentType, s.cfg.ContractVersionHeader,
+		s.cfg.ProfileHeader, s.cfg.TenantHeader, s.cfg.CohortHeader}
 	contentTypes := r.Header.Values(headerContentType)
 	hasBody := hasRequestBody(r)
 	requestCodec, ok := resolver.RequestCodec(contentTypes, hasBody)
 	var cacheableRead bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		// HTTP/2 and HTTP/3 can carry a body without a distinguishing header.
-		// Only a valid protobuf Content-Type selects the same decoder as the
-		// bodyless fallback, which also keeps Accept's tie-breaker stable.
-		codecWithBody := requestCodec
-		if !hasBody {
-			codecWithBody, _ = resolver.RequestCodec(contentTypes, true)
+		// HTTP/2 and HTTP/3 can carry a body without a Content-Length field.
+		// Vary on the explicit zero so a cache can distinguish bodyless
+		// requests from requests that might carry a body.
+		vary = append(vary, headerContentLength)
+		if !hasBody && r.Header.Get(headerContentLength) == "0" {
+			// The protobuf Content-Type selects the same decoder as the
+			// bodyless fallback and keeps Accept's tie-breaker stable.
+			codecWithBody, _ := resolver.RequestCodec(contentTypes, true)
+			cacheableRead = codecWithBody == adapter.MediaTypeProtobuf
 		}
-		cacheableRead = codecWithBody == adapter.MediaTypeProtobuf
 		// Only a response derived from the upstream can inherit its cache
 		// directives. Keep proxy-generated errors out of the cache.
 		w.Header().Set(headerCacheControl, "no-store")
 	}
+	addVary(w.Header(), vary...)
 	if !ok {
 		fail(wireerror.UnsupportedMediaType("request body requires a single Content-Type of "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
 		return

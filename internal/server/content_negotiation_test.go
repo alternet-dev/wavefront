@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -64,16 +65,16 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf without body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			wantType: "application/protobuf", wantCache: "no-store",
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			wantType: "application/protobuf", wantCache: "no-store",
 			body: io.NopCloser(bytes.NewReader(pingBytes(t, b, "ping", 1))),
 		},
 		{
 			name: "protobuf with default Accept", contentType: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			wantType: "application/protobuf", wantCache: "no-store",
 		},
 		{
 			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
@@ -117,6 +118,54 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 	}
 }
 
+func TestGETCacheControlForFramingAndEncoding(t *testing.T) {
+	versions := strings.Replace(bundletest.ValidVersions, "method: POST", "method: GET", 1)
+	b, err := bundle.Load(bundletest.Dir(t, versions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		if r.URL.RawQuery == "unencodable" {
+			_, _ = io.WriteString(w, `{"text":7}`)
+			return
+		}
+		_, _ = io.WriteString(w, pongJSON)
+	}))
+	defer upstream.Close()
+	s := server.New(baseCfg(upstream.URL))
+	s.SetBundle(b)
+
+	for _, tc := range []struct {
+		name, path, contentLength, body, wantCache, wantError string
+		wantStatus                                            int
+	}{
+		{"success", "/v3/echo", "0", "", "max-age=60", "", http.StatusOK},
+		{"encoding failure", "/v3/echo?unencodable", "0", "", "no-store", "upstream_error", http.StatusBadGateway},
+		{"malformed request", "/v3/echo", "1", "\xff", "no-store", "decode_failed", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "GET " + tc.path + " HTTP/1.1\r\nHost: example.test\r\nContent-Length: " + tc.contentLength + "\r\n" +
+				"Content-Type: application/protobuf\r\nAccept: application/protobuf\r\nX-Api-Contract-Version: 2024-11\r\n\r\n" + tc.body
+			req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := httptest.NewRecorder()
+			s.DataHandler().ServeHTTP(resp, req)
+			if got := resp.Header().Get("X-Wavefront-Error"); resp.Code != tc.wantStatus || got != tc.wantError {
+				t.Fatalf("status = %d, X-Wavefront-Error = %q, want %d and %q", resp.Code, got, tc.wantStatus, tc.wantError)
+			}
+			if got := resp.Header().Get("Cache-Control"); got != tc.wantCache {
+				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
+			}
+			if vary := resp.Header().Values("Vary"); !headerValuesContainToken(vary, "Content-Length") {
+				t.Errorf("Vary = %q, missing Content-Length", vary)
+			}
+		})
+	}
+}
+
 func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 	versions := strings.Replace(bundletest.ValidVersions, "method: POST", "method: HEAD", 1)
 	b, err := bundle.Load(bundletest.Dir(t, versions))
@@ -139,6 +188,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 			req := httptest.NewRequest(http.MethodHead, "/v3/echo", nil)
 			req.Header.Set("X-Api-Contract-Version", "2024-11")
 			req.Header.Set("Content-Type", tc.contentType)
+			req.Header.Set("Content-Length", "0")
 			resp := httptest.NewRecorder()
 			s.DataHandler().ServeHTTP(resp, req)
 			if resp.Code != http.StatusNoContent {
