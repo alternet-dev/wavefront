@@ -3,6 +3,7 @@ package release_test
 import (
 	"debug/elf"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -21,61 +23,11 @@ const workflowsDir = "../../.github/workflows"
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		RunsOn   yaml.Node `yaml:"runs-on"`
 		Needs    yaml.Node
 		If       string
 		Strategy struct{ Matrix yaml.Node }
 		Steps    []struct{ Name, Run string }
 	}
-}
-
-type runnerValuePosition int
-
-const (
-	runsOnValue runnerValuePosition = iota
-	runnerLabelsValue
-	runnerListEntry
-)
-
-type runnerLabelCandidate struct {
-	text     string
-	position runnerValuePosition
-}
-
-func workflowRunnerLabels(runsOn *yaml.Node) []runnerLabelCandidate {
-	if runsOn.Kind == yaml.AliasNode {
-		runsOn = runsOn.Alias
-	}
-	if runsOn.Kind == yaml.MappingNode {
-		for index := 0; index < len(runsOn.Content); index += 2 {
-			if runsOn.Content[index].Value == "labels" {
-				return runnerLabelValues(runsOn.Content[index+1], runnerLabelsValue)
-			}
-		}
-		return nil
-	}
-	return runnerLabelValues(runsOn, runsOnValue)
-}
-
-func runnerLabelValues(node *yaml.Node, position runnerValuePosition) []runnerLabelCandidate {
-	if node.Kind == yaml.AliasNode {
-		node = node.Alias
-	}
-	candidates := []*yaml.Node{node}
-	if node.Kind == yaml.SequenceNode {
-		candidates = node.Content
-		position = runnerListEntry
-	}
-	var labels []runnerLabelCandidate
-	for _, candidate := range candidates {
-		if candidate.Kind == yaml.AliasNode {
-			candidate = candidate.Alias
-		}
-		if candidate.Kind == yaml.ScalarNode && candidate.ShortTag() == "!!str" {
-			labels = append(labels, runnerLabelCandidate{text: candidate.Value, position: position})
-		}
-	}
-	return labels
 }
 
 func readWorkflow(t *testing.T, name string) releaseWorkflow {
@@ -84,6 +36,11 @@ func readWorkflow(t *testing.T, name string) releaseWorkflow {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return decodeReleaseWorkflow(t, data)
+}
+
+func decodeReleaseWorkflow(t *testing.T, data []byte) releaseWorkflow {
+	t.Helper()
 	var workflow releaseWorkflow
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
@@ -101,15 +58,27 @@ func TestWorkflowsUseLinuxRunners(t *testing.T) {
 		if file.IsDir() || (ext != ".yml" && ext != ".yaml") {
 			continue
 		}
-		for _, name := range nonLinuxRunnerJobs(t, readWorkflow(t, file.Name())) {
-			t.Errorf("%s: job %s uses a macOS or Windows runner", file.Name(), name)
+		name := file.Name()
+		data, err := os.ReadFile(filepath.Join(workflowsDir, name))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		result := checkWorkflowRunners(name, data)
+		if result.workflowError != nil {
+			t.Errorf("%s: %v", name, result.workflowError)
+		}
+		for _, issue := range result.typeErrors {
+			t.Errorf("%s: job %s: %s: %s", issue.file, issue.job, issue.field, issue.detail)
+		}
+		for _, job := range result.nonLinuxJobs {
+			t.Errorf("%s: job %s uses a macOS or Windows runner", name, job)
 		}
 	}
 }
 
 func TestWorkflowRunnerLabels(t *testing.T) {
-	var workflow releaseWorkflow
-	err := yaml.Unmarshal([]byte(`
+	data := `
 jobs:
   linux-with-macos-target:
     runs-on: ubuntu-latest
@@ -225,12 +194,9 @@ jobs:
         include:
           - runner: macos-latest
           - runner: ubuntu-latest
-`), &workflow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := nonLinuxRunnerJobs(t, workflow)
-	slices.Sort(got)
+`
+	const file = "runners.yml"
+	got := checkWorkflowRunners(file, []byte(data))
 	want := []string{
 		"hosted-macos",
 		"hosted-macos-from-include",
@@ -242,57 +208,137 @@ jobs:
 		"restored-macos",
 		"windows-from-matrix-label-list",
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("jobs with macOS or Windows runners = %v, want %v", got, want)
-	}
+	assertRunnerCheck(t, got, file, want, "")
 }
 
-func TestWorkflowRunnerLabelsIgnoreNonLabels(t *testing.T) {
+func TestWorkflowRunnerLabelsReportNonLabels(t *testing.T) {
 	for _, test := range []struct {
-		runsOn       string
-		wantNonLinux bool
+		runsOn   string
+		field    string
+		nonLinux bool
 	}{
-		{runsOn: "42"},
-		{runsOn: "[self-hosted, true]"},
-		{runsOn: "{group: macos-latest, labels: {os: macos-latest}}"},
-		{runsOn: "[true, macos-latest]", wantNonLinux: true},
-		{runsOn: "{group: build-runners, labels: [42, windows-latest]}", wantNonLinux: true},
+		{"42", "runs-on", false},
+		{"null", "runs-on", false},
+		{"[self-hosted, true]", "runs-on[1]", false},
+		{"{group: macos-latest, labels: {os: macos-latest}}", "runs-on.labels", false},
+		{"{labels: ubuntu-latest, group: [macos-latest]}", "runs-on.group", false},
+		{"[true, macos-latest]", "runs-on[0]", true},
+		{"{group: build-runners, labels: [42, windows-latest]}", "runs-on.labels[0]", true},
 	} {
 		t.Run(test.runsOn, func(t *testing.T) {
-			var workflow releaseWorkflow
-			data := "jobs:\n  build:\n    runs-on: " + test.runsOn + "\n"
-			if err := yaml.Unmarshal([]byte(data), &workflow); err != nil {
-				t.Fatal(err)
+			const file = "build.yml"
+			data := "jobs:\n  build:\n    runs-on: " + test.runsOn + "\n  later:\n    runs-on: windows-latest\n"
+			got := checkWorkflowRunners(file, []byte(data))
+			wantJobs := []string{"later"}
+			if test.nonLinux {
+				wantJobs = []string{"build", "later"}
 			}
-			if got := nonLinuxRunnerJobs(t, workflow); slices.Contains(got, "build") != test.wantNonLinux {
-				t.Errorf("jobs with macOS or Windows runners = %v, want build present: %t", got, test.wantNonLinux)
-			}
+			assertRunnerCheck(t, got, file, wantJobs, test.field)
 		})
 	}
 }
 
-func TestWorkflowRunnerLabelsWithScalarAxis(t *testing.T) {
-	var workflow releaseWorkflow
-	err := yaml.Unmarshal([]byte(`
+func TestWorkflowRunnerLabelsReportMatrixTypes(t *testing.T) {
+	for _, test := range []struct {
+		name, matrix, field string
+	}{
+		{"scalar-matrix", "42", "strategy.matrix"},
+		{"null-matrix", "null", "strategy.matrix"},
+		{"scalar-axis", "{runner: [ubuntu-latest], target: macos}", "strategy.matrix.target"},
+		{"scalar-include", "{runner: [ubuntu-latest], include: 42}", "strategy.matrix.include"},
+		{"mapping-exclude", "{runner: [ubuntu-latest], exclude: {runner: ubuntu-latest}}", "strategy.matrix.exclude"},
+		{"scalar-include-entry", "{runner: [ubuntu-latest], include: [true, {runner: ubuntu-latest}]}", "strategy.matrix.include[0]"},
+		{"scalar-exclude-entry", "{runner: [ubuntu-latest, macos-latest], exclude: [42, {runner: macos-latest}]}", "strategy.matrix.exclude[0]"},
+		{"scalar-resolved-runner", "{runner: [42]}", "runs-on"},
+		{"null-resolved-runner", "{runner: [null]}", "runs-on"},
+		{"invalid-resolved-label", "{runner: [[ubuntu-latest, true]]}", "runs-on[1]"},
+		{"invalid-resolved-group", "{runner: [{group: false, labels: ubuntu-latest}]}", "runs-on.group"},
+		{"invalid-included-runner", "{include: [{runner: false}]}", "runs-on"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const file = "matrix.yml"
+			data := `
 jobs:
-  linux:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix: ` + test.matrix + `
+  later:
+    runs-on: windows-latest
+`
+			got := checkWorkflowRunners(file, []byte(data))
+			assertRunnerCheck(t, got, file, []string{"later"}, test.field)
+		})
+	}
+}
+
+func TestWorkflowRunnerLabelsAcceptExpressions(t *testing.T) {
+	const file = "expressions.yml"
+	data := `
+jobs:
+  runtime-runner:
+    runs-on: ${{ inputs.runner }}
+  runtime-labels:
+    runs-on:
+      group: ${{ inputs.group }}
+      labels: ${{ inputs.labels }}
+  runtime-matrix:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix: ${{ fromJSON(inputs.matrix) }}
+  runtime-entries:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-latest, '${{ inputs.runner }}']
+        target: ${{ fromJSON(inputs.targets) }}
+        include: ['${{ fromJSON(inputs.entry) }}']
+        exclude: ['${{ fromJSON(inputs.entry) }}']
+  matrix-group:
+    runs-on:
+      group: ${{ matrix.group }}
+      labels: ['${{ inputs.label }}', ubuntu-latest]
+    strategy:
+      matrix:
+        group: [macos-latest]
+  numeric-target:
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         runner: [ubuntu-latest]
-        target: macos
-  macos:
-    runs-on: ${{ matrix.runner }}
+        target: [42, false]
+  unused-matrix:
+    runs-on: ubuntu-latest
     strategy:
-      matrix:
-        runner: [macos-latest]
-        target: linux
-`), &workflow)
-	if err != nil {
-		t.Fatal(err)
+      matrix: 42
+  reusable-workflow:
+    uses: ./.github/workflows/reusable.yml
+`
+	got := checkWorkflowRunners(file, []byte(data))
+	assertRunnerCheck(t, got, file, []string{"runtime-entries"}, "")
+}
+
+func assertRunnerCheck(t *testing.T, got runnerCheckResult, file string, wantJobs []string, wantField string) {
+	t.Helper()
+	if got.workflowError != nil {
+		t.Errorf("%s: %v", file, got.workflowError)
 	}
-	if got := nonLinuxRunnerJobs(t, workflow); !slices.Equal(got, []string{"macos"}) {
-		t.Errorf("jobs with macOS or Windows runners = %v, want [macos]", got)
+	if !slices.Equal(got.nonLinuxJobs, wantJobs) {
+		t.Errorf("jobs with macOS or Windows runners = %v, want %v", got.nonLinuxJobs, wantJobs)
+	}
+	if wantField == "" {
+		if len(got.typeErrors) != 0 {
+			t.Errorf("runner type errors = %+v, want none", got.typeErrors)
+		}
+		return
+	}
+	if len(got.typeErrors) != 1 {
+		t.Errorf("runner type errors = %+v, want one for %s: job build: %s", got.typeErrors, file, wantField)
+		return
+	}
+	issue := got.typeErrors[0]
+	if issue.file != file || issue.job != "build" || issue.field != wantField {
+		t.Errorf("runner type error = %+v, want %s: job build: %s", issue, file, wantField)
 	}
 }
 
@@ -300,15 +346,16 @@ func TestWorkflowRunnerLabelsWithMatrixObjects(t *testing.T) {
 	for _, test := range []struct {
 		runsOn       string
 		wantNonLinux bool
+		wantField    string
 	}{
 		{runsOn: "${{ matrix.build }}", wantNonLinux: true},
-		{runsOn: "[self-hosted, '${{ matrix.build }}']"},
-		{runsOn: "{group: build-runners, labels: '${{ matrix.build }}'}"},
-		{runsOn: "{group: build-runners, labels: ['${{ matrix.build }}']}"},
+		{runsOn: "[self-hosted, '${{ matrix.build }}']", wantField: "runs-on[1]"},
+		{runsOn: "{group: build-runners, labels: '${{ matrix.build }}'}", wantField: "runs-on.labels"},
+		{runsOn: "{group: build-runners, labels: ['${{ matrix.build }}']}", wantField: "runs-on.labels[0]"},
 		{runsOn: "{group: build-runners, labels: '${{ matrix.build.labels }}'}", wantNonLinux: true},
 	} {
 		t.Run(test.runsOn, func(t *testing.T) {
-			var workflow releaseWorkflow
+			const file = "objects.yml"
 			data := `
 jobs:
   build:
@@ -318,12 +365,12 @@ jobs:
         build:
           - labels: macos-latest
 `
-			if err := yaml.Unmarshal([]byte(data), &workflow); err != nil {
-				t.Fatal(err)
+			got := checkWorkflowRunners(file, []byte(data))
+			var wantJobs []string
+			if test.wantNonLinux {
+				wantJobs = []string{"build"}
 			}
-			if got := nonLinuxRunnerJobs(t, workflow); slices.Contains(got, "build") != test.wantNonLinux {
-				t.Errorf("jobs with macOS or Windows runners = %v, want build present: %t", got, test.wantNonLinux)
-			}
+			assertRunnerCheck(t, got, file, wantJobs, test.wantField)
 		})
 	}
 }
@@ -347,60 +394,87 @@ func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
 		{"matrix['runner'] && 'ubuntu-latest'", false},
 	} {
 		t.Run(test.expression, func(t *testing.T) {
-			var workflow releaseWorkflow
+			const file = "indexes.yml"
 			data := "jobs:\n  build:\n    runs-on: ${{ " + test.expression + " }}\n    strategy:\n      matrix:" + matrixAxes
-			if err := yaml.Unmarshal([]byte(data), &workflow); err != nil {
-				t.Fatal(err)
+			got := checkWorkflowRunners(file, []byte(data))
+			var wantJobs []string
+			if test.wantNonLinux {
+				wantJobs = []string{"build"}
 			}
-			if got := nonLinuxRunnerJobs(t, workflow); slices.Contains(got, "build") != test.wantNonLinux {
-				t.Errorf("jobs with macOS or Windows runners = %v, want build present: %t", got, test.wantNonLinux)
-			}
+			assertRunnerCheck(t, got, file, wantJobs, "")
 		})
 	}
 }
 
-func TestWorkflowRunnerLabelsIgnoreNonMatrixEntries(t *testing.T) {
-	var workflow releaseWorkflow
-	err := yaml.Unmarshal([]byte(`
-jobs:
-  linux:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        runner: [ubuntu-latest]
-        exclude: 42
-  macos:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        runner: [macos-latest]
-        include: {runner: ubuntu-latest}
-  excluded-macos:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        runner: [ubuntu-latest, macos-latest]
-        exclude:
-          - 42
-          - runner: macos-latest
-`), &workflow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := nonLinuxRunnerJobs(t, workflow); !slices.Equal(got, []string{"macos"}) {
-		t.Errorf("jobs with macOS or Windows runners = %v, want [macos]", got)
-	}
+type runnerTypeError struct{ file, job, field, detail string }
+
+type runnerCheckResult struct {
+	nonLinuxJobs  []string
+	typeErrors    []runnerTypeError
+	workflowError error
 }
 
-func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
-	t.Helper()
-	var jobs []string
-	for name, job := range workflow.Jobs {
-		if hasNonLinuxRunner(t, workflowRunnerLabels(&job.RunsOn), job.Strategy.Matrix) {
-			jobs = append(jobs, name)
+type jobRunnerCheck struct {
+	report   func(field, detail string)
+	rows     func() []map[string]any
+	nonLinux bool
+}
+
+func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
+	// Decode jobs separately so a bad shape cannot stop the scan.
+	var workflow struct{ Jobs map[string]yaml.Node }
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		return runnerCheckResult{workflowError: err}
+	}
+	var result runnerCheckResult
+	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
+		node := workflow.Jobs[name]
+		check := jobRunnerCheck{
+			report: func(field, detail string) {
+				issue := runnerTypeError{file, name, field, detail}
+				if !slices.Contains(result.typeErrors, issue) {
+					result.typeErrors = append(result.typeErrors, issue)
+				}
+			},
+		}
+		var job struct {
+			RunsOn   yaml.Node `yaml:"runs-on"`
+			Strategy yaml.Node
+		}
+		if err := node.Decode(&job); err != nil {
+			check.report("job", err.Error())
+			continue
+		}
+		if job.RunsOn.Kind == 0 {
+			continue
+		}
+		var value any
+		if err := job.RunsOn.Decode(&value); err != nil {
+			check.report("runs-on", err.Error())
+			continue
+		}
+		check.rows = sync.OnceValue(func() []map[string]any {
+			return check.matrixRows(job.Strategy)
+		})
+		check.runnerValue(value, runsOnValue, "runs-on", true)
+		if check.nonLinux {
+			result.nonLinuxJobs = append(result.nonLinuxJobs, name)
 		}
 	}
-	return jobs
+	return result
+}
+
+type runnerValuePosition string
+
+const (
+	runsOnValue       runnerValuePosition = "a string, list of strings, or runner mapping"
+	runnerLabelsValue runnerValuePosition = "a string or list of strings"
+	runnerGroupValue  runnerValuePosition = "a string"
+	runnerListEntry   runnerValuePosition = "a runner label string"
+)
+
+func (check *jobRunnerCheck) wrongType(field, expected string, value any) {
+	check.report(field, fmt.Sprintf("expected %s, got %T", expected, value))
 }
 
 var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
@@ -434,74 +508,96 @@ func matrixRunnerPath(label string) []string {
 	return keys
 }
 
-func hasNonLinuxRunner(t *testing.T, labels []runnerLabelCandidate, matrix yaml.Node) bool {
-	t.Helper()
-	return slices.ContainsFunc(labels, func(label runnerLabelCandidate) bool {
-		path := matrixRunnerPath(label.text)
-		if path == nil {
-			return nonLinuxLabel.MatchString(label.text)
-		}
-		for _, row := range matrixRows(t, matrix) {
-			var value any = row
-			for _, key := range path {
-				fields, _ := value.(map[string]any)
-				value = fields[key]
+func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition, field string, resolveMatrix bool) {
+	switch value := value.(type) {
+	case string:
+		if path := matrixRunnerPath(value); resolveMatrix && path != nil {
+			for _, row := range check.rows() {
+				if resolved, ok := matrixRunnerValue(row, path); ok {
+					check.runnerValue(resolved, position, field, false)
+				}
 			}
-			if hasNonLinuxMatrixLabel(value, label.position) {
-				return true
-			}
+		} else if position != runnerGroupValue && nonLinuxLabel.MatchString(value) {
+			check.nonLinux = true
 		}
-		return false
-	})
-}
-
-func hasNonLinuxMatrixLabel(value any, position runnerValuePosition) bool {
-	if group, ok := value.(map[string]any); ok && position == runsOnValue {
-		value = group["labels"]
+		return
+	case []any:
+		if position == runsOnValue || position == runnerLabelsValue {
+			for i, entry := range value {
+				check.runnerValue(entry, runnerListEntry, fmt.Sprintf("%s[%d]", field, i), resolveMatrix)
+			}
+			return
+		}
+	case map[string]any:
+		if position == runsOnValue {
+			if group, ok := value["group"]; ok {
+				check.runnerValue(group, runnerGroupValue, field+".group", resolveMatrix)
+			}
+			if labels, ok := value["labels"]; ok {
+				check.runnerValue(labels, runnerLabelsValue, field+".labels", resolveMatrix)
+			}
+			return
+		}
 	}
-	if labels, ok := value.([]any); ok && position != runnerListEntry {
-		return slices.ContainsFunc(labels, isNonLinuxLabel)
+	check.wrongType(field, string(position), value)
+}
+
+func matrixRunnerValue(row map[string]any, path []string) (any, bool) {
+	var value any = row
+	for _, key := range path {
+		fields, _ := value.(map[string]any)
+		var ok bool
+		value, ok = fields[key]
+		if !ok {
+			return nil, false
+		}
 	}
-	return isNonLinuxLabel(value)
+	return value, true
 }
 
-func isNonLinuxLabel(value any) bool {
-	label, ok := value.(string)
-	return ok && nonLinuxLabel.MatchString(label)
-}
-
-func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
-	t.Helper()
-	if isMatrixExpression(node) {
+func (check *jobRunnerCheck) matrixRows(strategyNode yaml.Node) []map[string]any {
+	if strategyNode.Kind == 0 {
+		return nil
+	}
+	var strategyValue any
+	if err := strategyNode.Decode(&strategyValue); err != nil {
+		check.report("strategy", err.Error())
+		return nil
+	}
+	strategy, ok := strategyValue.(map[string]any)
+	if !ok {
+		if !isExpression(strategyValue) {
+			check.wrongType("strategy", "a mapping", strategyValue)
+		}
+		return nil
+	}
+	value, ok := strategy["matrix"]
+	if !ok || isExpression(value) {
 		// A runtime matrix has no values to resolve from the workflow YAML.
 		return nil
 	}
-	var matrix struct {
-		Axes    map[string]yaml.Node `yaml:",inline"`
-		Include yaml.Node
-		Exclude yaml.Node
+	matrix, ok := value.(map[string]any)
+	if !ok {
+		check.wrongType("strategy.matrix", "a mapping", value)
+		return nil
 	}
-	if err := node.Decode(&matrix); err != nil {
-		t.Fatal(err)
-	}
-	includes := staticMatrixEntries(matrix.Include)
-	excludes := staticMatrixEntries(matrix.Exclude)
-	if len(matrix.Axes) == 0 && len(includes) > 0 {
+	includes := check.matrixEntries(matrix, "include")
+	excludes := check.matrixEntries(matrix, "exclude")
+	delete(matrix, "include")
+	delete(matrix, "exclude")
+	if len(matrix) == 0 && len(includes) > 0 {
 		return includes
 	}
 
 	rows := []map[string]any{{}}
-	for axis, node := range matrix.Axes {
-		if node.Kind == yaml.AliasNode {
-			node = *node.Alias
-		}
-		if node.Kind != yaml.SequenceNode {
+	for axis, value := range matrix {
+		values, ok := value.([]any)
+		if !ok {
+			if !isExpression(value) {
+				check.wrongType("strategy.matrix."+axis, "a list", value)
+			}
 			// Keep the axis declared for include matching. Only lists supply static values.
 			continue
-		}
-		var values []any
-		if err := node.Decode(&values); err != nil {
-			t.Fatalf("matrix axis %q: %v", axis, err)
 		}
 		var expanded []map[string]any
 		for _, row := range rows {
@@ -526,7 +622,7 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	for _, entry := range includes {
 		constraints := make(map[string]any)
 		for key, value := range entry {
-			if _, ok := matrix.Axes[key]; ok {
+			if _, ok := matrix[key]; ok {
 				constraints[key] = value
 			}
 		}
@@ -544,35 +640,35 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	return resolved
 }
 
-func staticMatrixEntries(node yaml.Node) []map[string]any {
-	if node.Kind == yaml.AliasNode {
-		node = *node.Alias
+func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []map[string]any {
+	value, ok := matrix[key]
+	if !ok || isExpression(value) {
+		return nil
 	}
-	if node.Kind != yaml.SequenceNode {
-		// Only static lists can supply include or exclude entries.
+	field := "strategy.matrix." + key
+	list, ok := value.([]any)
+	if !ok {
+		check.wrongType(field, "a list of mappings", value)
 		return nil
 	}
 	var entries []map[string]any
-	for _, item := range node.Content {
-		if item.Kind == yaml.AliasNode {
-			item = item.Alias
-		}
-		if item.Kind != yaml.MappingNode {
-			continue
-		}
-		var entry map[string]any
-		if err := item.Decode(&entry); err == nil {
+	for i, item := range list {
+		if entry, ok := item.(map[string]any); ok {
 			entries = append(entries, entry)
+		} else if !isExpression(item) {
+			check.wrongType(fmt.Sprintf("%s[%d]", field, i), "a mapping", item)
 		}
 	}
 	return entries
 }
 
-func isMatrixExpression(node yaml.Node) bool {
-	if node.Kind == yaml.AliasNode {
-		node = *node.Alias
+func isExpression(value any) bool {
+	text, ok := value.(string)
+	if !ok {
+		return false
 	}
-	return node.Kind == yaml.ScalarNode && strings.HasPrefix(strings.TrimSpace(node.Value), "${{")
+	body, ok := strings.CutPrefix(strings.TrimSpace(text), "${{")
+	return ok && strings.HasSuffix(body, "}}")
 }
 
 func matchesMatrix(row, filter map[string]any) bool {
@@ -585,7 +681,24 @@ func matchesMatrix(row, filter map[string]any) bool {
 }
 
 func TestReleasePublishesOnLinux(t *testing.T) {
-	workflow := readWorkflow(t, "release.yml")
+	checkReleasePublishesOnLinux(t, readWorkflow(t, "release.yml"))
+
+	t.Run("wrong-typed runs-on", func(t *testing.T) {
+		data, err := os.ReadFile(filepath.Join(workflowsDir, "release.yml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := string(data)
+		modified := strings.Replace(original, "runs-on: ${{ matrix.runner }}", "runs-on: 42", 1)
+		if modified == original {
+			t.Fatal("expected to replace a runner value in the release workflow")
+		}
+		checkReleasePublishesOnLinux(t, decodeReleaseWorkflow(t, []byte(modified)))
+	})
+}
+
+func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
+	t.Helper()
 	var events map[string]yaml.Node
 	if err := workflow.On.Decode(&events); err != nil {
 		t.Fatal(err)
