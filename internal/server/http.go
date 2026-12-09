@@ -26,6 +26,7 @@ const (
 	headerContentType     = wireerror.HeaderContentType
 	headerContractVersion = wireerror.HeaderContractVersion
 	headerAccept          = "Accept"
+	headerCacheControl    = "Cache-Control"
 )
 
 // versionUnknown is the contract_version label value (and response-header
@@ -300,12 +301,23 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// request omits it. Set Vary here so the 415 and 406 responses carry it too.
 	addVary(w.Header(), headerAccept, headerContentType, s.cfg.ContractVersionHeader,
 		s.cfg.ProfileHeader, s.cfg.TenantHeader, s.cfg.CohortHeader)
+	contentTypes := r.Header.Values(headerContentType)
+	hasBody := hasRequestBody(r)
+	requestCodec, ok := resolver.RequestCodec(contentTypes, hasBody)
+	var cacheableRead bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		// HTTP/2 and HTTP/3 can carry a body without a distinguishing header.
-		// Keep caches from reusing a response whose codec depends on that body.
-		w.Header().Set("Cache-Control", "no-store")
+		// Only a valid protobuf Content-Type selects the same decoder as the
+		// bodyless fallback, which also keeps Accept's tie-breaker stable.
+		codecWithBody := requestCodec
+		if !hasBody {
+			codecWithBody, _ = resolver.RequestCodec(contentTypes, true)
+		}
+		cacheableRead = codecWithBody == adapter.MediaTypeProtobuf
+		// Only a response derived from the upstream can inherit its cache
+		// directives. Keep proxy-generated errors out of the cache.
+		w.Header().Set(headerCacheControl, "no-store")
 	}
-	requestCodec, ok := resolver.RequestCodec(r.Header.Values(headerContentType), hasRequestBody(r))
 	if !ok {
 		fail(wireerror.UnsupportedMediaType("request body requires a single Content-Type of "+adapter.MediaTypeProtobuf+" or "+adapter.MediaTypeJSON), "")
 		return
@@ -439,6 +451,17 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// wavefront does not own CORS; the upstream is the source of truth (#147).
 	copyCORSHeaders(w.Header(), uresp.Header)
 
+	writeUpstreamStatus := func() {
+		if cacheableRead {
+			h := w.Header()
+			h.Del(headerCacheControl)
+			for _, value := range uresp.Header.Values(headerCacheControl) {
+				h.Add(headerCacheControl, value)
+			}
+		}
+		w.WriteHeader(uresp.StatusCode)
+	}
+
 	// HTTP status dispatch (issue #39 and #53): the upstream's status
 	// determines how wavefront shapes the response.
 	//
@@ -478,7 +501,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		// 204/205 carry no body; encoding an empty response_message would
 		// violate the protocol contract.
 		w.Header().Set(headerContractVersion, version)
-		w.WriteHeader(uresp.StatusCode)
+		writeUpstreamStatus()
 		return
 	case wireerror.IsCapabilityCeiling(uresp.StatusCode):
 		// 206/207/208/226 + any 3xx: a wire feature wavefront does not model.
@@ -511,7 +534,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set(headerContentType, ct)
 			w.Header().Set(headerContractVersion, version)
-			w.WriteHeader(uresp.StatusCode)
+			writeUpstreamStatus()
 			_, _ = w.Write(out)
 			return
 		}
@@ -548,7 +571,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(headerContentType, ct)
 	w.Header().Set(headerContractVersion, version)
-	w.WriteHeader(uresp.StatusCode)
+	writeUpstreamStatus()
 	_, _ = w.Write(out)
 }
 
