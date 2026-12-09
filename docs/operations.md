@@ -203,11 +203,12 @@ publishes the multi-architecture container image. After both are published,
 the workflow queues Homebrew formula updates one at a time. A stable tag
 updates the formula when it is newer than the version in the tap. The
 workflow logs a skip for prerelease tags and tags at or below the tap's
-current version. It reads the formula's explicit version, or the archive
-URLs for legacy formulas without a version declaration. If the current
-version cannot be determined or is invalid, the update fails before
-publishing. The formula downloads a Linux archive on Linux and builds the
-tagged source on Apple Silicon Macs.
+current version. It reads the formula's explicit version. For legacy
+formulas without a version declaration, every URL declaration must point
+to a release archive for the same version. An unreadable or conflicting
+version stops the update before the workflow requests tap write access.
+The formula downloads a Linux archive on Linux and builds the tagged source
+on Apple Silicon Macs.
 
 ### Build the CLI on macOS
 

@@ -194,6 +194,7 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 	const legacyMacURL = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"`
 	const legacyLinuxURL = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
 	const legacyFormula = legacyMacURL + "\n" + legacyLinuxURL + "\n"
+	const legacySingleQuotedURL = `  url 'https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz'`
 	for _, tc := range []struct {
 		name, tag, formula, skipLog, errorLog string
 		failSort                              bool
@@ -208,6 +209,9 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "newer stable with build metadata", tag: "v0.11.0+build.2", formula: explicitFormula},
 		{name: "newer than legacy formula", tag: "v0.11.0", formula: legacyFormula},
 		{name: "newer than commented legacy formula", tag: "v0.11.0", formula: legacyMacURL + " # macOS archive\n" + legacyLinuxURL + " # Linux archive\n"},
+		{name: "newer than legacy formula with single quotes", tag: "v0.11.0", formula: legacySingleQuotedURL + "\n"},
+		{name: "newer than legacy formula with mixed quotes", tag: "v0.11.0", formula: legacyMacURL + "\n" + legacySingleQuotedURL + " # Linux archive\n"},
+		{name: "newer than legacy formula with parenthesized URL", tag: "v0.11.0", formula: strings.Replace(legacySingleQuotedURL, "url ", "url(", 1) + ") # Linux archive\n"},
 		{name: "older than legacy formula", tag: "v0.9.9", formula: legacyFormula, skipLog: "is already at 0.10.0"},
 		{name: "older than commented explicit version", tag: "v0.11.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
 		{name: "newer than commented explicit version", tag: "v0.13.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula},
@@ -223,6 +227,9 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-rc.01\"\n", errorLog: "Cannot determine the current version"},
 		{name: "conflicting legacy URLs", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyFormula, "0.10.0", "0.9.0"), errorLog: "Cannot determine the current version"},
 		{name: "conflicting legacy URLs with inline comment", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacyLinuxURL, "0.10.0", "0.12.0") + " # Linux archive\n", errorLog: "Cannot determine the current version"},
+		{name: "conflicting legacy URLs with mixed quotes", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacySingleQuotedURL, "0.10.0", "0.12.0") + "\n", errorLog: "release URL versions 0.10.0 and 0.12.0 disagree"},
+		{name: "malformed legacy URL alongside valid URL", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.TrimSuffix(legacyLinuxURL, `"`) + "'\n", errorLog: "unsupported legacy URL declaration"},
+		{name: "unrecognized legacy URL alongside valid URL", tag: "v0.11.0", formula: legacyMacURL + "\n  url linux_archive", errorLog: "unsupported legacy URL declaration"},
 		{name: "comparison error", tag: "v0.9.9", formula: explicitFormula, failSort: true, errorLog: "Cannot compare"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
