@@ -118,7 +118,9 @@ func TestClientCodegenExamples(t *testing.T) {
 				if err := os.CopyFS(filepath.Join(dir, "bundle"), os.DirFS(filepath.Join(fixture, "bundle"))); err != nil {
 					t.Fatal(err)
 				}
-				runCommand(t, dir, exec.Command("mkdir", strings.Fields(setup)[1:]...))
+				if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(tc.outDir)), 0o755); err != nil {
+					t.Fatal(err)
+				}
 				runCommand(t, dir, exec.Command("protoc", strings.Fields(generate)[1:]...))
 				outputPath := filepath.Join(dir, filepath.FromSlash(tc.generatedFile))
 				generated, err := os.Stat(outputPath)
