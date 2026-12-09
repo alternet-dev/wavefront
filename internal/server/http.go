@@ -307,10 +307,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	requestCodec, ok := resolver.RequestCodec(contentTypes, hasBody)
 	var cacheableRead bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		// An explicit zero gives caches a different key from requests with
-		// an unknown-length body, which may omit Content-Length entirely.
+		// Include the declared body length in the cache key when available.
 		vary = append(vary, headerContentLength)
-		if !hasBody && r.Header.Get(headerContentLength) != "" {
+		if !hasBody {
 			// Matching decoders also keep the Accept tie-breaker stable.
 			codecWithBody, valid := resolver.RequestCodec(contentTypes, true)
 			cacheableRead = valid && codecWithBody == requestCodec

@@ -65,7 +65,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf without body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60",
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
@@ -74,7 +74,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf with default Accept", contentType: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60",
 		},
 		{
 			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
@@ -182,7 +182,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 
 	for _, tc := range []struct{ name, contentType, contentLength, wantCache string }{
 		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60"},
-		{"omitted length and stable codec", "application/protobuf", "", "no-store"},
+		{"omitted length and stable codec", "application/protobuf", "", "max-age=60"},
 		{"explicit zero length and different codec", "application/json", "0", "no-store"},
 		{"explicit zero length and unsupported codec", "text/plain", "0", "no-store"},
 	} {
