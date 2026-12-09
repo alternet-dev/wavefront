@@ -392,6 +392,38 @@ jobs:
 	}
 }
 
+func TestWorkflowRunnerLabelsIgnoreNonMappingMatrix(t *testing.T) {
+	var workflow releaseWorkflow
+	err := yaml.Unmarshal([]byte(`
+jobs:
+  scalar-matrix:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix: 42
+  hosted-macos:
+    runs-on: ['${{ matrix.runner }}', macos-latest]
+    strategy:
+      matrix: &sequence [windows-latest]
+  aliased-sequence-matrix:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix: *sequence
+  hosted-windows:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix: {runner: [windows-latest]}
+`), &workflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := nonLinuxRunnerJobs(t, workflow)
+	slices.Sort(got)
+	want := []string{"hosted-macos", "hosted-windows"}
+	if !slices.Equal(got, want) {
+		t.Errorf("jobs with macOS or Windows runners = %v, want %v", got, want)
+	}
+}
+
 func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
 	t.Helper()
 	var jobs []string
@@ -472,8 +504,11 @@ func isNonLinuxLabel(value any) bool {
 
 func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	t.Helper()
-	if isMatrixExpression(node) {
-		// A runtime matrix has no values to resolve from the workflow YAML.
+	if node.Kind == yaml.AliasNode {
+		node = *node.Alias
+	}
+	if node.Kind != yaml.MappingNode {
+		// Only a static mapping can supply matrix rows.
 		return nil
 	}
 	var matrix struct {
@@ -566,13 +601,6 @@ func staticMatrixEntries(node yaml.Node) []map[string]any {
 		}
 	}
 	return entries
-}
-
-func isMatrixExpression(node yaml.Node) bool {
-	if node.Kind == yaml.AliasNode {
-		node = *node.Alias
-	}
-	return node.Kind == yaml.ScalarNode && strings.HasPrefix(strings.TrimSpace(node.Value), "${{")
 }
 
 func matchesMatrix(row, filter map[string]any) bool {
