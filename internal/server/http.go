@@ -307,12 +307,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	requestCodec, ok := resolver.RequestCodec(contentTypes, hasBody)
 	var cacheableRead bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		// An explicit zero gives caches a different key from requests with
+		// an unknown-length body, which may omit Content-Length entirely.
 		vary = append(vary, headerContentLength)
-		if !hasBody {
-			// The protobuf Content-Type selects the same decoder as the
-			// bodyless fallback and keeps Accept's tie-breaker stable.
-			codecWithBody, _ := resolver.RequestCodec(contentTypes, true)
-			cacheableRead = codecWithBody == adapter.MediaTypeProtobuf
+		if !hasBody && r.Header.Get(headerContentLength) != "" {
+			// Matching decoders also keep the Accept tie-breaker stable.
+			codecWithBody, valid := resolver.RequestCodec(contentTypes, true)
+			cacheableRead = valid && codecWithBody == requestCodec
 		}
 		// Only a response derived from the upstream can inherit its cache
 		// directives. Keep proxy-generated errors out of the cache.

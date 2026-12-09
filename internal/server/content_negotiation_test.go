@@ -65,7 +65,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf without body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			wantType: "application/protobuf", wantCache: "no-store",
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
@@ -74,7 +74,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf with default Accept", contentType: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			wantType: "application/protobuf", wantCache: "no-store",
 		},
 		{
 			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
@@ -173,22 +173,27 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer upstream.Close()
 	s := server.New(baseCfg(upstream.URL))
 	s.SetBundle(b)
 
-	for _, tc := range []struct{ contentType, wantCache string }{
-		{"application/protobuf", ""},
-		{"application/json", "no-store"},
-		{"text/plain", "no-store"},
+	for _, tc := range []struct{ name, contentType, contentLength, wantCache string }{
+		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60"},
+		{"omitted length and stable codec", "application/protobuf", "", "no-store"},
+		{"explicit zero length and different codec", "application/json", "0", "no-store"},
+		{"explicit zero length and unsupported codec", "text/plain", "0", "no-store"},
 	} {
-		t.Run(tc.contentType, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodHead, "/v3/echo", nil)
 			req.Header.Set("X-Api-Contract-Version", "2024-11")
 			req.Header.Set("Content-Type", tc.contentType)
 			req.Header.Set("Accept", "application/protobuf")
+			if tc.contentLength != "" {
+				req.Header.Set("Content-Length", tc.contentLength)
+			}
 			resp := httptest.NewRecorder()
 			s.DataHandler().ServeHTTP(resp, req)
 			if resp.Code != http.StatusNoContent {
@@ -196,6 +201,9 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 			}
 			if got := resp.Header().Get("Cache-Control"); got != tc.wantCache {
 				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
+			}
+			if vary := resp.Header().Values("Vary"); !headerValuesContainToken(vary, "Content-Length") {
+				t.Errorf("Vary = %q, missing Content-Length", vary)
 			}
 		})
 	}
