@@ -3,9 +3,11 @@ package release_test
 import (
 	"debug/elf"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -19,7 +21,7 @@ const workflowsDir = "../../.github/workflows"
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		RunsOn   yaml.Node `yaml:"runs-on"`
+		RunsOn   any `yaml:"runs-on"`
 		Needs    yaml.Node
 		If       string
 		Strategy struct{ Matrix yaml.Node }
@@ -50,36 +52,205 @@ func TestWorkflowsUseLinuxRunners(t *testing.T) {
 		if file.IsDir() || (ext != ".yml" && ext != ".yaml") {
 			continue
 		}
-		for name, job := range readWorkflow(t, file.Name()).Jobs {
-			if hasNonLinuxLabel(&job.RunsOn) || hasNonLinuxLabel(&job.Strategy.Matrix) {
-				t.Errorf("%s: job %s uses a macOS or Windows runner", file.Name(), name)
-			}
+		for _, name := range nonLinuxRunnerJobs(t, readWorkflow(t, file.Name())) {
+			t.Errorf("%s: job %s uses a macOS or Windows runner", file.Name(), name)
 		}
 	}
 }
 
-var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
+func TestWorkflowRunnerLabels(t *testing.T) {
+	var workflow releaseWorkflow
+	err := yaml.Unmarshal([]byte(`
+jobs:
+  linux-with-macos-target:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [linux, macos]
+  linux-matrix-with-macos-target:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: macos
+  hosted-macos:
+    runs-on: macos-latest
+  hosted-macos-from-include:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            target: linux
+  hosted-macos-from-labels:
+    runs-on:
+      group: build-runners
+      labels: ${{ matrix.build.runner }}
+    strategy:
+      matrix:
+        build:
+          - runner: macos-latest
+  windows-from-matrix-label-list:
+    runs-on: [self-hosted, '${{ matrix.os }}']
+    strategy:
+      matrix:
+        os: [linux, windows]
+  excluded-macos:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        target: [a, b]
+        exclude:
+          - os: macos-latest
+  restored-macos:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        target: [a, b]
+        exclude:
+          - os: macos-latest
+        include:
+          - os: macos-latest
+            target: a
+  overwritten-macos:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        target: [a, b]
+        include:
+          - runner: macos-latest
+          - runner: ubuntu-latest
+`), &workflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := nonLinuxRunnerJobs(t, workflow)
+	slices.Sort(got)
+	want := []string{
+		"hosted-macos",
+		"hosted-macos-from-include",
+		"hosted-macos-from-labels",
+		"restored-macos",
+		"windows-from-matrix-label-list",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("jobs with macOS or Windows runners = %v, want %v", got, want)
+	}
+}
 
-func hasNonLinuxLabel(node *yaml.Node) bool {
-	switch node.Kind {
-	case yaml.ScalarNode:
-		return nonLinuxLabel.MatchString(node.Value)
-	case yaml.MappingNode:
-		for i := 1; i < len(node.Content); i += 2 {
-			if hasNonLinuxLabel(node.Content[i]) {
-				return true
-			}
-		}
-	case yaml.AliasNode:
-		return hasNonLinuxLabel(node.Alias)
-	default:
-		for _, child := range node.Content {
-			if hasNonLinuxLabel(child) {
-				return true
+func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
+	t.Helper()
+	var jobs []string
+	for name, job := range workflow.Jobs {
+		for _, row := range matrixRows(t, job.Strategy.Matrix) {
+			if hasNonLinuxRunner(job.RunsOn, row) {
+				jobs = append(jobs, name)
+				break
 			}
 		}
 	}
+	return jobs
+}
+
+var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
+
+// Resolve direct matrix references declared in the workflow YAML.
+var matrixRunnerRef = regexp.MustCompile(`^\$\{\{\s*matrix\.([\w-]+(?:\.[\w-]+)*)\s*\}\}$`)
+
+func hasNonLinuxRunner(runsOn any, row map[string]any) bool {
+	switch labels := runsOn.(type) {
+	case string:
+		if ref := matrixRunnerRef.FindStringSubmatch(labels); ref != nil {
+			var value any = row
+			for key := range strings.SplitSeq(ref[1], ".") {
+				fields, _ := value.(map[string]any)
+				value = fields[key]
+			}
+			return hasNonLinuxRunner(value, nil)
+		}
+		return nonLinuxLabel.MatchString(labels)
+	case []any:
+		return slices.ContainsFunc(labels, func(label any) bool { return hasNonLinuxRunner(label, row) })
+	case map[string]any:
+		return hasNonLinuxRunner(labels["labels"], row)
+	}
 	return false
+}
+
+func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
+	t.Helper()
+	if node.Kind == yaml.AliasNode {
+		node = *node.Alias
+	}
+	if node.Kind == yaml.ScalarNode && strings.HasPrefix(node.Value, "${{") {
+		// Check literal runner labels when the matrix is supplied at runtime.
+		return []map[string]any{nil}
+	}
+	var matrix struct {
+		Axes    map[string][]any `yaml:",inline"`
+		Include []map[string]any
+		Exclude []map[string]any
+	}
+	if err := node.Decode(&matrix); err != nil {
+		t.Fatal(err)
+	}
+	if len(matrix.Axes) == 0 && len(matrix.Include) > 0 {
+		return matrix.Include
+	}
+
+	rows := []map[string]any{{}}
+	for axis, values := range matrix.Axes {
+		var expanded []map[string]any
+		for _, row := range rows {
+			for _, value := range values {
+				next := maps.Clone(row)
+				next[axis] = value
+				expanded = append(expanded, next)
+			}
+		}
+		rows = expanded
+	}
+	for _, entry := range matrix.Exclude {
+		rows = slices.DeleteFunc(rows, func(row map[string]any) bool { return matchesMatrix(row, entry) })
+	}
+
+	// Includes are matched against the original axes and applied in order.
+	// Rows added by an include are standalone jobs.
+	resolved := make([]map[string]any, len(rows))
+	for i, row := range rows {
+		resolved[i] = maps.Clone(row)
+	}
+	for _, entry := range matrix.Include {
+		constraints := make(map[string]any)
+		for key, value := range entry {
+			if _, ok := matrix.Axes[key]; ok {
+				constraints[key] = value
+			}
+		}
+		matched := false
+		for i, row := range rows {
+			if matchesMatrix(row, constraints) {
+				maps.Copy(resolved[i], entry)
+				matched = true
+			}
+		}
+		if !matched {
+			resolved = append(resolved, entry)
+		}
+	}
+	return resolved
+}
+
+func matchesMatrix(row, filter map[string]any) bool {
+	for key, value := range filter {
+		if axis, ok := row[key]; !ok || !reflect.DeepEqual(axis, value) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestReleasePublishesOnLinux(t *testing.T) {
