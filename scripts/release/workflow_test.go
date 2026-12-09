@@ -92,6 +92,12 @@ jobs:
       matrix:
         runner: [ubuntu-latest]
         target: ${{ fromJSON(inputs.targets) }}
+  linux-matrix-with-runtime-exclusions:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest]
+        exclude: ${{ fromJSON(inputs.exclusions) }}
   hosted-macos:
     runs-on: macos-latest
   hosted-macos-with-runtime-targets:
@@ -105,6 +111,12 @@ jobs:
       matrix:
         runner: [ubuntu-latest, macos-latest]
         target: ${{ fromJSON(inputs.targets) }}
+  hosted-macos-from-matrix-with-runtime-exclusions:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
+        exclude: ${{ fromJSON(inputs.exclusions) }}
   hosted-macos-from-include:
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -162,6 +174,7 @@ jobs:
 		"hosted-macos",
 		"hosted-macos-from-include",
 		"hosted-macos-from-labels",
+		"hosted-macos-from-matrix-with-runtime-exclusions",
 		"hosted-macos-from-matrix-with-runtime-targets",
 		"hosted-macos-with-runtime-targets",
 		"restored-macos",
@@ -230,10 +243,17 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	var matrix struct {
 		Axes    map[string]yaml.Node `yaml:",inline"`
 		Include []map[string]any
-		Exclude []map[string]any
+		Exclude yaml.Node
 	}
 	if err := node.Decode(&matrix); err != nil {
 		t.Fatal(err)
+	}
+	// A runtime exclusion list can only remove candidate rows.
+	var exclusions []map[string]any
+	if !isMatrixExpression(matrix.Exclude) {
+		if err := matrix.Exclude.Decode(&exclusions); err != nil {
+			t.Fatalf("matrix exclude: %v", err)
+		}
 	}
 	if len(matrix.Axes) == 0 && len(matrix.Include) > 0 {
 		return matrix.Include
@@ -259,7 +279,7 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 		}
 		rows = expanded
 	}
-	for _, entry := range matrix.Exclude {
+	for _, entry := range exclusions {
 		rows = slices.DeleteFunc(rows, func(row map[string]any) bool { return matchesMatrix(row, entry) })
 	}
 
