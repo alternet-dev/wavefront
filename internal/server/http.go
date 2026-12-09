@@ -307,11 +307,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	requestCodec, ok := resolver.RequestCodec(contentTypes, hasBody)
 	var cacheableRead bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		// HTTP/2 and HTTP/3 can carry a body without a Content-Length field.
-		// Vary on the explicit zero so a cache can distinguish bodyless
-		// requests from requests that might carry a body.
 		vary = append(vary, headerContentLength)
-		if !hasBody && r.Header.Get(headerContentLength) == "0" {
+		if !hasBody {
 			// The protobuf Content-Type selects the same decoder as the
 			// bodyless fallback and keeps Accept's tie-breaker stable.
 			codecWithBody, _ := resolver.RequestCodec(contentTypes, true)

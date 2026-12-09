@@ -65,7 +65,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf without body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60",
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
@@ -74,7 +74,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf with default Accept", contentType: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60",
 		},
 		{
 			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
@@ -109,7 +109,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
 			vary := resp.Header.Values("Vary")
-			for _, header := range []string{"Origin", "Accept", "Content-Type", cfg.ContractVersionHeader, cfg.ProfileHeader, cfg.TenantHeader, cfg.CohortHeader} {
+			for _, header := range []string{"Origin", "Accept", "Content-Type", "Content-Length", cfg.ContractVersionHeader, cfg.ProfileHeader, cfg.TenantHeader, cfg.CohortHeader} {
 				if !headerValuesContainToken(vary, header) {
 					t.Errorf("Vary = %q, missing %s", vary, header)
 				}
@@ -188,7 +188,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 			req := httptest.NewRequest(http.MethodHead, "/v3/echo", nil)
 			req.Header.Set("X-Api-Contract-Version", "2024-11")
 			req.Header.Set("Content-Type", tc.contentType)
-			req.Header.Set("Content-Length", "0")
+			req.Header.Set("Accept", "application/protobuf")
 			resp := httptest.NewRecorder()
 			s.DataHandler().ServeHTTP(resp, req)
 			if resp.Code != http.StatusNoContent {
