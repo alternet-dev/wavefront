@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +195,26 @@ jobs:
         include:
           - runner: macos-latest
           - runner: ubuntu-latest
+  partially-overwritten-macos:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        channel: [stable, preview]
+        include:
+          - runner: macos-latest
+          - channel: stable
+            runner: ubuntu-latest
+  windows-excluded-by-channel:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, windows-latest]
+        channel: [stable, preview]
+        exclude:
+          - runner: windows-latest
+            channel: stable
+          - runner: windows-latest
+            channel: preview
 `
 	const file = "runners.yml"
 	got := checkWorkflowRunners(file, []byte(data))
@@ -205,6 +226,7 @@ jobs:
 		"hosted-macos-from-matrix-with-runtime-includes",
 		"hosted-macos-from-matrix-with-runtime-targets",
 		"hosted-macos-with-runtime-targets",
+		"partially-overwritten-macos",
 		"restored-macos",
 		"windows-from-matrix-label-list",
 	}
@@ -299,6 +321,11 @@ jobs:
         target: ${{ fromJSON(inputs.targets) }}
         include: ['${{ fromJSON(inputs.entry) }}']
         exclude: ['${{ fromJSON(inputs.entry) }}']
+  runtime-object:
+    runs-on: ${{ matrix.build.runner }}
+    strategy:
+      matrix:
+        build: ['${{ inputs.build }}', {runner: macos-latest}]
   matrix-group:
     runs-on:
       group: ${{ matrix.group }}
@@ -320,7 +347,7 @@ jobs:
     uses: ./.github/workflows/reusable.yml
 `
 	got := checkWorkflowRunners(file, []byte(data))
-	assertRunnerCheck(t, got, file, []string{"runtime-entries"}, "")
+	assertRunnerCheck(t, got, file, []string{"runtime-entries", "runtime-object"}, "")
 }
 
 func assertRunnerCheck(t *testing.T, got runnerCheckResult, file string, wantJobs []string, wantField string) {
@@ -484,7 +511,7 @@ type runnerCheckResult struct {
 
 type jobRunnerCheck struct {
 	report   func(field, detail string)
-	rows     func() []map[string]any
+	matrix   func() runnerMatrix
 	nonLinux bool
 }
 
@@ -521,8 +548,8 @@ func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 			check.report("runs-on", err.Error())
 			continue
 		}
-		check.rows = sync.OnceValue(func() []map[string]any {
-			return check.matrixRows(job.Strategy)
+		check.matrix = sync.OnceValue(func() runnerMatrix {
+			return check.readMatrix(job.Strategy)
 		})
 		check.runnerValue(value, runsOnValue, "runs-on", true)
 		if check.nonLinux {
@@ -547,45 +574,54 @@ func (check *jobRunnerCheck) wrongType(field, expected string, value any) {
 
 var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
 
-var matrixRunnerProperty = regexp.MustCompile(`^(?:\.([\w-]+)|\[\s*'((?:[^']|'')*)'\s*\])`)
+var matrixRunnerProperty = regexp.MustCompile(`^(?:\.([\w-]+)|\[\s*(?:'((?:[^']|'')*)'|(-?[0-9]+))\s*\])`)
 
-// Resolve direct matrix references with dot properties or quoted indexes.
-func matrixRunnerPath(label string) []string {
-	expr, ok := strings.CutPrefix(label, "${{")
+type matrixAccess struct {
+	key       string
+	subscript bool
+}
+
+// Resolve direct matrix references with dot properties and bracket indexes.
+func matrixRunnerPath(label string) []matrixAccess {
+	expr, ok := strings.CutPrefix(strings.TrimSpace(label), "${{")
 	if !ok || !strings.HasSuffix(expr, "}}") {
 		return nil
 	}
-	path, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimSuffix(expr, "}}")), "matrix")
-	if !ok {
+	expr = strings.TrimSpace(strings.TrimSuffix(expr, "}}"))
+	if len(expr) < len("matrix") || !strings.EqualFold(expr[:len("matrix")], "matrix") {
 		return nil
 	}
-	var keys []string
-	path = strings.TrimSpace(path)
+	var accesses []matrixAccess
+	path := strings.TrimSpace(expr[len("matrix"):])
 	for path != "" {
 		property := matrixRunnerProperty.FindStringSubmatch(path)
 		if property == nil {
 			return nil
 		}
-		key := property[1]
-		if key == "" {
-			key = strings.ReplaceAll(property[2], "''", "'")
+		access := matrixAccess{key: property[1], subscript: property[1] == ""}
+		if access.subscript {
+			access.key = strings.ReplaceAll(property[2], "''", "'") + property[3]
 		}
-		keys = append(keys, key)
+		accesses = append(accesses, access)
 		path = strings.TrimSpace(path[len(property[0]):])
 	}
-	return keys
+	return accesses
 }
 
 func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition, field string, resolveMatrix bool) {
 	switch value := value.(type) {
 	case string:
-		if path := matrixRunnerPath(value); resolveMatrix && path != nil {
-			for _, row := range check.rows() {
-				if resolved, ok := matrixRunnerValue(row, path); ok {
-					check.runnerValue(resolved, position, field, false)
-				}
+		if resolveMatrix {
+			if path := matrixRunnerPath(value); len(path) > 0 {
+				check.matrix().eachValue(path[0].key, func(root any) {
+					if resolved, ok := check.matrixRunnerValue(root, path[1:], field); ok {
+						check.runnerValue(resolved, position, field, false)
+					}
+				})
+				return
 			}
-		} else if position != runnerGroupValue && nonLinuxLabel.MatchString(value) {
+		}
+		if position != runnerGroupValue && nonLinuxLabel.MatchString(value) {
 			check.nonLinux = true
 		}
 		return
@@ -598,11 +634,16 @@ func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition
 		}
 	case map[string]any:
 		if position == runsOnValue {
-			if group, ok := value["group"]; ok {
+			group, hasGroup := value["group"]
+			labels, hasLabels := value["labels"]
+			if hasGroup {
 				check.runnerValue(group, runnerGroupValue, field+".group", resolveMatrix)
 			}
-			if labels, ok := value["labels"]; ok {
+			if hasLabels {
 				check.runnerValue(labels, runnerLabelsValue, field+".labels", resolveMatrix)
+			}
+			if !hasGroup && !hasLabels {
+				check.report(field, "expected a runner mapping with group or labels")
 			}
 			return
 		}
@@ -610,106 +651,192 @@ func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition
 	check.wrongType(field, string(position), value)
 }
 
-func matrixRunnerValue(row map[string]any, path []string) (any, bool) {
-	var value any = row
-	for _, key := range path {
-		fields, _ := value.(map[string]any)
-		var ok bool
-		value, ok = fields[key]
-		if !ok {
+func (check *jobRunnerCheck) matrixRunnerValue(value any, path []matrixAccess, field string) (any, bool) {
+	for _, access := range path {
+		if isExpression(value) {
+			return nil, false
+		}
+		switch collection := value.(type) {
+		case map[string]any:
+			var ok bool
+			value, ok = matrixProperty(collection, access.key)
+			if !ok {
+				return nil, false
+			}
+		case []any:
+			if !access.subscript {
+				check.wrongType(field, "a mapping to resolve property "+access.key, value)
+				return nil, false
+			}
+			index, err := strconv.Atoi(access.key)
+			if err != nil || index < 0 || index >= len(collection) {
+				return nil, false
+			}
+			value = collection[index]
+		default:
+			check.wrongType(field, "a matrix mapping or list to resolve "+access.key, value)
 			return nil, false
 		}
 	}
 	return value, true
 }
 
-func (check *jobRunnerCheck) matrixRows(strategyNode yaml.Node) []map[string]any {
+func matrixProperty(fields map[string]any, key string) (any, bool) {
+	if value, ok := fields[key]; ok {
+		return value, true
+	}
+	for name, value := range fields {
+		if strings.EqualFold(name, key) {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
+type matrixInclude struct {
+	values      map[string]any
+	constraints map[string]any
+}
+
+type runnerMatrix struct {
+	axes     map[string][]any
+	includes []matrixInclude
+	excludes []map[string]any
+}
+
+func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
+	var result runnerMatrix
 	if strategyNode.Kind == 0 {
-		return nil
+		return result
 	}
 	var strategyValue any
 	if err := strategyNode.Decode(&strategyValue); err != nil {
 		check.report("strategy", err.Error())
-		return nil
+		return result
 	}
 	strategy, ok := strategyValue.(map[string]any)
 	if !ok {
 		if !isExpression(strategyValue) {
 			check.wrongType("strategy", "a mapping", strategyValue)
 		}
-		return nil
+		return result
 	}
 	value, ok := strategy["matrix"]
 	if !ok || isExpression(value) {
 		// A runtime matrix has no values to resolve from the workflow YAML.
-		return nil
+		return result
 	}
 	matrix, ok := value.(map[string]any)
 	if !ok {
 		check.wrongType("strategy.matrix", "a mapping", value)
-		return nil
+		return result
 	}
-	includes := check.matrixEntries(matrix, "include")
-	excludes := check.matrixEntries(matrix, "exclude")
-	delete(matrix, "include")
-	delete(matrix, "exclude")
-	if len(matrix) == 0 && len(includes) > 0 {
-		return includes
-	}
-
-	rows := []map[string]any{{}}
-	for axis, value := range matrix {
-		values, ok := value.([]any)
-		if !ok {
-			if !isExpression(value) {
-				check.wrongType("strategy.matrix."+axis, "a list", value)
-			}
-			// Keep the axis declared for include matching. Only lists supply static values.
+	result.axes = make(map[string][]any)
+	for _, axis := range slices.Sorted(maps.Keys(matrix)) {
+		key := strings.ToLower(axis)
+		if key == "include" || key == "exclude" {
 			continue
 		}
-		var expanded []map[string]any
-		for _, row := range rows {
-			for _, value := range values {
-				next := maps.Clone(row)
-				next[axis] = value
-				expanded = append(expanded, next)
-			}
+		value := matrix[axis]
+		values, ok := value.([]any)
+		if !ok && !isExpression(value) {
+			check.wrongType("strategy.matrix."+axis, "a list", value)
 		}
-		rows = expanded
+		// A runtime axis is declared but supplies no static values.
+		result.axes[key] = values
 	}
-	for _, entry := range excludes {
-		rows = slices.DeleteFunc(rows, func(row map[string]any) bool { return matchesMatrix(row, entry) })
-	}
-
-	// Includes are matched against the original axes and applied in order.
-	// Rows added by an include are standalone jobs.
-	resolved := make([]map[string]any, len(rows))
-	for i, row := range rows {
-		resolved[i] = maps.Clone(row)
-	}
-	for _, entry := range includes {
+	result.excludes = check.matrixEntries(matrix, "exclude")
+	for _, entry := range check.matrixEntries(matrix, "include") {
 		constraints := make(map[string]any)
 		for key, value := range entry {
-			if _, ok := matrix[key]; ok {
+			if _, ok := result.axes[key]; ok {
 				constraints[key] = value
 			}
 		}
-		matched := false
-		for i, row := range rows {
-			if matchesMatrix(row, constraints) {
-				maps.Copy(resolved[i], entry)
-				matched = true
+		result.includes = append(result.includes, matrixInclude{entry, constraints})
+	}
+	return result
+}
+
+func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
+	key := strings.ToLower(property)
+	var includes []matrixInclude
+	relevant := map[string]bool{key: true}
+	for _, include := range matrix.includes {
+		if _, ok := include.values[key]; ok {
+			includes = append(includes, include)
+			for axis := range include.constraints {
+				relevant[axis] = true
 			}
 		}
-		if !matched {
-			resolved = append(resolved, entry)
+	}
+	if matrix.axes[key] == nil && len(includes) == 0 {
+		return
+	}
+	for _, exclude := range matrix.excludes {
+		for axis := range exclude {
+			relevant[axis] = true
 		}
 	}
-	return resolved
+
+	// Keep just the axes that can change the runner or match a rule. Walk
+	// them with a single row and prune excluded branches as soon as they match.
+	var axes []string
+	hasOriginalRows := len(matrix.axes) > 0
+	for axis, values := range matrix.axes {
+		if values == nil {
+			continue
+		}
+		if len(values) == 0 {
+			hasOriginalRows = false
+		}
+		if relevant[axis] {
+			axes = append(axes, axis)
+		}
+	}
+	slices.Sort(axes)
+	matched := make([]bool, len(includes))
+	row := make(map[string]any, len(axes))
+	var visit func(int)
+	visit = func(depth int) {
+		for _, exclude := range matrix.excludes {
+			if matchesMatrix(row, exclude) {
+				return
+			}
+		}
+		if depth < len(axes) {
+			axis := axes[depth]
+			for _, value := range matrix.axes[axis] {
+				row[axis] = value
+				visit(depth + 1)
+			}
+			delete(row, axis)
+			return
+		}
+		value, found := row[key]
+		for i, include := range includes {
+			if matchesMatrix(row, include.constraints) {
+				matched[i] = true
+				value, found = include.values[key], true
+			}
+		}
+		if found {
+			yield(value)
+		}
+	}
+	if hasOriginalRows {
+		visit(0)
+	}
+	// An include that did not match an original row is a standalone job.
+	for i, include := range includes {
+		if !matched[i] {
+			yield(include.values[key])
+		}
+	}
 }
 
 func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []map[string]any {
-	value, ok := matrix[key]
+	value, ok := matrixProperty(matrix, key)
 	if !ok || isExpression(value) {
 		return nil
 	}
@@ -722,7 +849,11 @@ func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []
 	var entries []map[string]any
 	for i, item := range list {
 		if entry, ok := item.(map[string]any); ok {
-			entries = append(entries, entry)
+			fields := make(map[string]any, len(entry))
+			for name, value := range entry {
+				fields[strings.ToLower(name)] = value
+			}
+			entries = append(entries, fields)
 		} else if !isExpression(item) {
 			check.wrongType(fmt.Sprintf("%s[%d]", field, i), "a mapping", item)
 		}
@@ -756,12 +887,23 @@ func TestReleasePublishesOnLinux(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		original := string(data)
-		modified := strings.Replace(original, "runs-on: ${{ matrix.runner }}", "runs-on: 42", 1)
-		if modified == original {
-			t.Fatal("expected to replace a runner value in the release workflow")
+		var fixture struct {
+			Jobs   map[string]map[string]yaml.Node
+			Fields map[string]yaml.Node `yaml:",inline"`
 		}
-		checkReleasePublishesOnLinux(t, decodeReleaseWorkflow(t, []byte(modified)))
+		if err := yaml.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		job := fixture.Jobs["build-binaries"]
+		if _, ok := job["runs-on"]; !ok {
+			t.Fatal("expected build-binaries to declare runs-on")
+		}
+		job["runs-on"] = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "42"}
+		modified, err := yaml.Marshal(fixture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkReleasePublishesOnLinux(t, decodeReleaseWorkflow(t, modified))
 	})
 }
 
