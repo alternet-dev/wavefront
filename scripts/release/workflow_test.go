@@ -67,6 +67,18 @@ jobs:
     strategy:
       matrix:
         target: [linux, macos]
+  linux-with-runtime-targets:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+  linux-with-runtime-targets-and-runner-group:
+    runs-on:
+      group: build-runners
+      labels: [self-hosted, linux]
+    strategy:
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
   linux-matrix-with-macos-target:
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -76,6 +88,11 @@ jobs:
             target: macos
   hosted-macos:
     runs-on: macos-latest
+  hosted-macos-with-runtime-targets:
+    runs-on: [macos-latest]
+    strategy:
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
   hosted-macos-from-include:
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -133,6 +150,7 @@ jobs:
 		"hosted-macos",
 		"hosted-macos-from-include",
 		"hosted-macos-from-labels",
+		"hosted-macos-with-runtime-targets",
 		"restored-macos",
 		"windows-from-matrix-label-list",
 	}
@@ -145,11 +163,8 @@ func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
 	t.Helper()
 	var jobs []string
 	for name, job := range workflow.Jobs {
-		for _, row := range matrixRows(t, job.Strategy.Matrix) {
-			if hasNonLinuxRunner(job.RunsOn, row) {
-				jobs = append(jobs, name)
-				break
-			}
+		if hasNonLinuxRunner(t, job.RunsOn, job.Strategy.Matrix) {
+			jobs = append(jobs, name)
 		}
 	}
 	return jobs
@@ -160,22 +175,35 @@ var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
 // Resolve direct matrix references declared in the workflow YAML.
 var matrixRunnerRef = regexp.MustCompile(`^\$\{\{\s*matrix\.([\w-]+(?:\.[\w-]+)*)\s*\}\}$`)
 
-func hasNonLinuxRunner(runsOn any, row map[string]any) bool {
-	switch labels := runsOn.(type) {
-	case string:
-		if ref := matrixRunnerRef.FindStringSubmatch(labels); ref != nil {
+func hasNonLinuxRunner(t *testing.T, runsOn any, matrix yaml.Node) bool {
+	t.Helper()
+	return runnerLabelsMatch(runsOn, func(label string) bool {
+		ref := matrixRunnerRef.FindStringSubmatch(label)
+		if ref == nil {
+			return nonLinuxLabel.MatchString(label)
+		}
+		for _, row := range matrixRows(t, matrix) {
 			var value any = row
 			for key := range strings.SplitSeq(ref[1], ".") {
 				fields, _ := value.(map[string]any)
 				value = fields[key]
 			}
-			return hasNonLinuxRunner(value, nil)
+			if runnerLabelsMatch(value, nonLinuxLabel.MatchString) {
+				return true
+			}
 		}
-		return nonLinuxLabel.MatchString(labels)
+		return false
+	})
+}
+
+func runnerLabelsMatch(runsOn any, match func(string) bool) bool {
+	switch labels := runsOn.(type) {
+	case string:
+		return match(labels)
 	case []any:
-		return slices.ContainsFunc(labels, func(label any) bool { return hasNonLinuxRunner(label, row) })
+		return slices.ContainsFunc(labels, func(label any) bool { return runnerLabelsMatch(label, match) })
 	case map[string]any:
-		return hasNonLinuxRunner(labels["labels"], row)
+		return runnerLabelsMatch(labels["labels"], match)
 	}
 	return false
 }
@@ -186,8 +214,8 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 		node = *node.Alias
 	}
 	if node.Kind == yaml.ScalarNode && strings.HasPrefix(node.Value, "${{") {
-		// Check literal runner labels when the matrix is supplied at runtime.
-		return []map[string]any{nil}
+		// A runtime matrix has no values to resolve from the workflow YAML.
+		return nil
 	}
 	var matrix struct {
 		Axes    map[string][]any `yaml:",inline"`
