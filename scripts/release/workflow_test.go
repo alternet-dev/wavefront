@@ -22,7 +22,7 @@ const workflowsDir = "../../.github/workflows"
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		RunsOn   workflowRunner `yaml:"runs-on"`
+		RunsOn   yaml.Node `yaml:"runs-on"`
 		Needs    yaml.Node
 		If       string
 		Strategy struct{ Matrix yaml.Node }
@@ -238,7 +238,7 @@ jobs:
 	}
 }
 
-func TestWorkflowRunnerLabelTypes(t *testing.T) {
+func TestWorkflowReadDefersRunnerLabelValidation(t *testing.T) {
 	for _, runsOn := range []string{
 		"42",
 		"[self-hosted, true]",
@@ -247,7 +247,12 @@ func TestWorkflowRunnerLabelTypes(t *testing.T) {
 		t.Run(runsOn, func(t *testing.T) {
 			var workflow releaseWorkflow
 			data := "jobs:\n  build:\n    runs-on: " + runsOn + "\n"
-			if err := yaml.Unmarshal([]byte(data), &workflow); err == nil {
+			if err := yaml.Unmarshal([]byte(data), &workflow); err != nil {
+				t.Fatalf("reading workflow with runs-on %s: %v", runsOn, err)
+			}
+			runsOnNode := workflow.Jobs["build"].RunsOn
+			var runner workflowRunner
+			if err := runsOnNode.Decode(&runner); err == nil {
 				t.Errorf("accepted invalid runs-on: %s", runsOn)
 			}
 		})
@@ -258,7 +263,11 @@ func nonLinuxRunnerJobs(t *testing.T, workflow releaseWorkflow) []string {
 	t.Helper()
 	var jobs []string
 	for name, job := range workflow.Jobs {
-		if hasNonLinuxRunner(t, job.RunsOn.Labels, job.Strategy.Matrix) {
+		var runner workflowRunner
+		if err := job.RunsOn.Decode(&runner); err != nil {
+			t.Fatalf("job %s runs-on: %v", name, err)
+		}
+		if hasNonLinuxRunner(t, runner.Labels, job.Strategy.Matrix) {
 			jobs = append(jobs, name)
 		}
 	}
