@@ -118,9 +118,7 @@ func TestClientCodegenExamples(t *testing.T) {
 				if err := os.CopyFS(filepath.Join(dir, "bundle"), os.DirFS(filepath.Join(fixture, "bundle"))); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(tc.outDir)), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				runCommand(t, dir, exec.Command("mkdir", strings.Fields(setup)[1:]...))
 				runCommand(t, dir, exec.Command("protoc", strings.Fields(generate)[1:]...))
 				outputPath := filepath.Join(dir, filepath.FromSlash(tc.generatedFile))
 				generated, err := os.Stat(outputPath)
@@ -306,20 +304,9 @@ prost = "0.14"
 	source = regexp.MustCompile(`(?m)^[ \t]*use\s+reqwest\s*::[^;]+;`).ReplaceAllString(source, "")
 	const messageTypes = "pub fn message_types(_: CreateItemRequest, _: CreateItemResponse) {}\n"
 	writeFile(t, filepath.Join(dir, "Cargo.toml"), []byte(manifest))
+	writeFile(t, filepath.Join(dir, "Cargo.lock"), readFile(t, "testdata/client-prost.lock"))
 	writeFile(t, filepath.Join(dir, "src", "lib.rs"), []byte(source+"\n"+messageTypes))
-	cmd := exec.Command("cargo", "check", "--offline")
-	cmd.Dir = dir
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		return
-	}
-	if bytes.HasPrefix(output, []byte("error: no matching package named ")) ||
-		bytes.HasPrefix(output, []byte("error: failed to select a version for the requirement ")) ||
-		bytes.Contains(output, []byte("attempting to make an HTTP request, but --offline was specified")) {
-		runCommand(t, dir, exec.Command("cargo", "check"))
-		return
-	}
-	t.Fatalf("cargo check --offline: %v\n%s", err, output)
+	runCommand(t, dir, exec.Command("cargo", "check", "--locked"))
 }
 
 func runCommand(t *testing.T, dir string, cmd *exec.Cmd) []byte {
