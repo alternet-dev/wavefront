@@ -86,12 +86,24 @@ jobs:
         include:
           - runner: ubuntu-latest
             target: macos
+  linux-matrix-with-runtime-targets:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest]
+        target: ${{ fromJSON(inputs.targets) }}
   hosted-macos:
     runs-on: macos-latest
   hosted-macos-with-runtime-targets:
     runs-on: [macos-latest]
     strategy:
       matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+  hosted-macos-from-matrix-with-runtime-targets:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, macos-latest]
         target: ${{ fromJSON(inputs.targets) }}
   hosted-macos-from-include:
     runs-on: ${{ matrix.runner }}
@@ -150,6 +162,7 @@ jobs:
 		"hosted-macos",
 		"hosted-macos-from-include",
 		"hosted-macos-from-labels",
+		"hosted-macos-from-matrix-with-runtime-targets",
 		"hosted-macos-with-runtime-targets",
 		"restored-macos",
 		"windows-from-matrix-label-list",
@@ -210,15 +223,12 @@ func runnerLabelsMatch(runsOn any, match func(string) bool) bool {
 
 func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	t.Helper()
-	if node.Kind == yaml.AliasNode {
-		node = *node.Alias
-	}
-	if node.Kind == yaml.ScalarNode && strings.HasPrefix(node.Value, "${{") {
+	if isMatrixExpression(node) {
 		// A runtime matrix has no values to resolve from the workflow YAML.
 		return nil
 	}
 	var matrix struct {
-		Axes    map[string][]any `yaml:",inline"`
+		Axes    map[string]yaml.Node `yaml:",inline"`
 		Include []map[string]any
 		Exclude []map[string]any
 	}
@@ -230,7 +240,15 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 	}
 
 	rows := []map[string]any{{}}
-	for axis, values := range matrix.Axes {
+	for axis, node := range matrix.Axes {
+		if isMatrixExpression(node) {
+			// Keep the axis declared for include matching, but expand only known values.
+			continue
+		}
+		var values []any
+		if err := node.Decode(&values); err != nil {
+			t.Fatalf("matrix axis %q: %v", axis, err)
+		}
 		var expanded []map[string]any
 		for _, row := range rows {
 			for _, value := range values {
@@ -270,6 +288,13 @@ func matrixRows(t *testing.T, node yaml.Node) []map[string]any {
 		}
 	}
 	return resolved
+}
+
+func isMatrixExpression(node yaml.Node) bool {
+	if node.Kind == yaml.AliasNode {
+		node = *node.Alias
+	}
+	return node.Kind == yaml.ScalarNode && strings.HasPrefix(strings.TrimSpace(node.Value), "${{")
 }
 
 func matchesMatrix(row, filter map[string]any) bool {
