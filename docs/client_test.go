@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,7 +58,7 @@ func TestClientCodegenExamples(t *testing.T) {
 		{
 			lang: "TypeScript", fence: "typescript", generator: "es", outDir: "src/gen",
 			generatedFile: "src/gen/" + stem + "_pb.ts",
-			importPattern: `\bimport\s*\{\s*CreateItemRequestSchema,\s*CreateItemResponseSchema,?\s*\}\s*from\s*"([^"]+)"`,
+			importPattern: `\bimport\s*\{([^{}]+)\}\s*from\s*"(\./[^"]+)"`,
 			importName:    "./gen/" + stem + "_pb",
 			options:       []string{"--es_opt=target=ts,import_extension=none"},
 		},
@@ -75,7 +76,7 @@ func TestClientCodegenExamples(t *testing.T) {
 		{
 			lang: "Rust", fence: "rust", generator: "prost", outDir: "src/generated",
 			generatedFile: rustFile,
-			importPattern: `(?m)^\s*include!\(concat!\(env!\("CARGO_MANIFEST_DIR"\),\s*"([^"]+)"\)\)`,
+			importPattern: `(?m)^mod\s+(\w+)\s*\{\s*include!\(concat!\(env!\("CARGO_MANIFEST_DIR"\),\s*"([^"]+)"\)\);\s*\}`,
 			importName:    "/" + rustFile,
 			options:       []string{"--prost_opt=flat_output_dir"},
 		},
@@ -93,8 +94,16 @@ func TestClientCodegenExamples(t *testing.T) {
 			_, example, _ := strings.Cut(httpGuide, "```"+tc.fence+"\n")
 			example, _, _ = strings.Cut(example, "\n```")
 			match := regexp.MustCompile(tc.importPattern).FindStringSubmatch(example)
-			if len(match) == 0 || match[1] != tc.importName {
+			if len(match) == 0 || match[len(match)-1] != tc.importName {
 				t.Fatalf("HTTP example import %q must name generated file %s (expected %q)", match, tc.generatedFile, tc.importName)
+			}
+			if tc.generator == "es" {
+				bindings := strings.Split(match[1], ",")
+				for _, schema := range []string{"CreateItemRequestSchema", "CreateItemResponseSchema"} {
+					if !slices.ContainsFunc(bindings, func(binding string) bool { return strings.TrimSpace(binding) == schema }) {
+						t.Fatalf("HTTP example must import %s from %s", schema, tc.importName)
+					}
+				}
 			}
 
 			t.Run("generate", func(t *testing.T) {
@@ -119,10 +128,14 @@ func TestClientCodegenExamples(t *testing.T) {
 				}
 
 				switch tc.generator {
+				case "es":
+					t.Run("compile", func(t *testing.T) { buildTypeScriptExample(t, dir, example) })
 				case "go":
 					buildGoExample(t, dir, example)
 				case "python":
 					t.Run("import", func(t *testing.T) { importPythonExample(t, dir, match[1]) })
+				case "prost":
+					t.Run("compile", func(t *testing.T) { buildRustImports(t, dir, match[0], match[1], example) })
 				}
 			})
 		})
@@ -161,7 +174,7 @@ func documentedProtoc(guide, flag string) (command, previous string) {
 			continue
 		}
 		previous := ""
-		for line := range strings.SplitSeq(strings.ReplaceAll(code, "\\\n", " "), "\n") {
+		for line := range strings.SplitSeq(strings.ReplaceAll(code, "\\\n", ""), "\n") {
 			command := strings.Join(strings.Fields(line), " ")
 			if strings.HasPrefix(command, "protoc ") && strings.Contains(command, flag) {
 				return command, previous
@@ -173,10 +186,20 @@ func documentedProtoc(guide, flag string) (command, previous string) {
 }
 
 func TestDocumentedProtocFindsSetup(t *testing.T) {
-	const guide = "```bash\nmkdir -p gen\nprotoc --python_out=./gen \\\n  items.proto\n```"
-	command, setup := documentedProtoc(guide, " --python_out=")
-	checkCommand(t, command, "protoc --python_out=./gen items.proto")
-	checkCommand(t, setup, "mkdir -p gen")
+	for _, tc := range []struct {
+		name, setup, want string
+	}{
+		{"single line", "mkdir -p gen", "mkdir -p gen"},
+		{"indented continuation", "mkdir -p\\\n  gen", "mkdir -p gen"},
+		{"unindented continuation", "mkdir -p\\\ngen", "mkdir -pgen"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guide := "```bash\n" + tc.setup + "\nprotoc --python_out=./gen \\\n  items.proto\n```"
+			command, setup := documentedProtoc(guide, " --python_out=")
+			checkCommand(t, command, "protoc --python_out=./gen items.proto")
+			checkCommand(t, setup, tc.want)
+		})
+	}
 }
 
 func checkCommand(t *testing.T, got, want string) {
@@ -191,6 +214,42 @@ func requireTool(t *testing.T, tool string) {
 	if _, err := exec.LookPath(tool); err != nil {
 		t.Skipf("%s is unavailable", tool)
 	}
+}
+
+func buildTypeScriptExample(t *testing.T, dir, example string) {
+	t.Helper()
+	requireTool(t, "tsc")
+	plugin, err := exec.LookPath("protoc-gen-es")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugin, err = filepath.EvalSymlinks(plugin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Find the installed runtime alongside the npm generator, including hoisted packages.
+	const runtime = "node_modules/@bufbuild/protobuf"
+	var installed string
+	for parent := filepath.Dir(plugin); ; parent = filepath.Dir(parent) {
+		candidate := filepath.Join(parent, filepath.FromSlash(runtime))
+		if _, err := os.Stat(filepath.Join(candidate, "package.json")); err == nil {
+			installed = candidate
+			break
+		}
+		if parent == filepath.Dir(parent) {
+			t.Skip("TypeScript protobuf runtime is unavailable near protoc-gen-es")
+		}
+	}
+	link := filepath.Join(dir, filepath.FromSlash(runtime))
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(installed, link); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "src", "client.ts"), []byte(example))
+	runCommand(t, dir, exec.Command("tsc", "--noEmit", "--target", "ES2022", "--module", "node16", "src/client.ts"))
 }
 
 func buildGoExample(t *testing.T, dir, example string) {
@@ -217,6 +276,34 @@ messages.CreateItemRequest(name="example")
 messages.CreateItemResponse(id="example")
 `
 	runCommand(t, dir, exec.Command("python3", "-c", check, module))
+}
+
+func buildRustImports(t *testing.T, dir, module, moduleName, example string) {
+	t.Helper()
+	requireTool(t, "cargo")
+	const manifest = `[package]
+name = "wavefront-client-example"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+prost = "0.14"
+`
+	// Compile the guide's generated module and imports with the Prost runtime.
+	imports := regexp.MustCompile(`(?m)^[\t ]*use\s+`+regexp.QuoteMeta(moduleName)+`::[^;]+;`).FindAllString(example, -1)
+	const messageTypes = "pub fn message_types(_: CreateItemRequest, _: CreateItemResponse) {}\n"
+	writeFile(t, filepath.Join(dir, "Cargo.toml"), []byte(manifest))
+	writeFile(t, filepath.Join(dir, "src", "lib.rs"), []byte(module+"\n"+strings.Join(imports, "\n")+"\n"+messageTypes))
+	cmd := exec.Command("cargo", "check", "--offline")
+	cmd.Dir = dir
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if bytes.HasPrefix(output, []byte("error: no matching package named ")) ||
+			bytes.Contains(output, []byte("attempting to make an HTTP request, but --offline was specified")) {
+			t.Skipf("Rust dependencies are unavailable offline:\n%s", output)
+		}
+		t.Fatalf("cargo check --offline: %v\n%s", err, output)
+	}
 }
 
 func runCommand(t *testing.T, dir string, cmd *exec.Cmd) []byte {
