@@ -1,6 +1,9 @@
 package adapter
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
 
 var _ Adapter = (*GraphQL)(nil)
 
@@ -242,6 +245,33 @@ func TestGraphQLEncodeErrorRejectsInvalidEnvelope(t *testing.T) {
 			_, _, werr := a.EncodeError(tb{}, 500, in)
 			if werr == nil || werr.Code() != "upstream_error" {
 				t.Fatalf("EncodeError error = %v, want upstream_error", werr)
+			}
+		})
+	}
+}
+
+func TestGraphQLEncodeErrorNonNullDataStatusBoundaries(t *testing.T) {
+	const body = `{"data":{"item":1}}`
+	tests := []struct {
+		status            int
+		wantUpstreamError bool
+	}{
+		{status: 199, wantUpstreamError: true},
+		{status: 200},
+		{status: 299},
+		{status: 300, wantUpstreamError: true},
+	}
+
+	a := NewGraphQL()
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			_, _, werr := a.EncodeError(tb{}, tt.status, []byte(body))
+			if tt.wantUpstreamError {
+				if werr == nil || werr.Code() != "upstream_error" {
+					t.Fatalf("EncodeError error = %v, want upstream_error", werr)
+				}
+			} else if werr != nil {
+				t.Fatalf("EncodeError error = %v, want nil", werr)
 			}
 		})
 	}
