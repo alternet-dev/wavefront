@@ -1238,16 +1238,12 @@ func TestAddAcceptsEmptyObjectSchema(t *testing.T) {
 	}
 }
 
-// addLayer writes a minimal valid layer <bundleDir>/<version>/ by hand —
-// Remove only inspects the directory layout, not the layer contents.
+// addLayer writes a loadable layer for the remove and retire tests.
 func addLayer(t *testing.T, bundleDir, version string) {
 	t.Helper()
-	ld := filepath.Join(bundleDir, version)
-	if err := os.MkdirAll(ld, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", ld, err)
-	}
-	if err := os.WriteFile(filepath.Join(ld, "versions.yaml"), []byte("version: 1\n"), 0o600); err != nil {
-		t.Fatalf("write versions.yaml: %v", err)
+	doc := strings.Replace(sampleOpenAPI, "2026-05-17", version, 1)
+	if err := bundlegen.Add(writeOpenAPI(t, doc), bundleDir, false); err != nil {
+		t.Fatalf("add layer %s: %v", version, err)
 	}
 }
 

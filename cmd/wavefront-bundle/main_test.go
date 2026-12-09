@@ -159,14 +159,7 @@ func TestRunRemoveDeletesTheOldestLayer(t *testing.T) {
 	if code := run([]string{"add", "--openapi", in, "--bundle", bundleDir}, io.Discard); code != 0 {
 		t.Fatalf("add: exit %d", code)
 	}
-	// a second, newer layer so the sample version is no longer the only one
-	newer := filepath.Join(bundleDir, "2027-01")
-	if err := os.MkdirAll(newer, 0o755); err != nil {
-		t.Fatalf("mkdir newer layer: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(newer, "versions.yaml"), []byte("version: 1\n"), 0o600); err != nil {
-		t.Fatalf("write newer versions.yaml: %v", err)
-	}
+	addNewerSampleLayer(t, in, bundleDir)
 	code := run([]string{"remove", "--version", "2026-05-17", "--bundle", bundleDir}, io.Discard)
 	if code != 0 {
 		t.Fatalf("run remove: exit code %d, want 0", code)
@@ -203,20 +196,29 @@ func TestRunRetireScaffoldsAnOverride(t *testing.T) {
 	if code := run([]string{"add", "--openapi", in, "--bundle", bundleDir}, io.Discard); code != 0 {
 		t.Fatalf("add: exit %d", code)
 	}
-	// add a newer layer so the sample is not the current version
-	newer := filepath.Join(bundleDir, "2027-01")
-	if err := os.MkdirAll(newer, 0o755); err != nil {
-		t.Fatalf("mkdir newer: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(newer, "versions.yaml"), []byte("version: 1\n"), 0o600); err != nil {
-		t.Fatalf("write versions.yaml: %v", err)
-	}
+	addNewerSampleLayer(t, in, bundleDir)
 	code := run([]string{"retire", "--version", "2026-05-17", "--bundle", bundleDir}, io.Discard)
 	if code != 0 {
 		t.Fatalf("retire: exit code %d, want 0", code)
 	}
 	if _, err := os.Stat(filepath.Join(bundleDir, "resolution.yaml")); err != nil {
 		t.Fatalf("resolution.yaml not created: %v", err)
+	}
+}
+
+func addNewerSampleLayer(t *testing.T, input, bundleDir string) {
+	t.Helper()
+	raw, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := filepath.Join(t.TempDir(), "openapi.json")
+	doc := strings.Replace(string(raw), "2026-05-17", "2027-01", 1)
+	if err := os.WriteFile(newer, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"add", "--openapi", newer, "--bundle", bundleDir}, io.Discard); code != 0 {
+		t.Fatalf("add newer layer: exit %d", code)
 	}
 }
 
