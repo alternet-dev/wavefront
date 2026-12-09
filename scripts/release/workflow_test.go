@@ -518,31 +518,64 @@ jobs:
 	assertRunnerCheck(t, checkWorkflowRunners(file, []byte(fixture.String())), file, []string{"build"}, "")
 }
 
-func TestWorkflowRunnerLabelsReportMatrixSearchLimit(t *testing.T) {
+func TestWorkflowRunnerLabelsAtMatrixSearchLimit(t *testing.T) {
 	const file = "matrix-search-limit.yml"
-	var fixture strings.Builder
-	fixture.WriteString(`
+	for _, test := range []struct {
+		name, runsOn, runners, matrixTail string
+		wantJobs                          []string
+		wantField                         string
+	}{
+		{
+			name: "literal runner", runsOn: "ubuntu-latest", runners: "[macos-latest, false]",
+			wantJobs: []string{"later"},
+		},
+		{
+			name: "Linux axis", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest]",
+			wantJobs: []string{"later"},
+		},
+		{
+			name: "excluded macOS label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, macos-latest]",
+			matrixTail: "          - {runner: macos-latest}\n",
+			wantJobs:   []string{"build", "later"},
+		},
+		{
+			name: "excluded wrong type", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, false]",
+			matrixTail: "          - {runner: false}\n",
+			wantJobs:   []string{"later"}, wantField: "runs-on",
+		},
+		{
+			name: "included Windows label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest]",
+			matrixTail: "        include: [{runner: windows-latest}]\n",
+			wantJobs:   []string{"build", "later"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var fixture strings.Builder
+			fmt.Fprintf(&fixture, `
 jobs:
   build:
-    runs-on: ${{ matrix.runner }}
+    runs-on: %s
     strategy:
       matrix:
-        runner: [ubuntu-latest]
-`)
-	const pairs = 13
-	for i := range pairs {
-		fmt.Fprintf(&fixture, "        pair%02d-a: [a, b]\n        pair%02d-b: [a, b]\n", i, i)
-	}
-	fixture.WriteString("        exclude:\n")
-	for i := range pairs {
-		fmt.Fprintf(&fixture, "          - {pair%02d-a: a, pair%02d-b: b}\n", i, i)
-		fmt.Fprintf(&fixture, "          - {pair%02d-a: b, pair%02d-b: a}\n", i, i)
-	}
-	fixture.WriteString("  later:\n    runs-on: windows-latest\n")
-	got := checkWorkflowRunners(file, []byte(fixture.String()))
-	assertRunnerCheck(t, got, file, []string{"later"}, "runs-on")
-	if len(got.typeErrors) == 1 && !strings.Contains(got.typeErrors[0].detail, "matrix search limit") {
-		t.Errorf("expected a matrix search limit diagnostic, got %q", got.typeErrors[0].detail)
+        runner: %s
+`, test.runsOn, test.runners)
+			const pairs = 13
+			for i := range pairs {
+				fmt.Fprintf(&fixture, "        pair%02d-a: [a, b]\n        pair%02d-b: [a, b]\n", i, i)
+			}
+			fixture.WriteString("        exclude:\n")
+			for i := range pairs {
+				fmt.Fprintf(&fixture, "          - {pair%02d-a: a, pair%02d-b: b}\n", i, i)
+				fmt.Fprintf(&fixture, "          - {pair%02d-a: b, pair%02d-b: a}\n", i, i)
+			}
+			fixture.WriteString(test.matrixTail)
+			fixture.WriteString("  later:\n    runs-on: windows-latest\n")
+			got := checkWorkflowRunners(file, []byte(fixture.String()))
+			assertRunnerCheck(t, got, file, test.wantJobs, test.wantField)
+			if test.wantField != "" && len(got.typeErrors) == 1 && !strings.Contains(got.typeErrors[0].detail, "got bool") {
+				t.Errorf("expected a Boolean runner type diagnostic, got %q", got.typeErrors[0].detail)
+			}
+		})
 	}
 }
 
@@ -663,14 +696,11 @@ func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition
 	case string:
 		if resolveMatrix {
 			if path := matrixRunnerPath(value); len(path) > 0 {
-				complete := check.matrix().eachValue(path[0].key, &check.matrixVisitsLeft, func(root any) {
+				check.matrix().eachValue(path[0].key, &check.matrixVisitsLeft, func(root any) {
 					if resolved, ok := check.matrixRunnerValue(root, path[1:], field); ok {
 						check.runnerValue(resolved, position, field, false)
 					}
 				})
-				if !complete {
-					check.report(field, fmt.Sprintf("matrix search limit exceeded after %d visits for this job", maxMatrixSearchVisits))
-				}
 				return
 			}
 		}
@@ -811,7 +841,7 @@ func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
 	return result
 }
 
-func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield func(any)) bool {
+func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield func(any)) {
 	key := strings.ToLower(property)
 	var includes []matrixInclude
 	relevant := map[string]bool{key: true}
@@ -824,7 +854,7 @@ func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield fun
 		}
 	}
 	if matrix.axes[key] == nil && len(includes) == 0 {
-		return true
+		return
 	}
 	exclusionCount := make(map[string]int)
 	for _, exclude := range matrix.excludes {
@@ -892,16 +922,19 @@ func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield fun
 		}
 		return true
 	}
-	if hasOriginalRows && !visit(0) {
-		return false
+	complete := !hasOriginalRows || visit(0)
+	// When the search is incomplete, check every declared value for this key.
+	if !complete {
+		for _, value := range matrix.axes[key] {
+			yield(value)
+		}
 	}
 	// An include that did not match an original row is a standalone job.
 	for i, include := range includes {
-		if !matched[i] {
+		if !complete || !matched[i] {
 			yield(include.values[key])
 		}
 	}
-	return true
 }
 
 func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []map[string]any {
