@@ -19,11 +19,14 @@ const workflowsDir = "../../.github/workflows"
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		RunsOn      yaml.Node `yaml:"runs-on"`
-		Needs       yaml.Node
-		If          string
-		Strategy    struct{ Matrix yaml.Node }
-		Steps       []struct{ Name, ID, Run, If, Uses string }
+		RunsOn   yaml.Node `yaml:"runs-on"`
+		Needs    yaml.Node
+		If       string
+		Strategy struct{ Matrix yaml.Node }
+		Steps    []struct {
+			Name, ID, Run, If, Uses string
+			Env                     map[string]string
+		}
 		Concurrency struct {
 			Group, Queue     string
 			CancelInProgress bool `yaml:"cancel-in-progress"`
@@ -167,6 +170,19 @@ func TestTapPublicationIsSerializedAcrossTags(t *testing.T) {
 	}
 }
 
+func TestTapVersionUsesTagName(t *testing.T) {
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
+	for _, step := range tap.Steps {
+		if step.ID == "tap-version" {
+			if got, want := step.Env["TAG"], "${{ github.ref_name }}"; got != want {
+				t.Errorf("tap version check TAG = %q, want %q", got, want)
+			}
+			return
+		}
+	}
+	t.Fatal("expected the workflow to check whether the tag advances the tap")
+}
+
 func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	renderer, err := filepath.Abs("render-homebrew-formula.sh")
@@ -174,9 +190,10 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	const explicitFormula = "  version \"0.10.0\"\n"
-	const legacyFormula = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"
-  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"
-`
+	const prereleaseFormula = "  version \"0.10.0-rc.1\"\n"
+	const legacyMacURL = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"`
+	const legacyLinuxURL = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
+	const legacyFormula = legacyMacURL + "\n" + legacyLinuxURL + "\n"
 	for _, tc := range []struct {
 		name, tag, formula, skipLog, errorLog string
 		failSort                              bool
@@ -190,11 +207,13 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "same stable with formula build metadata", tag: "v0.10.0", formula: "  version \"0.10.0+build.1\"\n", skipLog: "is already at 0.10.0+build.1"},
 		{name: "newer stable with build metadata", tag: "v0.11.0+build.2", formula: explicitFormula},
 		{name: "newer than legacy formula", tag: "v0.11.0", formula: legacyFormula},
+		{name: "newer than commented legacy formula", tag: "v0.11.0", formula: legacyMacURL + " # macOS archive\n" + legacyLinuxURL + " # Linux archive\n"},
 		{name: "older than legacy formula", tag: "v0.9.9", formula: legacyFormula, skipLog: "is already at 0.10.0"},
 		{name: "older than commented explicit version", tag: "v0.11.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
 		{name: "newer than commented explicit version", tag: "v0.13.0", formula: "  version \"0.12.0\" # pinned\n" + legacyFormula},
 		{name: "older than parenthesized explicit version", tag: "v0.11.0", formula: "  version('0.12.0') # pinned\n" + legacyFormula, skipLog: "is already at 0.12.0"},
-		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: "  version \"0.10.0-rc.1\"\n"},
+		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: prereleaseFormula},
+		{name: "older than prerelease formula", tag: "v0.9.9", formula: prereleaseFormula, skipLog: "is already at 0.10.0-rc.1"},
 		{name: "supersedes alphanumeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-01rc\"\n"},
 		{name: "first formula", tag: "v0.10.0"},
 		{name: "malformed explicit version", tag: "v0.11.0", formula: "  version \"unknown\"\n" + legacyFormula, errorLog: "Cannot determine the current version"},
@@ -203,6 +222,7 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "conflicting explicit versions", tag: "v0.13.0", formula: explicitFormula + "  version \"0.12.0\" # pinned\n" + legacyFormula, errorLog: "Cannot determine the current version"},
 		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: "  version \"0.10.0-rc.01\"\n", errorLog: "Cannot determine the current version"},
 		{name: "conflicting legacy URLs", tag: "v0.11.0", formula: legacyFormula + strings.ReplaceAll(legacyFormula, "0.10.0", "0.9.0"), errorLog: "Cannot determine the current version"},
+		{name: "conflicting legacy URLs with inline comment", tag: "v0.11.0", formula: legacyMacURL + "\n" + strings.ReplaceAll(legacyLinuxURL, "0.10.0", "0.12.0") + " # Linux archive\n", errorLog: "Cannot determine the current version"},
 		{name: "comparison error", tag: "v0.9.9", formula: explicitFormula, failSort: true, errorLog: "Cannot compare"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

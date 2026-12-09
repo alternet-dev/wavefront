@@ -257,7 +257,7 @@ jobs:
             current=''
             if [[ -z "$explicit" ]]; then
               # Older formulas without a version declaration use the archive URLs.
-              current="$(sed -nE 's@^[[:space:]]*url "https://github\.com/alternet-dev/wavefront/releases/download/v([^/]+)/[^"]+"[[:space:]]*$@\1@p' "$formula" | sort -u)"
+              current="$(sed -nE 's@^[[:space:]]*url "https://github\.com/alternet-dev/wavefront/releases/download/v([^/]+)/[^"]+"[[:space:]]*(#.*)?$@\1@p' "$formula" | sort -u)"
             else
               # Read one quoted literal, optionally parenthesized or followed by a comment.
               literal="(\"[0-9A-Za-z.+-]+\"|'[0-9A-Za-z.+-]+')"
