@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -64,8 +65,8 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 			body: io.NopCloser(strings.NewReader(`{}`)),
 		},
 		{
-			name: "protobuf without body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			name: "protobuf without body or length", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
+			wantType: "application/protobuf", wantCache: "no-store",
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
@@ -74,7 +75,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf with default Accept", contentType: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "max-age=60",
+			wantType: "application/protobuf", wantCache: "no-store",
 		},
 		{
 			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
@@ -135,18 +136,21 @@ func TestGETCacheControlForFramingAndEncoding(t *testing.T) {
 	defer upstream.Close()
 	s := server.New(baseCfg(upstream.URL))
 	s.SetBundle(b)
+	payload := string(pingBytes(t, b, "ping", 1))
 
 	for _, tc := range []struct {
-		name, path, contentLength, body, wantCache, wantError string
-		wantStatus                                            int
+		name, path, contentType, body, wantCache, wantError string
+		wantStatus                                          int
 	}{
-		{"success", "/v3/echo", "0", "", "max-age=60", "", http.StatusOK},
-		{"encoding failure", "/v3/echo?unencodable", "0", "", "no-store", "upstream_error", http.StatusBadGateway},
-		{"malformed request", "/v3/echo", "1", "\xff", "no-store", "decode_failed", http.StatusBadRequest},
+		{"explicit zero length", "/v3/echo", "application/protobuf", "", "max-age=60", "", http.StatusOK},
+		{"positive length and stable codec", "/v3/echo", "application/protobuf", payload, "max-age=60", "", http.StatusOK},
+		{"positive length and different decoder", "/v3/echo", "application/json", `{}`, "no-store", "", http.StatusOK},
+		{"encoding failure", "/v3/echo?unencodable", "application/protobuf", "", "no-store", "upstream_error", http.StatusBadGateway},
+		{"malformed request", "/v3/echo", "application/protobuf", "\xff", "no-store", "decode_failed", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := "GET " + tc.path + " HTTP/1.1\r\nHost: example.test\r\nContent-Length: " + tc.contentLength + "\r\n" +
-				"Content-Type: application/protobuf\r\nAccept: application/protobuf\r\nX-Api-Contract-Version: 2024-11\r\n\r\n" + tc.body
+			raw := "GET " + tc.path + " HTTP/1.1\r\nHost: example.test\r\nContent-Length: " + strconv.Itoa(len(tc.body)) + "\r\n" +
+				"Content-Type: " + tc.contentType + "\r\nAccept: application/protobuf\r\nX-Api-Contract-Version: 2024-11\r\n\r\n" + tc.body
 			req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
 			if err != nil {
 				t.Fatal(err)
@@ -179,15 +183,20 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 	defer upstream.Close()
 	s := server.New(baseCfg(upstream.URL))
 	s.SetBundle(b)
+	payload := pingBytes(t, b, "ping", 1)
 
-	for _, tc := range []struct{ name, contentType, contentLength, wantCache string }{
-		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60"},
-		{"omitted length and stable codec", "application/protobuf", "", "max-age=60"},
-		{"explicit zero length and different codec", "application/json", "0", "no-store"},
-		{"explicit zero length and unsupported codec", "text/plain", "0", "no-store"},
+	for _, tc := range []struct {
+		name, contentType, contentLength, wantCache string
+		body                                        io.Reader
+	}{
+		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60", nil},
+		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "max-age=60", bytes.NewReader(payload)},
+		{"omitted length and stable codec", "application/protobuf", "", "no-store", nil},
+		{"explicit zero length and different codec", "application/json", "0", "no-store", nil},
+		{"explicit zero length and unsupported codec", "text/plain", "0", "no-store", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodHead, "/v3/echo", nil)
+			req := httptest.NewRequest(http.MethodHead, "/v3/echo", tc.body)
 			req.Header.Set("X-Api-Contract-Version", "2024-11")
 			req.Header.Set("Content-Type", tc.contentType)
 			req.Header.Set("Accept", "application/protobuf")
