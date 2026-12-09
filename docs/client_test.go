@@ -190,6 +190,8 @@ func TestDocumentedProtocFindsSetup(t *testing.T) {
 		name, setup, want string
 	}{
 		{"single line", "mkdir -p gen", "mkdir -p gen"},
+		{"blank line after setup", "mkdir -p gen\n", "mkdir -p gen"},
+		{"comment after setup", "mkdir -p gen\n  # Generate the client", "mkdir -p gen"},
 		{"indented continuation", "mkdir -p\\\n  gen", "mkdir -p gen"},
 		{"unindented continuation", "mkdir -p\\\ngen", "mkdir -pgen"},
 	} {
