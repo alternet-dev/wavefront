@@ -19,11 +19,15 @@ const workflowsDir = "../../.github/workflows"
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		RunsOn   yaml.Node `yaml:"runs-on"`
-		Needs    yaml.Node
-		If       string
-		Strategy struct{ Matrix yaml.Node }
-		Steps    []struct{ Name, Run string }
+		RunsOn      yaml.Node `yaml:"runs-on"`
+		Needs       yaml.Node
+		If          string
+		Strategy    struct{ Matrix yaml.Node }
+		Steps       []struct{ Name, Run, If string }
+		Concurrency struct {
+			Group, Queue     string
+			CancelInProgress bool `yaml:"cancel-in-progress"`
+		}
 	}
 }
 
@@ -153,6 +157,121 @@ func TestTapPublicationRequiresHostedRelease(t *testing.T) {
 		}
 	}
 	t.Fatal("expected the workflow to render a Homebrew formula")
+}
+
+func TestTapPublicationIsSerializedAcrossTags(t *testing.T) {
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
+	if tap.Concurrency.Group != "homebrew-wavefront-bundle" ||
+		tap.Concurrency.Queue != "max" || tap.Concurrency.CancelInProgress {
+		t.Errorf("expected one shared queue for all formula updates, got %+v", tap.Concurrency)
+	}
+}
+
+func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
+	renderer, err := filepath.Abs("render-homebrew-formula.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const explicitFormula = "  version \"0.10.0\"\n"
+	const legacyFormula = `  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-aarch64-apple-darwin.tar.gz"
+  url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"
+`
+	for _, tc := range []struct {
+		name, tag, formula, skipLog string
+	}{
+		{name: "newer stable", tag: "v0.11.0", formula: explicitFormula},
+		{name: "older stable", tag: "v0.9.9", formula: explicitFormula, skipLog: "is already at 0.10.0"},
+		{name: "same stable", tag: "v0.10.0", formula: explicitFormula, skipLog: "is already at 0.10.0"},
+		{name: "release candidate", tag: "v0.11.0-rc.1", formula: explicitFormula, skipLog: "is not a stable release"},
+		{name: "newer than legacy formula", tag: "v0.11.0", formula: legacyFormula},
+		{name: "older than legacy formula", tag: "v0.9.9", formula: legacyFormula, skipLog: "is already at 0.10.0"},
+		{name: "supersedes prerelease formula", tag: "v0.10.0", formula: "  version \"0.10.0-rc.1\"\n"},
+		{name: "first formula", tag: "v0.10.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "scripts", "release"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(renderer, filepath.Join(dir, "scripts", "release", "render-homebrew-formula.sh")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.formula != "" {
+				writeReleaseFixture(t, filepath.Join(dir, "current.rb"), tc.formula, 0o644)
+			}
+			writeReleaseFixture(t, filepath.Join(dir, "git"), `#!/bin/bash
+set -euo pipefail
+case " $* " in
+  *" clone "*)
+    mkdir -p tap/Formula
+    if [[ -f current.rb ]]; then cp current.rb tap/Formula/wavefront-bundle.rb; fi ;;
+  " rev-parse HEAD ") printf '%040d\n' 1 ;;
+  " symbolic-ref --short HEAD ") echo main ;;
+  " diff --staged --quiet ") exit 1 ;;
+  " config "*|" add "*|" commit "*) ;;
+  *" push "*) cp Formula/wavefront-bundle.rb ../published.rb ;;
+  *) printf 'Unexpected git command: %s\n' "$*" >&2; exit 1 ;;
+esac
+`, 0o755)
+			output := filepath.Join(dir, "output")
+			writeReleaseFixture(t, output, "", 0o644)
+			t.Setenv("GITHUB_OUTPUT", output)
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("REF_NAME", tc.tag)
+			t.Setenv("TAG", tc.tag)
+			t.Setenv("APP_SLUG", "test-app")
+			t.Setenv("BOT_USER_ID", "123")
+			t.Setenv("REPO", "alternet-dev/wavefront")
+			t.Setenv("WAVEFRONT_SHA_OVERRIDE_X86_64_UNKNOWN_LINUX_GNU", strings.Repeat("c", 64))
+			t.Setenv("WAVEFRONT_SHA_OVERRIDE_AARCH64_UNKNOWN_LINUX_GNU", strings.Repeat("d", 64))
+
+			var logs strings.Builder
+			for _, step := range tap.Steps {
+				switch step.Name {
+				case "Check whether the tag advances the tap", "Render formula from release artifacts", "Publish formula to homebrew-tap":
+				default:
+					continue
+				}
+				if step.If != "" {
+					if step.If != "steps.tap-version.outputs.update == 'true'" {
+						t.Fatalf("unexpected condition on %q: %s", step.Name, step.If)
+					}
+					decision, err := os.ReadFile(output)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if string(decision) != "update=true\n" {
+						continue
+					}
+				}
+				cmd := exec.Command("bash", "-c", step.Run)
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s: %v\n%s", step.Name, err, out)
+				}
+				logs.Write(out)
+			}
+
+			published, err := os.ReadFile(filepath.Join(dir, "published.rb"))
+			if tc.skipLog != "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no formula push for %s, got %v\n%s", tc.tag, err, published)
+				}
+				if !strings.Contains(logs.String(), tc.skipLog) {
+					t.Errorf("expected a skip log containing %q, got %q", tc.skipLog, logs.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "  version \"" + strings.TrimPrefix(tc.tag, "v") + "\""; !strings.Contains(string(published), want) {
+				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
+			}
+		})
+	}
 }
 
 func TestNoPublicMacOSUploader(t *testing.T) {

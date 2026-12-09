@@ -200,8 +200,11 @@ request.
 Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
 and publishes the Linux CLI tarballs and their SHA-256 checksums, and it
 publishes the multi-architecture container image. After both are published,
-the workflow updates the Homebrew formula. The formula downloads a Linux
-archive on Linux and builds the tagged source on Apple Silicon Macs.
+the workflow queues Homebrew formula updates one at a time. A stable tag
+updates the formula when it is newer than the version in the tap. The
+workflow logs a skip for prerelease tags and tags at or below the tap's
+current version. The formula downloads a Linux archive on Linux and builds
+the tagged source on Apple Silicon Macs.
 
 ### Build the CLI on macOS
 

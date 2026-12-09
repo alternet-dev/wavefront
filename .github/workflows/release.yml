@@ -225,11 +225,56 @@ jobs:
   update-tap:
     needs: [manifest, gh-release]
     runs-on: ubuntu-latest
+    concurrency:
+      group: homebrew-wavefront-bundle
+      queue: max
     steps:
       - uses: actions/checkout@v6
 
+      - name: Check whether the tag advances the tap
+        id: tap-version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          core="${number}\\.${number}\\.${number}"
+          build='(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+          # The release job marks any tag containing a hyphen as a prerelease.
+          if [[ "$TAG" == *-* || ! "$TAG" =~ ^v${core}${build}$ ]]; then
+            echo "Skipping Homebrew formula update: $TAG is not a stable release."
+            exit 0
+          fi
+          version="${TAG#v}"
+          version="${version%%+*}"
+
+          git clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
+          formula=tap/Formula/wavefront-bundle.rb
+          if [[ -f "$formula" ]]; then
+            current="$(sed -nE 's/^[[:space:]]*version "([^"]+)"[[:space:]]*$/\1/p' "$formula")"
+            if [[ -z "$current" ]]; then
+              # Older formulas derive their version from the archive URLs.
+              current="$(sed -nE 's@^[[:space:]]*url "https://github\.com/alternet-dev/wavefront/releases/download/v([^/]+)/[^"]+"[[:space:]]*$@\1@p' "$formula" | sort -u)"
+            fi
+            prerelease='(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
+            if [[ ! "$current" =~ ^${core}${prerelease}${build}$ ]]; then
+              echo "Cannot determine the current version from $formula." >&2
+              exit 1
+            fi
+            current_tag="${current%%+*}"
+            current_core="${current_tag%%-*}"
+            if printf '%s\n' "$version" "$current_core" | sort -VC; then
+              if [[ "$version" != "$current_core" || "$current_tag" != *-* ]]; then
+                echo "Skipping Homebrew formula update for $TAG: the tap is already at $current."
+                exit 0
+              fi
+            fi
+          fi
+          echo "update=true" >> "$GITHUB_OUTPUT"
+
       - name: Mint tap-write token
         id: app-token
+        if: steps.tap-version.outputs.update == 'true'
         uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
@@ -239,6 +284,7 @@ jobs:
 
       - name: Resolve App bot user id
         id: bot
+        if: steps.tap-version.outputs.update == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
@@ -248,6 +294,7 @@ jobs:
           echo "user-id=${user_id}" >> "$GITHUB_OUTPUT"
 
       - name: Render formula from release artifacts
+        if: steps.tap-version.outputs.update == 'true'
         env:
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
@@ -261,6 +308,7 @@ jobs:
           cat rendered/wavefront-bundle.rb
 
       - name: Publish formula to homebrew-tap
+        if: steps.tap-version.outputs.update == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
@@ -269,7 +317,6 @@ jobs:
         run: |
           set -euo pipefail
           git_auth=(-c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')
-          git "${git_auth[@]}" clone --depth 1 https://github.com/alternet-dev/homebrew-tap.git tap
           mkdir -p tap/Formula
           cp rendered/wavefront-bundle.rb tap/Formula/wavefront-bundle.rb
           cd tap
