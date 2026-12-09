@@ -305,15 +305,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	contentTypes := r.Header.Values(headerContentType)
 	hasBody := hasRequestBody(r)
 	requestCodec, ok := resolver.RequestCodec(contentTypes, hasBody)
-	var cacheableRead bool
+	var stableReadCodec bool
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		// Without a declared length, bodyless and unknown-length requests
-		// can match the same Vary fields. Require a length for cache reuse.
 		vary = append(vary, headerContentLength)
-		if ok && r.ContentLength >= 0 && r.Header.Get(headerContentLength) != "" {
+		if ok {
 			// Matching decoders also keep the Accept tie-breaker stable.
 			otherCodec, valid := resolver.RequestCodec(contentTypes, !hasBody)
-			cacheableRead = valid && otherCodec == requestCodec
+			stableReadCodec = valid && otherCodec == requestCodec
 		}
 		// Only a response derived from the upstream can inherit its cache
 		// directives. Keep proxy-generated errors out of the cache.
@@ -453,12 +451,18 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// wavefront does not own CORS; the upstream is the source of truth (#147).
 	copyCORSHeaders(w.Header(), uresp.Header)
 
+	hasDeclaredLength := r.ContentLength >= 0 && r.Header.Get(headerContentLength) != ""
 	writeUpstreamStatus := func() {
-		if cacheableRead {
+		if stableReadCodec && (hasDeclaredLength || len(body) == 0) {
 			h := w.Header()
 			h.Del(headerCacheControl)
 			for _, value := range uresp.Header.Values(headerCacheControl) {
 				h.Add(headerCacheControl, value)
+			}
+			if !hasDeclaredLength {
+				// A bodyless read and one with an unknown-length body can
+				// match the same Vary fields. Require validation before reuse.
+				h.Add(headerCacheControl, "no-cache")
 			}
 		}
 		w.WriteHeader(uresp.StatusCode)

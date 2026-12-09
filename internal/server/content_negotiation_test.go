@@ -66,7 +66,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf without body or length", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60, no-cache",
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
@@ -75,7 +75,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf with default Accept", contentType: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60, no-cache",
 		},
 		{
 			name: "JSON with explicit protobuf Accept", contentType: "application/json", accept: "application/protobuf",
@@ -106,7 +106,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 			if got := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || got != tc.wantType {
 				t.Fatalf("status = %d, Content-Type = %q, want 200 and %s", resp.StatusCode, got, tc.wantType)
 			}
-			if got := resp.Header.Get("Cache-Control"); got != tc.wantCache {
+			if got := strings.Join(resp.Header.Values("Cache-Control"), ", "); got != tc.wantCache {
 				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
 			vary := resp.Header.Values("Vary")
@@ -191,7 +191,9 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 	}{
 		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60", nil},
 		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "max-age=60", bytes.NewReader(payload)},
-		{"omitted length and stable codec", "application/protobuf", "", "no-store", nil},
+		{"omitted length and stable codec", "application/protobuf", "", "max-age=60, no-cache", nil},
+		{"unknown length and empty stream", "application/protobuf", "", "max-age=60, no-cache", io.NopCloser(strings.NewReader(""))},
+		{"unknown length with body", "application/protobuf", "", "no-store", io.NopCloser(bytes.NewReader(payload))},
 		{"explicit zero length and different codec", "application/json", "0", "no-store", nil},
 		{"explicit zero length and unsupported codec", "text/plain", "0", "no-store", nil},
 	} {
@@ -208,7 +210,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 			if resp.Code != http.StatusNoContent {
 				t.Fatalf("status = %d, want 204", resp.Code)
 			}
-			if got := resp.Header().Get("Cache-Control"); got != tc.wantCache {
+			if got := strings.Join(resp.Header().Values("Cache-Control"), ", "); got != tc.wantCache {
 				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
 			if vary := resp.Header().Values("Vary"); !headerValuesContainToken(vary, "Content-Length") {
