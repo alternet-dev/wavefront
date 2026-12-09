@@ -258,18 +258,19 @@ func TestLifecycleIgnoresTemporaryEntries(t *testing.T) {
 }
 
 func TestLifecycleRouteYAML(t *testing.T) {
-	t.Run("round trip", func(t *testing.T) {
-		dir := t.TempDir()
-		const route = "/catalog/items: special # detail"
-		addLifecycleLayer(t, dir, "1.0.0", route)
-		b, err := bundle.Load(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if c, ok := b.Lookup(route, "POST", "1.0.0"); !ok || c.Route() != route {
-			t.Errorf("bundle did not bind %q", route)
-		}
-	})
+	for _, route := range []string{"/catalog/items: special # detail", "/catalog/items ", "/catalog/\u2028items"} {
+		t.Run(route, func(t *testing.T) {
+			dir := t.TempDir()
+			addLifecycleLayer(t, dir, "1.0.0", route)
+			b, err := bundle.Load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c, ok := b.Lookup(route, "POST", "1.0.0"); !ok || c.Route() != route {
+				t.Errorf("bundle did not bind %q", route)
+			}
+		})
+	}
 	for _, path := range []string{"catalog/items", "/catalog\nitems", "/catalog\u0085items"} {
 		t.Run(path, func(t *testing.T) {
 			if err := bundlegen.Add(lifecycleOpenAPI(t, "1.0.0", path), t.TempDir(), false); err == nil {
