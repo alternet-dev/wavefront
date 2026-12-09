@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
 	"strconv"
 	"unicode/utf8"
 
@@ -16,6 +18,8 @@ const (
 	mediaTypeJSON            = "application/json"
 	mediaTypeGraphQLResponse = "application/graphql-response+json"
 )
+
+var graphQLName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // GraphQL implements the JSON envelope defined by GraphQL over HTTP. Unlike
 // ProtoJSON, it does not use a binding's route or fixed message descriptors:
@@ -43,18 +47,17 @@ func (*GraphQL) DecodeRequest(_ Binding, in []byte) (UpstreamCall, *wireerror.Er
 }
 
 func (*GraphQL) EncodeResponse(_ Binding, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
-	return encodeGraphQLResponse(upstreamJSON)
+	return encodeGraphQLResponse(http.StatusOK, upstreamJSON)
 }
 
-// EncodeError handles a declared non-success response the same way as a
-// success response. GraphQL's response envelope, not the HTTP status, carries
-// the request-shaped data and errors members.
-func (*GraphQL) EncodeError(_ Binding, _ int, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
-	return encodeGraphQLResponse(upstreamJSON)
+// EncodeError validates a declared response with its HTTP status. A GraphQL
+// response with non-null data requires a 2xx status.
+func (*GraphQL) EncodeError(_ Binding, status int, upstreamJSON []byte) ([]byte, string, *wireerror.Error) {
+	return encodeGraphQLResponse(status, upstreamJSON)
 }
 
-func encodeGraphQLResponse(in []byte) ([]byte, string, *wireerror.Error) {
-	if err := validateGraphQLResponse(in); err != nil {
+func encodeGraphQLResponse(status int, in []byte) ([]byte, string, *wireerror.Error) {
+	if err := validateGraphQLResponse(status, in); err != nil {
 		return nil, "", wireerror.UpstreamError("upstream body is not a valid GraphQL response envelope: " + err.Error())
 	}
 	return in, mediaTypeGraphQLResponse, nil
@@ -88,7 +91,7 @@ func validateGraphQLRequest(in []byte) error {
 	return nil
 }
 
-func validateGraphQLResponse(in []byte) error {
+func validateGraphQLResponse(status int, in []byte) error {
 	obj, err := decodeGraphQLEnvelope(in)
 	if err != nil {
 		return err
@@ -110,6 +113,9 @@ func validateGraphQLResponse(in []byte) error {
 	if hasData && !isJSONNull(dataRaw) {
 		if _, err := decodeJSONObject(dataRaw); err != nil {
 			return errors.New("data must be an object or null")
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("non-null data requires a 2xx HTTP status, got %d", status)
 		}
 	}
 	if hasErrors {
@@ -205,19 +211,27 @@ func validateErrorPath(in []byte) error {
 	if err := json.Unmarshal(in, &path); err != nil || path == nil {
 		return errors.New("each errors entry path must be an array")
 	}
-	if len(path) == 0 || !isJSONString(path[0]) {
+	if len(path) == 0 || !isGraphQLName(path[0]) {
 		return errors.New("each errors entry path must start with a response field name")
 	}
 	for _, segment := range path[1:] {
-		if isJSONString(segment) {
+		if isGraphQLName(segment) {
 			continue
 		}
 		index, err := strconv.ParseInt(string(segment), 10, 64)
 		if err != nil || index < 0 {
-			return errors.New("each errors entry path segment must be a string or a non-negative integer")
+			return errors.New("each errors entry path segment must be a response field name or a non-negative integer")
 		}
 	}
 	return nil
+}
+
+func isGraphQLName(raw json.RawMessage) bool {
+	if !isJSONString(raw) {
+		return false
+	}
+	var name string
+	return json.Unmarshal(raw, &name) == nil && graphQLName.MatchString(name)
 }
 
 func isPositiveInteger(in []byte) bool {
