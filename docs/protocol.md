@@ -164,9 +164,19 @@ Mechanical only — no expressions, no code. Unknown verbs are refused at load
 (strict decode, fail-fast):
 
 - `rename { from, to }`
-- `default { field, value }` — fill when absent
+- `default { field, value }` — fill when absent or null
 - `optionalize { field }` — tolerate absence
-- `coerce { field, to }` — primitive type/representation change
+- `coerce { field, to }` — primitive type/representation change that preserves
+  exact decimal values when converting between strings and numbers and leaves
+  null unchanged. A converted number is written in plain form without trailing
+  fraction zeros. For example, `1.50` becomes `1.5` and `1e-07` becomes
+  `0.0000001`. A nonzero value written with an exponent keeps exponent notation
+  if converting it to a double would overflow or round to zero, as with
+  `1e309` or `1e-400`. If it rounds to a finite, nonzero double, Wavefront
+  uses the original digits to produce the plain form. When converting from a
+  string to a number, the transform accepts decimal notation with optional
+  underscore separators between digits. It also accepts a hexadecimal
+  floating-point string such as `0x1p4` if a double holds its value exactly.
 - `route` — structural, not a body verb: the internal path a version binds to
   in its layer manifest, plus the named backend a `route` override in
   `resolution.yaml` selects.
@@ -253,9 +263,34 @@ that select different codecs or contract shapes. If the upstream sends
 The internal request always asks the backend for `application/json`; when it
 has a body, that body is also sent as `application/json`.
 
-JSON uses protobuf's canonical JSON mapping for the binding's message
-descriptor. It is not an unvalidated passthrough: malformed JSON, unknown
-fields, or values incompatible with the descriptor return `decode_failed`.
+JSON uses protobuf's JSON mapping for the binding's message descriptor.
+Wavefront writes field keys under their JSON names and preserves explicitly
+supplied values in JSON requests, success responses, and declared error
+bodies. Explicit values include zero, false, empty strings, empty arrays,
+empty objects, and null. When flattening a mapped discriminated union for the
+backend, Wavefront adds or replaces the discriminator property with the active
+member's tag. Explicit nulls on the union's member keys count as unset when
+flattening. A wrapper with no active member becomes an empty object. Other
+omitted fields stay omitted. When wrapping a backend response, Wavefront keeps
+the discriminator property only if the selected member declares it. Mapped
+unions inside `google.protobuf.Any` use the wrapped protobuf JSON shape in both
+directions. The backend must supply that shape in its responses.
+
+Malformed JSON, unknown fields, or values incompatible with the descriptor
+return `decode_failed` on requests.
+
+Wavefront writes 64-bit protobuf integers as JSON numbers in backend requests
+from either codec and in JSON responses, including list items, map values, and
+resolved extensions.
+It accepts both numbers and quoted numbers when reading these fields. Use a
+request `coerce` transform with `to: string` when the backend needs the string
+representation.
+
+Untyped JSON values, such as open objects, unconstrained schemas, and untagged
+unions, retain their numeric digits between a JSON client and the backend. For
+protobuf clients, these numbers use double precision as defined by
+`google.protobuf.Value`.
+
 Successful and contract-declared typed responses use the negotiated response
 codec. Wavefront-originated failures keep the fixed protobuf
 `wavefront.v0.Error` envelope described below, including failures that occur

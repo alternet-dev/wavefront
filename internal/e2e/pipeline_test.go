@@ -1,7 +1,9 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -222,7 +224,7 @@ func TestPipelineProxiesEndToEnd(t *testing.T) {
 	}
 	reqMsg := dynamicpb.NewMessage(reqMD)
 	reqMsg.Set(reqMD.Fields().ByName("text"), protoreflect.ValueOfString("hi"))
-	reqMsg.Set(reqMD.Fields().ByName("count"), protoreflect.ValueOfInt64(42))
+	reqMsg.Set(reqMD.Fields().ByName("count"), protoreflect.ValueOfInt64(9007199254740993))
 	reqBytes, err := proto.Marshal(reqMsg)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -256,17 +258,15 @@ func TestPipelineProxiesEndToEnd(t *testing.T) {
 	if got := capt.Header.Get("traceparent"); got != "tp-9" {
 		t.Errorf("traceparent not forwarded untouched: %q", got)
 	}
-	var body map[string]any
-	if err := json.Unmarshal(capt.Body, &body); err != nil {
-		t.Errorf("upstream body not JSON: %v", err)
+	body, err := decodeUpstreamObject(capt.Body)
+	if err != nil {
+		t.Fatalf("upstream body not JSON: %v", err)
 	}
 	if got, _ := body["text"].(string); got != "hi" {
 		t.Errorf("upstream saw text = %q", got)
 	}
-	// proto3 JSON maps int64 to a string — an important nuance this pipeline
-	// test deliberately exercises end to end.
-	if got, _ := body["count"].(string); got != "42" {
-		t.Errorf("upstream saw count = %q (proto3 int64 JSON should be a string)", got)
+	if got := body["count"]; got != json.Number("9007199254740993") {
+		t.Errorf("upstream saw count = %v (%T), want exact JSON number 9007199254740993", got, got)
 	}
 
 	out, _ := io.ReadAll(resp.Body)
@@ -283,5 +283,44 @@ func TestPipelineProxiesEndToEnd(t *testing.T) {
 	}
 	if got := reply.Get(respMD.Fields().ByName("ok")).Bool(); !got {
 		t.Errorf("reply ok = %v, want true", got)
+	}
+}
+
+func decodeUpstreamObject(body []byte) (map[string]any, error) {
+	var value map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	var trailing any
+	switch err := dec.Decode(&trailing); err {
+	case io.EOF:
+		return value, nil
+	case nil:
+		return nil, errors.New("multiple top-level JSON values")
+	default:
+		return nil, err
+	}
+}
+
+func TestDecodeUpstreamObjectRequiresSingleValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		wantError    bool
+	}{
+		{name: "whitespace", suffix: " \n\t"},
+		{name: "second object", suffix: " {}", wantError: true},
+		{name: "invalid trailing data", suffix: " invalid", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeUpstreamObject([]byte(`{"count":9007199254740993}` + tc.suffix))
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error = %v, want error = %t", err, tc.wantError)
+			}
+			if !tc.wantError && got["count"] != json.Number("9007199254740993") {
+				t.Errorf("count = %v (%T), want exact JSON number 9007199254740993", got["count"], got["count"])
+			}
+		})
 	}
 }

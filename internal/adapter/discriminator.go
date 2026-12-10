@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 // DiscriminatorResolver is the optional capability the adapter type-asserts the
@@ -28,51 +31,92 @@ type discInfo struct {
 	mapping      map[string]string
 }
 
-// transformWrappedToFlat rewrites protojson's output JSON for md so each mapped
-// discriminator wrapper carries the flattened OpenAPI wire shape (discriminator
-// property + member fields at the top level). It is a no-op when resolver does
-// not implement DiscriminatorResolver. A resolver that implements the
-// capability still parses and re-marshals JSON even when no wrapper matches.
-func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageResolver, in []byte) ([]byte, error) {
-	disc, ok := resolver.(DiscriminatorResolver)
-	if !ok {
-		return in, nil
+// transformWrappedToFlat writes validated JSON in the upstream shape and
+// flattens mapped discriminator wrappers outside google.protobuf.Any payloads.
+func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageResolver, types jsonResolver, in, canonical []byte) ([]byte, error) {
+	disc, _ := resolver.(DiscriminatorResolver)
+	if types == nil {
+		types = protoregistry.GlobalTypes
 	}
-	return transformJSON(md, disc, in, dirToFlat)
+	return jsonWalk{dir: dirToFlat, disc: disc, types: types}.rewrite(md, in, canonical)
 }
 
-// transformFlatToWrapped rewrites an upstream JSON body for md so each mapped
-// discriminator position is wrapped under the matched oneof member key, which
-// is what protojson will accept against the generated schema. It returns the
-// original bytes only when resolver does not implement DiscriminatorResolver.
+// transformFlatToWrapped wraps mapped unions outside google.protobuf.Any under
+// the matched oneof member key for protojson validation. Upstream unions inside
+// google.protobuf.Any must already use the wrapped protobuf JSON shape.
 func transformFlatToWrapped(md protoreflect.MessageDescriptor, resolver MessageResolver, in []byte) ([]byte, error) {
 	disc, ok := resolver.(DiscriminatorResolver)
-	if !ok {
+	// Custom protobuf JSON shapes can go directly to protojson for validation.
+	if !ok || customMessageJSON(md.FullName()) {
 		return in, nil
 	}
-	return transformJSON(md, disc, in, dirToWrapped)
+	return jsonWalk{dir: dirToWrapped, disc: disc}.rewrite(md, in, nil)
 }
 
 type transformDir int
 
 const (
-	dirToFlat    transformDir = iota // wrapped -> flat (proto -> upstream)
-	dirToWrapped                     // flat -> wrapped (upstream -> proto)
+	dirToFlat    transformDir = iota // normalize validated JSON and flatten for the backend
+	dirToWrapped                     // wrap backend JSON before descriptor validation
+	dirCanonical                     // normalize validated JSON for a JSON client
 )
 
-// transformJSON is the shared JSON walk: decode in, visit it against md,
-// apply the discriminator transform at each wrapper position, re-encode.
-// An input that is not a JSON object at the root (null, scalar, array) is
-// returned verbatim. Bodies bound directly to google.protobuf.Value may use
-// any of those JSON shapes, and none can contain a discriminator wrapper.
-func transformJSON(md protoreflect.MessageDescriptor, resolver DiscriminatorResolver, in []byte, dir transformDir) ([]byte, error) {
-	if len(in) == 0 {
-		return in, nil
+type jsonResolver interface {
+	protoregistry.MessageTypeResolver
+	protoregistry.ExtensionTypeResolver
+}
+
+type jsonWalk struct {
+	dir   transformDir
+	disc  DiscriminatorResolver
+	types jsonResolver
+}
+
+// rewrite uses the original JSON for presence, nulls, and untyped values. The
+// protojson encoding supplies the normalized representation of typed values.
+// With only one document, both views refer to that document.
+func (w jsonWalk) rewrite(md protoreflect.MessageDescriptor, in, canonical []byte) ([]byte, error) {
+	if len(in) == 0 && len(canonical) == 0 {
+		return nil, nil
 	}
-	var v any
+	if len(in) == 0 {
+		in, canonical = canonical, nil
+	}
+	// Upstream wrapping runs before protojson validation. Reject duplicate
+	// object members here so conversion to maps cannot hide them from it.
+	v, err := decodeJSON(in, w.dir == dirToWrapped)
+	if err != nil {
+		return nil, err
+	}
+	normalized := v
+	if len(canonical) != 0 {
+		normalized, err = readJSON(canonical)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out, err := w.message(md, v, normalized)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(out)
+}
+
+func readJSON(in []byte) (any, error) {
+	return decodeJSON(in, false)
+}
+
+func decodeJSON(in []byte, rejectDuplicates bool) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(in))
 	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
+	var v any
+	var err error
+	if rejectDuplicates {
+		v, err = readUniqueJSONValue(dec, 0)
+	} else {
+		err = dec.Decode(&v)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var trailing any
@@ -82,41 +126,111 @@ func transformJSON(md protoreflect.MessageDescriptor, resolver DiscriminatorReso
 		}
 		return nil, err
 	}
-	obj, ok := v.(map[string]any)
-	if !ok {
-		return in, nil
-	}
-	out, err := walkMessage(md, resolver, obj, dir)
+	return v, nil
+}
+
+func readUniqueJSONValue(dec *json.Decoder, depth int) (any, error) {
+	token, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(out)
+	if token != json.Delim('{') && token != json.Delim('[') {
+		return token, nil
+	}
+	// Match encoding/json's limit for decoding nested objects and arrays.
+	if depth >= 10000 {
+		return nil, fmt.Errorf("invalid JSON: nesting depth exceeded")
+	}
+	if token == json.Delim('{') {
+		obj := make(map[string]any)
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			name := key.(string)
+			if _, exists := obj[name]; exists {
+				return nil, fmt.Errorf("invalid JSON: duplicate object member %q", name)
+			}
+			value, err := readUniqueJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[name] = value
+		}
+		_, err := dec.Token()
+		return obj, err
+	}
+	items := make([]any, 0)
+	for dec.More() {
+		value, err := readUniqueJSONValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, value)
+	}
+	_, err = dec.Token()
+	return items, err
 }
 
-// walkMessage visits one JSON object positioned at md. If md is itself a
-// mapped-discriminator wrapper, the object is flattened or wrapped per dir.
-// Otherwise each submessage field is recursed into (singular, repeated, or
-// map<string, msg>) so nested wrappers deeper in the tree are handled too.
-func walkMessage(md protoreflect.MessageDescriptor, resolver DiscriminatorResolver, obj map[string]any, dir transformDir) (map[string]any, error) {
-	if propName, mapping, ok := resolver.Discriminator(string(md.FullName())); ok {
-		info := discInfo{propertyName: propName, mapping: mapping}
-		switch dir {
-		case dirToFlat:
-			return flattenWrapper(md, resolver, obj, info)
-		case dirToWrapped:
-			return wrapFlat(md, resolver, obj, info)
+func (w jsonWalk) message(md protoreflect.MessageDescriptor, v, normalized any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if customMessageJSON(md.FullName()) {
+		if w.dir == dirToWrapped {
+			return v, nil
+		}
+		switch md.FullName() {
+		case "google.protobuf.Struct", "google.protobuf.Value", "google.protobuf.ListValue":
+			return v, nil
+		case "google.protobuf.Int64Value", "google.protobuf.UInt64Value":
+			return json.Number(normalized.(string)), nil
+		case "google.protobuf.Any":
+			return w.anyMessage(v, normalized)
+		default:
+			return normalized, nil
 		}
 	}
-	// Non-wrapper message: recurse into message-typed fields so nested
-	// discriminator wrappers get transformed too.
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return v, nil
+	}
+	canonical, _ := normalized.(map[string]any)
+	if w.disc != nil {
+		if propName, mapping, ok := w.disc.Discriminator(string(md.FullName())); ok {
+			info := discInfo{propertyName: propName, mapping: mapping}
+			if w.dir == dirToFlat {
+				return w.flattenWrapper(md, obj, canonical, info)
+			}
+			return w.wrapFlat(md, obj, info)
+		}
+	}
+	return w.fields(md, obj, canonical)
+}
+
+func (w jsonWalk) fields(md protoreflect.MessageDescriptor, obj, canonical map[string]any) (map[string]any, error) {
 	out := make(map[string]any, len(obj))
 	for k, v := range obj {
 		field := lookupField(md, k)
-		if field == nil || field.Message() == nil {
+		if field == nil {
+			field = w.extensionField(md, k)
+		}
+		if field == nil {
+			if normalized, ok := canonical[k]; ok {
+				v = normalized
+			}
 			out[k] = v
 			continue
 		}
-		transformed, err := walkFieldValue(field, resolver, v, dir)
+		if w.dir != dirToWrapped {
+			k = field.JSONName()
+		}
+		normalized, present := canonical[k]
+		if w.dir != dirToWrapped && !present && v != nil && !field.IsList() && !field.IsMap() {
+			normalized = implicitScalarDefault(field)
+		}
+		transformed, err := w.field(field, v, normalized)
 		if err != nil {
 			return nil, err
 		}
@@ -125,113 +239,204 @@ func walkMessage(md protoreflect.MessageDescriptor, resolver DiscriminatorResolv
 	return out, nil
 }
 
-// walkFieldValue applies the transform to one field's JSON value, handling
-// singular / repeated / map<string, msg>. The field is known to have a message
-// element type.
-func walkFieldValue(field protoreflect.FieldDescriptor, resolver DiscriminatorResolver, v any, dir transformDir) (any, error) {
-	msgDesc := field.Message()
+func (w jsonWalk) extensionField(md protoreflect.MessageDescriptor, key string) protoreflect.FieldDescriptor {
+	if w.types == nil || !strings.HasPrefix(key, "[") || !strings.HasSuffix(key, "]") {
+		return nil
+	}
+	ext, err := w.types.FindExtensionByName(protoreflect.FullName(key[1 : len(key)-1]))
+	if err != nil {
+		return nil
+	}
+	field := ext.TypeDescriptor()
+	if field.ContainingMessage().FullName() == md.FullName() && md.ExtensionRanges().Has(field.Number()) {
+		return field
+	}
+	return nil
+}
+
+func (w jsonWalk) field(field protoreflect.FieldDescriptor, v, normalized any) (any, error) {
 	switch {
 	case field.IsMap():
-		// map<string, V>: a map-entry message whose "value" field carries V.
-		// Only the message-valued form is interesting here; proto3 forbids a
-		// repeated map value, so each entry's value is at most one message.
-		valField := field.MapValue()
-		if valField == nil || valField.Message() == nil {
-			return v, nil
-		}
-		m, ok := v.(map[string]any)
+		items, ok := v.(map[string]any)
 		if !ok {
 			return v, nil
 		}
-		out := make(map[string]any, len(m))
-		for k, item := range m {
-			subObj, ok := item.(map[string]any)
-			if !ok {
-				out[k] = item
-				continue
+		canonical, _ := normalized.(map[string]any)
+		out := make(map[string]any, len(items))
+		for k, item := range items {
+			if w.dir != dirToWrapped {
+				k = canonicalMapKey(field.MapKey().Kind(), k)
 			}
-			sub, err := walkMessage(valField.Message(), resolver, subObj, dir)
+			updated, err := w.element(field.MapValue(), item, canonical[k])
 			if err != nil {
 				return nil, err
 			}
-			out[k] = sub
+			out[k] = updated
 		}
 		return out, nil
 	case field.IsList():
-		arr, ok := v.([]any)
+		items, ok := v.([]any)
 		if !ok {
 			return v, nil
 		}
-		out := make([]any, 0, len(arr))
-		for _, item := range arr {
-			subObj, ok := item.(map[string]any)
-			if !ok {
-				out = append(out, item)
-				continue
-			}
-			sub, err := walkMessage(msgDesc, resolver, subObj, dir)
+		canonical, _ := normalized.([]any)
+		out := make([]any, len(items))
+		for i, item := range items {
+			updated, err := w.element(field, item, canonical[i])
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, sub)
+			out[i] = updated
 		}
 		return out, nil
 	default:
-		subObj, ok := v.(map[string]any)
-		if !ok {
-			return v, nil
+		return w.element(field, v, normalized)
+	}
+}
+
+func (w jsonWalk) element(field protoreflect.FieldDescriptor, v, normalized any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if md := field.Message(); md != nil {
+		return w.message(md, v, normalized)
+	}
+	if w.dir == dirToWrapped {
+		return v, nil
+	}
+	switch field.Kind() {
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return json.Number(normalized.(string)), nil
+	default:
+		return normalized, nil
+	}
+}
+
+// implicitScalarDefault restores a supplied scalar that protojson omitted
+// because the descriptor gives it implicit presence.
+func implicitScalarDefault(field protoreflect.FieldDescriptor) any {
+	switch field.Kind() {
+	case protoreflect.StringKind, protoreflect.BytesKind:
+		return ""
+	case protoreflect.BoolKind:
+		return false
+	case protoreflect.EnumKind:
+		if field.Enum().FullName() == "google.protobuf.NullValue" {
+			return nil
 		}
-		return walkMessage(msgDesc, resolver, subObj, dir)
+		return string(field.Enum().Values().ByNumber(field.Default().Enum()).Name())
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return "0"
+	default:
+		return json.Number("0")
+	}
+}
+
+func canonicalMapKey(kind protoreflect.Kind, key string) string {
+	// Map keys were already validated against the descriptor by protojson.
+	switch kind {
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		n, _ := strconv.ParseInt(key, 10, 64)
+		return strconv.FormatInt(n, 10)
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind, protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		n, _ := strconv.ParseUint(key, 10, 64)
+		return strconv.FormatUint(n, 10)
+	default:
+		return key
+	}
+}
+
+func (w jsonWalk) anyMessage(v, normalized any) (any, error) {
+	obj, _ := v.(map[string]any)
+	typeURL, _ := obj["@type"].(string)
+	if typeURL == "" || w.types == nil {
+		return v, nil
+	}
+	mt, err := w.types.FindMessageByURL(typeURL)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the protobuf JSON wrapper shape for discriminated unions inside Any.
+	w.dir, w.disc = dirCanonical, nil
+	md := mt.Descriptor()
+	canonical, _ := normalized.(map[string]any)
+	if customMessageJSON(md.FullName()) {
+		raw, present := obj["value"]
+		if !present {
+			return obj, nil // Any permits an omitted value for google.protobuf.Empty.
+		}
+		value, err := w.message(md, raw, canonical["value"])
+		return map[string]any{"@type": typeURL, "value": value}, err
+	}
+	return w.fields(md, obj, canonical)
+}
+
+func customMessageJSON(name protoreflect.FullName) bool {
+	switch name {
+	case "google.protobuf.Any", "google.protobuf.Duration", "google.protobuf.Timestamp",
+		"google.protobuf.FieldMask", "google.protobuf.Empty", "google.protobuf.Struct",
+		"google.protobuf.Value", "google.protobuf.ListValue", "google.protobuf.BoolValue",
+		"google.protobuf.BytesValue", "google.protobuf.DoubleValue", "google.protobuf.FloatValue",
+		"google.protobuf.Int32Value", "google.protobuf.Int64Value", "google.protobuf.StringValue",
+		"google.protobuf.UInt32Value", "google.protobuf.UInt64Value":
+		return true
+	default:
+		return false
 	}
 }
 
 // flattenWrapper lowers one wrapper object from the protojson wrapped shape
 // ({"<member_field>": {...}}) to the flattened OpenAPI shape (member fields
-// at the top level, discriminator property restored). An unset oneof is
-// forwarded verbatim as the empty JSON object — the upstream can decide.
-func flattenWrapper(md protoreflect.MessageDescriptor, resolver DiscriminatorResolver, obj map[string]any, info discInfo) (map[string]any, error) {
-	if len(obj) == 0 {
-		return obj, nil
-	}
+// at the top level, discriminator property restored). Null member values count
+// as unset. A wrapper with no active member becomes an empty JSON object.
+func (w jsonWalk) flattenWrapper(md protoreflect.MessageDescriptor, obj, canonical map[string]any, info discInfo) (map[string]any, error) {
 	// field-name -> discriminator value, built once from info.mapping.
 	fieldToValue := make(map[string]string, len(info.mapping))
 	for value, fieldName := range info.mapping {
 		fieldToValue[fieldName] = value
 	}
-	// Exactly one key is expected — the active member field. More than one
-	// means protojson saw a set-twice oneof, which cannot happen here.
-	var activeField string
+	// Validation allows null on an inactive oneof field.
+	var fieldName string
 	var activeValue any
 	for k, v := range obj {
-		activeField = k
-		activeValue = v
+		if v != nil {
+			fieldName, activeValue = k, v
+			break
+		}
 	}
-	discValue, ok := fieldToValue[activeField]
+	if activeValue == nil {
+		return map[string]any{}, nil
+	}
+	activeField := lookupField(md, fieldName)
+	if activeField != nil {
+		fieldName = string(activeField.Name())
+	}
+	discValue, ok := fieldToValue[fieldName]
 	if !ok {
-		return nil, fmt.Errorf("discriminator wrapper %s: unexpected field %q (not a mapped member)", md.FullName(), activeField)
+		return nil, fmt.Errorf("discriminator wrapper %s: unexpected field %q (not a mapped member)", md.FullName(), fieldName)
 	}
 	member, ok := activeValue.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("discriminator wrapper %s: member %q value is not an object", md.FullName(), activeField)
+		return nil, fmt.Errorf("discriminator wrapper %s: member %q value is not an object", md.FullName(), fieldName)
 	}
 	// Recurse into the member's own fields so nested discriminators within the
 	// variant message are flattened too.
-	memberDesc := memberFieldDescriptor(md, activeField)
-	if memberDesc != nil && memberDesc.Message() != nil {
-		recursed, err := walkMessage(memberDesc.Message(), resolver, member, dirToFlat)
+	if activeField != nil && activeField.Message() != nil {
+		recursed, err := w.message(activeField.Message(), member, canonical[activeField.JSONName()])
 		if err != nil {
 			return nil, err
 		}
-		member = recursed
+		member = recursed.(map[string]any)
 	}
 	out := make(map[string]any, len(member)+1)
 	for k, v := range member {
 		out[k] = v
 	}
-	// Restore the discriminator property. The member's own schema includes it
-	// (FastAPI emits it on every variant), but the user may have omitted it in
-	// a hand-authored message; writing it unconditionally keeps the upstream
-	// contract honoured.
+	// The mapping supplies the backend discriminator even when the selected
+	// member's schema omits the property.
 	out[info.propertyName] = discValue
 	return out, nil
 }
@@ -240,7 +445,7 @@ func flattenWrapper(md protoreflect.MessageDescriptor, resolver DiscriminatorRes
 // into protojson's wrapped shape ({"cat": {...}}), looking up the active
 // member via info.mapping. An object with no discriminator property is a
 // contract violation and is reported.
-func wrapFlat(md protoreflect.MessageDescriptor, resolver DiscriminatorResolver, obj map[string]any, info discInfo) (map[string]any, error) {
+func (w jsonWalk) wrapFlat(md protoreflect.MessageDescriptor, obj map[string]any, info discInfo) (map[string]any, error) {
 	rawValue, ok := obj[info.propertyName]
 	if !ok {
 		return nil, fmt.Errorf("discriminator wrapper %s: missing discriminator property %q on upstream object", md.FullName(), info.propertyName)
@@ -271,11 +476,11 @@ func wrapFlat(md protoreflect.MessageDescriptor, resolver DiscriminatorResolver,
 	// Recurse into the member's descriptor so nested discriminators inside
 	// the variant message are wrapped too.
 	if memberDesc != nil {
-		recursed, err := walkMessage(memberDesc, resolver, member, dirToWrapped)
+		recursed, err := w.message(memberDesc, member, member)
 		if err != nil {
 			return nil, err
 		}
-		member = recursed
+		member = recursed.(map[string]any)
 	}
 	return map[string]any{fieldName: member}, nil
 }
@@ -288,7 +493,7 @@ func lookupField(md protoreflect.MessageDescriptor, key string) protoreflect.Fie
 	if f := md.Fields().ByJSONName(key); f != nil {
 		return f
 	}
-	return md.Fields().ByName(protoreflect.Name(key))
+	return md.Fields().ByTextName(key)
 }
 
 // memberFieldDescriptor returns the descriptor for the oneof member named by

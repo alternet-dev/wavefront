@@ -15,7 +15,9 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
@@ -56,6 +58,14 @@ func testFiles(t *testing.T) *protoregistry.Files {
 		Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
 		TypeName: proto.String(".google.protobuf.Any"),
 	}
+	totalsEntry := &descriptorpb.DescriptorProto{
+		Name:    proto.String("TotalsEntry"),
+		Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			i32("key", 1),
+			{Name: proto.String("value"), Number: proto.Int32(2), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum()},
+		},
+	}
 
 	acme := &descriptorpb.FileDescriptorProto{
 		Name:       proto.String("acme/v1/types.proto"),
@@ -66,10 +76,22 @@ func testFiles(t *testing.T) *protoregistry.Files {
 			{Name: proto.String("Ping"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), i32("n", 2)}},
 			{Name: proto.String("Pong"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), tsField}},
 			{Name: proto.String("Envelope"), Field: []*descriptorpb.FieldDescriptorProto{anyField}},
+			{Name: proto.String("Scalars"), Field: []*descriptorpb.FieldDescriptorProto{
+				i32("n", 1), tsField,
+				{Name: proto.String("ratio"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_FLOAT.Enum()},
+				{Name: proto.String("data"), Number: proto.Int32(4), Type: descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum()},
+				{Name: proto.String("state"), Number: proto.Int32(5), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".acme.v1.State")},
+				{Name: proto.String("counts"), Number: proto.Int32(6), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
+				{Name: proto.String("totals"), Number: proto.Int32(7), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".acme.v1.Scalars.TotalsEntry"), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
+			}, NestedType: []*descriptorpb.DescriptorProto{totalsEntry}},
 			// Empty mirrors the generator's synthetic zero-field message bound
 			// to bodyless operations: no fields, used to detect the bodyless case.
 			{Name: proto.String("Empty")},
 		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{{Name: proto.String("State"), Value: []*descriptorpb.EnumValueDescriptorProto{
+			{Name: proto.String("STATE_UNSPECIFIED"), Number: proto.Int32(0)},
+			{Name: proto.String("STATE_READY"), Number: proto.Int32(1)},
+		}}},
 	}
 	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{tsFDP, anyFDP, acme}}
 	files, err := protodesc.NewFiles(fds)
@@ -131,6 +153,134 @@ func TestAdaptersResolveAny(t *testing.T) {
 	})
 	t.Run("runtime-registered payload", func(t *testing.T) {
 		testAnyPayload(t, `{"payload":{"@type":"type.googleapis.com/google.protobuf.Timestamp","value":"2026-10-13T00:00:00Z"}}`, true)
+	})
+}
+
+// equalJSON compares JSON values and number tokens, ignoring member order.
+func equalJSON(t *testing.T, body []byte, expected string) bool {
+	t.Helper()
+	want, err := readJSON([]byte(expected))
+	if err != nil {
+		t.Fatalf("invalid expected JSON: %v", err)
+	}
+	got, err := readJSON(body)
+	if err != nil {
+		t.Fatalf("invalid body %q: %v", body, err)
+	}
+	return reflect.DeepEqual(got, want)
+}
+
+func TestJSONPreservesProtobufScalarMapping(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	const message = "acme.v1.Scalars"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const in = `{"n":"0","counts":["0","7"],"ratio":"1.25","state":1,"data":"-_8","at":"2026-10-13T01:00:00+01:00","totals":{"01":"9007199254740993","-01":0}}`
+	const expected = `{"n":0,"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","ratio":1.25,"state":"STATE_READY","totals":{"1":9007199254740993,"-1":0}}`
+	assertBody := func(t *testing.T, body []byte) {
+		t.Helper()
+		if !equalJSON(t, body, expected) {
+			t.Errorf("body = %s, want %s", body, expected)
+		}
+	}
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(in))
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		assertBody(t, call.Body)
+	})
+	t.Run("success", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(in))
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		assertBody(t, body)
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, _, werr := a.EncodeError(b, 409, []byte(in))
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		assertBody(t, body)
+	})
+}
+
+func TestJSONInt64ExtensionWritesNumber(t *testing.T) {
+	const message = "acme.ext.Extendable"
+	file := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/ext/types.proto"),
+		Package: proto.String("acme.ext"),
+		Syntax:  proto.String("proto2"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("Extendable"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name: proto.String("text"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			}},
+			ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(100), End: proto.Int32(101)}},
+		}},
+		Extension: []*descriptorpb.FieldDescriptorProto{{
+			Name: proto.String("total"), Number: proto.Int32(100), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+			Extendee: proto.String("." + message),
+		}},
+	}
+	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{file}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewJSONJSON(testResolver{files})
+	a.jsonUnmarshal.Resolver = dynamicpb.NewTypes(files)
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const quoted = `{"[acme.ext.total]":"9007199254740993"}`
+	const want = `{"[acme.ext.total]":9007199254740993}`
+	call, werr := a.DecodeRequest(b, []byte(quoted))
+	if werr != nil || !equalJSON(t, call.Body, want) {
+		t.Errorf("upstream body = %s, error = %v, want %s", call.Body, werr, want)
+	}
+	body, _, werr := a.EncodeResponse(b, []byte(quoted))
+	if werr != nil || !equalJSON(t, body, want) {
+		t.Errorf("response body = %s, error = %v, want %s", body, werr, want)
+	}
+	body, _, werr = a.EncodeError(b, 409, []byte(quoted))
+	if werr != nil || !equalJSON(t, body, want) {
+		t.Errorf("error body = %s, error = %v, want %s", body, werr, want)
+	}
+}
+
+func TestJSONAnyWritesUint64AsNumber(t *testing.T) {
+	files := testFiles(t)
+	resolver := testResolver{files}
+	const message = "acme.v1.Envelope"
+	b := tb{req: message, resp: message}
+	const quoted = `{"payload":{"@type":"type.googleapis.com/google.protobuf.UInt64Value","value":"18446744073709551615"}}`
+	const number = `{"payload":{"@type":"type.googleapis.com/google.protobuf.UInt64Value","value":18446744073709551615}}`
+	payload, err := anypb.New(wrapperspb.UInt64(18446744073709551615))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := dynamicpb.NewMessage(msgOf(t, files, message))
+	msg.Set(msg.Descriptor().Fields().ByName("payload"), protoreflect.ValueOfMessage(payload.ProtoReflect()))
+	binary, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewJSONJSON(resolver)
+	t.Run("JSON request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(quoted))
+		if werr != nil || !equalJSON(t, call.Body, number) {
+			t.Fatalf("body = %s, error = %v, want %s", call.Body, werr, number)
+		}
+	})
+	t.Run("protobuf request", func(t *testing.T) {
+		call, werr := NewProtoJSON(resolver).DecodeRequest(b, binary)
+		if werr != nil || !equalJSON(t, call.Body, number) {
+			t.Fatalf("body = %s, error = %v, want %s", call.Body, werr, number)
+		}
+	})
+	t.Run("response", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(quoted))
+		if werr != nil || !equalJSON(t, body, number) {
+			t.Fatalf("body = %s, error = %v, want %s", body, werr, number)
+		}
 	})
 }
 
@@ -646,7 +796,13 @@ func discFiles(t *testing.T) *protoregistry.Files {
 			OneofIndex: proto.Int32(0),
 		}
 	}
-	cat := &descriptorpb.DescriptorProto{Name: proto.String("Cat"), Field: []*descriptorpb.FieldDescriptorProto{str("petType", 1), str("meow", 2)}}
+	cat := &descriptorpb.DescriptorProto{Name: proto.String("Cat"), Field: []*descriptorpb.FieldDescriptorProto{
+		str("petType", 1), str("meow", 2),
+		{Name: proto.String("enabled"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_BOOL.Enum()},
+		{Name: proto.String("toys"), Number: proto.Int32(4), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
+		{Name: proto.String("age"), Number: proto.Int32(5), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum()},
+		{Name: proto.String("details"), Number: proto.Int32(6), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.ListValue")},
+	}}
 	dog := &descriptorpb.DescriptorProto{Name: proto.String("Dog"), Field: []*descriptorpb.FieldDescriptorProto{str("woof", 1)}}
 	petVariant := &descriptorpb.DescriptorProto{
 		Name:      proto.String("PetVariant"),
@@ -675,16 +831,20 @@ func discFiles(t *testing.T) *protoregistry.Files {
 				TypeName: proto.String(".acme.v1.Env.PetVariant"),
 				JsonName: proto.String("pets"),
 			},
+			{Name: proto.String("payload"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.Any")},
 		},
 		NestedType: []*descriptorpb.DescriptorProto{petVariant},
 	}
+	anyFile := protodesc.ToFileDescriptorProto(anypb.File_google_protobuf_any_proto)
+	structFile := protodesc.ToFileDescriptorProto(structpb.File_google_protobuf_struct_proto)
 	acme := &descriptorpb.FileDescriptorProto{
 		Name:        proto.String("acme/v1/pet.proto"),
 		Package:     proto.String("acme.v1"),
 		Syntax:      proto.String("proto3"),
+		Dependency:  []string{anyFile.GetName(), structFile.GetName()},
 		MessageType: []*descriptorpb.DescriptorProto{cat, dog, env},
 	}
-	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{acme}}
+	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{anyFile, structFile, acme}}
 	files, err := protodesc.NewFiles(fds)
 	if err != nil {
 		t.Fatalf("build files: %v", err)
@@ -726,6 +886,102 @@ func newDiscResolver(t *testing.T) discResolver {
 			"acme.v1.Env.PetVariant": {prop: "petType", mapping: map[string]string{"cat": "cat", "dog": "dog"}},
 		},
 	}
+}
+
+func TestListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
+	var files protoregistry.Files
+	if err := files.RegisterFile(structpb.File_google_protobuf_struct_proto); err != nil {
+		t.Fatal(err)
+	}
+	resolver := discResolver{files: &files}
+	const message = "google.protobuf.ListValue"
+	b := tb{resp: message, errs: map[int]string{409: message}}
+	const in = `[{"n":1,"n":2}]`
+	for _, a := range []Adapter{NewJSONJSON(resolver), NewProtoJSON(resolver)} {
+		if _, _, werr := a.EncodeResponse(b, []byte(in)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeResponse error = %v, want upstream_error", a, werr)
+		}
+		if _, _, werr := a.EncodeError(b, 409, []byte(in)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeError error = %v, want upstream_error", a, werr)
+		}
+	}
+	const valid = `[{"n":9007199254740993}]`
+	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || !equalJSON(t, out, valid) {
+		t.Errorf("ListValue response = %s, error = %v, want %s", out, werr, valid)
+	}
+}
+
+func TestNestedListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
+	resolver := newDiscResolver(t)
+	const message = "acme.v1.Env"
+	b := tb{resp: message, errs: map[int]string{409: message}}
+	const invalid = `{"pet":{"petType":"cat","details":[{"n":1,"\u006e":2}]}}`
+	for _, a := range []Adapter{NewJSONJSON(resolver), NewProtoJSON(resolver)} {
+		if _, _, werr := a.EncodeResponse(b, []byte(invalid)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeResponse error = %v, want upstream_error", a, werr)
+		}
+		if _, _, werr := a.EncodeError(b, 409, []byte(invalid)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeError error = %v, want upstream_error", a, werr)
+		}
+	}
+	const valid = `{"pet":{"petType":"cat","details":[{"n":9007199254740993},{"n":2}]}}`
+	const want = `{"pet":{"cat":{"details":[{"n":9007199254740993},{"n":2}],"petType":"cat"}}}`
+	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || !equalJSON(t, out, want) {
+		t.Errorf("response = %s, error = %v, want %s", out, werr, want)
+	}
+}
+
+func TestJSONAnyPreservesMappedUnionShape(t *testing.T) {
+	a := NewJSONJSON(newDiscResolver(t))
+	const message = "acme.v1.Env"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const payload = `"payload":{"@type":"type.googleapis.com/acme.v1.Env.PetVariant","cat":{"age":0,"meow":""}}`
+	const wrapped = `{` + payload + `,"pet":{"dog":{"woof":"bark"}}}`
+	const backend = `{` + payload + `,"pet":{"petType":"dog","woof":"bark"}}`
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(wrapped))
+		if werr != nil || !equalJSON(t, call.Body, backend) {
+			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, backend)
+		}
+	})
+	t.Run("success", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(backend))
+		if werr != nil || !equalJSON(t, body, wrapped) {
+			t.Fatalf("response body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, _, werr := a.EncodeError(b, 409, []byte(backend))
+		if werr != nil || !equalJSON(t, body, wrapped) {
+			t.Fatalf("error body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
+}
+
+func TestJSONDiscriminatorKeepsExplicitFields(t *testing.T) {
+	a := NewJSONJSON(newDiscResolver(t))
+	const message = "acme.v1.Env"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const wrapped = `{"pet":{"cat":{"age":0,"enabled":false,"meow":"","petType":"cat","toys":[]}},"pets":[{"dog":{"woof":null}}]}`
+	const flat = `{"pet":{"age":0,"enabled":false,"meow":"","petType":"cat","toys":[]},"pets":[{"petType":"dog","woof":null}]}`
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(wrapped))
+		if werr != nil || !equalJSON(t, call.Body, flat) {
+			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, flat)
+		}
+	})
+	t.Run("success", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(flat))
+		if werr != nil || !equalJSON(t, body, wrapped) {
+			t.Fatalf("response body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, _, werr := a.EncodeError(b, 409, []byte(flat))
+		if werr != nil || !equalJSON(t, body, wrapped) {
+			t.Fatalf("error body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
 }
 
 func TestJSONDiscriminatorAtBackendBoundary(t *testing.T) {
@@ -865,7 +1121,7 @@ func TestTransformFlatToWrappedOmitsUndeclaredDiscriminator(t *testing.T) {
 	if got, want := string(wrapped), `{"dog":{"woof":"bark"}}`; got != want {
 		t.Fatalf("wrapped = %s, want %s", got, want)
 	}
-	flat, err := transformWrappedToFlat(md, r, wrapped)
+	flat, err := transformWrappedToFlat(md, r, nil, nil, wrapped)
 	if err != nil {
 		t.Fatalf("transformWrappedToFlat: %v", err)
 	}
