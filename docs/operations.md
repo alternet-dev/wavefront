@@ -211,9 +211,10 @@ the workflow requires the URL and version declarations to match the
 renderer’s format, including indentation and double quotes. It reads the
 installed tag from the release archive URLs, including older macOS tarball
 URLs. The source URL and any explicit version must agree with that tag.
-Unexpected formula lines, disagreeing tags, a missing archive URL, and
-symlinks or unexpected path types stop the update before it requests tap
-write access.
+Invalid Ruby syntax, unsupported URL or version declarations, disagreeing
+tags, a missing archive URL, and symlinks or unexpected path types stop the
+update before it requests tap write access. The syntax check and version
+read run without executing the formula.
 The formula downloads a Linux archive on Linux and builds the tagged source
 on Apple Silicon Macs.
 

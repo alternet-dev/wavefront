@@ -265,44 +265,9 @@ jobs:
           if [[ -e "$formula" ]]; then
             [[ -f "$formula" ]] || invalid_formula "expected a regular formula file"
 
-            # Accept only line forms emitted by the current and historical
-            # renderers. Other Ruby may hide a release URL in inactive text.
-            repo_url='https://github\.com/alternet-dev/wavefront'
-            tag_text='(v[0-9A-Za-z.+-]+)'
-            platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
-            archive="^      url \"${repo_url}/releases/download/${tag_text}/wavefront-bundle-${tag_text}-${platform}\.tar\.gz\"$"
-            revision='^        revision: "[0-9a-f]{40}"$'
-            metadata='^(  desc "[^"\\#[:cntrl:]]*"|      sha256 "[0-9a-f]{64}"| *#[^[:cntrl:]]*)$'
-            if IFS= read -r -d '' formula_text < "$formula"; then
-              invalid_formula "unexpected NUL byte"
-            fi
-            archive_tags=$(sed -nE "s@${archive}@\\1 \\2@p" <<< "$formula_text" | uniq)
-            current_tag="${archive_tags%% *}"
-            [[ "$archive_tags" == "$current_tag $current_tag" && "$current_tag" =~ $release_tag ]] ||
-              invalid_formula "missing, conflicting, or invalid archive tags"
+            current_tag=$(ruby scripts/release/homebrew-formula-tag.rb "$formula")
+            [[ "$current_tag" =~ $release_tag ]] || invalid_formula "invalid archive tag"
             current_version="${BASH_REMATCH[1]}"
-
-            body_started=false
-            while IFS= read -r line; do
-              case "$line" in
-                '    url "https://github.com/alternet-dev/wavefront.git",')
-                  [[ "$body_started" == false ]] &&
-                    IFS= read -r line && [[ "$line" == "        tag: \"$current_tag\"," ]] &&
-                    IFS= read -r line && [[ "$line" =~ $revision ]] || invalid_formula "unsupported source URL declaration" ;;
-                ''|'class WavefrontBundle < Formula'|'  homepage "https://github.com/alternet-dev/wavefront"'|\
-                '  license any_of: ["MIT", "Apache-2.0"]'|'    depends_on arch: :arm64'|'    depends_on "go" => :build'|\
-                '  on_macos do'|'  on_linux do'|'    on_intel do'|'    on_arm do'|'    end'|'  end'|'end') ;;
-                '  def install'|'  test do'|'    if OS.mac?'|'    else'|'      ENV["CGO_ENABLED"] = "0"'|\
-                '      system "go", "build", *std_go_args(output: bin/"wavefront-bundle"), "./cmd/wavefront-bundle"'|\
-                '    bin.install "wavefront-bundle"'|'      bin.install "wavefront-bundle"'|\
-                '    doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"'|\
-                '    output = shell_output("#{bin}/wavefront-bundle 2>&1", 2)'|\
-                '    assert_match(/usage: wavefront-bundle/, output)') body_started=true ;;
-                *) [[ "$line" =~ $metadata ]] ||
-                     [[ "$body_started" == false && ( "$line" =~ $archive || "$line" == "  version \"${current_tag#v}\"" ) ]] ||
-                     invalid_formula "unsupported formula line" ;;
-              esac
-            done <<< "$formula_text"
 
             if sort -VC <<< "$version"$'\n'"$current_version"; then
               if [[ "$version" != "$current_version" ]] || ! is_prerelease "$current_tag"; then
