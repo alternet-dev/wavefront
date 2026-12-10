@@ -2,6 +2,8 @@ package bundlegen_test
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -838,21 +840,49 @@ func TestAdapterPreservesLargeInt64AcrossBundleDiscriminatorCapability(t *testin
 			if werr != nil {
 				t.Fatalf("DecodeRequest: %v", werr)
 			}
-			var got, want any
-			for _, pair := range []struct {
-				body string
-				out  *any
-			}{{string(call.Body), &got}, {tc.body, &want}} {
-				dec := json.NewDecoder(strings.NewReader(pair.body))
-				dec.UseNumber()
-				if err := dec.Decode(pair.out); err != nil {
-					t.Fatal(err)
-				}
+			got, err := decodeRoundTripJSON(string(call.Body))
+			if err != nil {
+				t.Fatalf("decode round-trip body %s: %v", call.Body, err)
+			}
+			want, err := decodeRoundTripJSON(tc.body)
+			if err != nil {
+				t.Fatalf("decode expected body %s: %v", tc.body, err)
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("round-trip body = %s, want %s", call.Body, tc.body)
 			}
 		})
+	}
+}
+
+func decodeRoundTripJSON(body string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	switch err := dec.Decode(new(any)); err {
+	case io.EOF:
+		return value, nil
+	case nil:
+		return nil, errors.New("multiple top-level JSON values")
+	default:
+		return nil, err
+	}
+}
+
+func TestDecodeRoundTripJSONRequiresSingleValue(t *testing.T) {
+	const body = `{"count":9007199254740993}`
+	for _, suffix := range []string{` {}`, ` invalid`} {
+		if _, err := decodeRoundTripJSON(body + suffix); err == nil {
+			t.Errorf("accepted trailing data %q", suffix)
+		}
+	}
+	got, err := decodeRoundTripJSON(body + " \n\t")
+	want := map[string]any{"count": json.Number("9007199254740993")}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("decoded value = %#v, error = %v, want %#v", got, err, want)
 	}
 }
 

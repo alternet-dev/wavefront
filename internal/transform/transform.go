@@ -176,11 +176,7 @@ func coerce(v any, to string) (any, error) {
 			if number, ok := exactDecimal(x); ok {
 				return json.Number(number), nil
 			}
-			n, err := strconv.ParseFloat(x, 64)
-			if err != nil {
-				return nil, errors.New("string is not numeric")
-			}
-			return n, nil
+			return nil, errors.New("string is not numeric")
 		}
 		return nil, errors.New("value cannot become a number")
 	case "bool":
@@ -207,6 +203,14 @@ func coerce(v any, to string) (any, error) {
 // nonzero value written with an exponent keeps it when the value is outside
 // the range of a double, which also bounds the zeros that plain form adds.
 func exactDecimal(s string) (string, bool) {
+	if strings.ContainsRune(s, '_') {
+		// Check separator placement with the legacy parser. The conversion
+		// below uses the decimal digits directly, even outside double range.
+		if _, err := strconv.ParseFloat(s, 64); errors.Is(err, strconv.ErrSyntax) {
+			return "", false
+		}
+		s = strings.ReplaceAll(s, "_", "")
+	}
 	sign := ""
 	if strings.HasPrefix(s, "-") {
 		sign, s = "-", s[1:]

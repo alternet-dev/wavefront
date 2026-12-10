@@ -171,7 +171,9 @@ Mechanical only — no expressions, no code. Unknown verbs are refused at load
   null unchanged. A converted number is written in plain form without trailing
   fraction zeros: `1.50` becomes `1.5` and `1e-07` becomes `0.0000001`. A
   nonzero value written with an exponent keeps it when the value is outside the
-  range of a double, such as `1e309` or `1e-400`.
+  range of a double, such as `1e309` or `1e-400`. When converting from a string
+  to a number, the transform accepts decimal notation with optional underscore
+  separators between digits.
 - `route` — structural, not a body verb: the internal path a version binds to
   in its layer manifest, plus the named backend a `route` override in
   `resolution.yaml` selects.

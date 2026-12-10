@@ -82,7 +82,9 @@ func (w jsonWalk) rewrite(md protoreflect.MessageDescriptor, in, canonical []byt
 	if len(in) == 0 {
 		in, canonical = canonical, nil
 	}
-	v, err := readJSON(in)
+	// Upstream wrapping runs before protojson validation. Reject duplicate
+	// object members here so conversion to maps cannot hide them from it.
+	v, err := decodeJSON(in, w.dir == dirToWrapped)
 	if err != nil {
 		return nil, err
 	}
@@ -101,10 +103,20 @@ func (w jsonWalk) rewrite(md protoreflect.MessageDescriptor, in, canonical []byt
 }
 
 func readJSON(in []byte) (any, error) {
-	var v any
+	return decodeJSON(in, false)
+}
+
+func decodeJSON(in []byte, rejectDuplicates bool) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(in))
 	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
+	var v any
+	var err error
+	if rejectDuplicates {
+		v, err = readUniqueJSONValue(dec, 0)
+	} else {
+		err = dec.Decode(&v)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var trailing any
@@ -115,6 +127,50 @@ func readJSON(in []byte) (any, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+func readUniqueJSONValue(dec *json.Decoder, depth int) (any, error) {
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if token != json.Delim('{') && token != json.Delim('[') {
+		return token, nil
+	}
+	// Match encoding/json's limit for decoding nested objects and arrays.
+	if depth >= 10000 {
+		return nil, fmt.Errorf("invalid JSON: nesting depth exceeded")
+	}
+	if token == json.Delim('{') {
+		obj := make(map[string]any)
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			name := key.(string)
+			if _, exists := obj[name]; exists {
+				return nil, fmt.Errorf("invalid JSON: duplicate object member %q", name)
+			}
+			value, err := readUniqueJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[name] = value
+		}
+		_, err := dec.Token()
+		return obj, err
+	}
+	items := make([]any, 0)
+	for dec.More() {
+		value, err := readUniqueJSONValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, value)
+	}
+	_, err = dec.Token()
+	return items, err
 }
 
 func (w jsonWalk) message(md protoreflect.MessageDescriptor, v, normalized any) (any, error) {

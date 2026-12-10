@@ -168,6 +168,8 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 		{"integer to string", "string", `{"id":-9007199254740993}`, `{"id":"-9007199254740993"}`},
 		{"string to integer", "number", `{"id":"18446744073709551615"}`, `{"id":18446744073709551615}`},
 		{"signed padded integer", "number", `{"id":"+0009007199254740993"}`, `{"id":9007199254740993}`},
+		{"integer with digit separators", "number", `{"id":"9_007_199_254_740_993"}`, `{"id":9007199254740993}`},
+		{"decimal with digit separators", "number", `{"id":"1.234_567_890_123_456_789e-0_3"}`, `{"id":0.001234567890123456789}`},
 		{"integer exponent to string", "string", `{"id":9.007199254740993e15}`, `{"id":"9007199254740993"}`},
 		{"integer exponent to number", "number", `{"id":"9.007199254740993e15"}`, `{"id":9007199254740993}`},
 		{"large exponent to number", "number", `{"id":"1e309"}`, `{"id":1e309}`},
@@ -198,6 +200,15 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 				t.Errorf("with optionalize got %s, error %v, want %s", out, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCoerceRejectsInvalidDecimalStrings(t *testing.T) {
+	ops := []Op{{Kind: KindCoerce, Field: mustPath(t, "v"), CoerceTo: "number"}}
+	for _, input := range []string{`"_12"`, `"12_"`, `"1__2"`, `"1_.2"`, `"1e_2"`, `"0x20000000000001p0"`} {
+		if out, err := ApplyRequest(ops, []byte(`{"v":`+input+`}`)); err == nil {
+			t.Errorf("coercing %s returned %s, want an error", input, out)
+		}
 	}
 }
 

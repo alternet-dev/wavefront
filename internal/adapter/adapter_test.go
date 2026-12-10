@@ -795,6 +795,7 @@ func discFiles(t *testing.T) *protoregistry.Files {
 		{Name: proto.String("enabled"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_BOOL.Enum()},
 		{Name: proto.String("toys"), Number: proto.Int32(4), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
 		{Name: proto.String("age"), Number: proto.Int32(5), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum()},
+		{Name: proto.String("details"), Number: proto.Int32(6), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.ListValue")},
 	}}
 	dog := &descriptorpb.DescriptorProto{Name: proto.String("Dog"), Field: []*descriptorpb.FieldDescriptorProto{str("woof", 1)}}
 	petVariant := &descriptorpb.DescriptorProto{
@@ -824,16 +825,20 @@ func discFiles(t *testing.T) *protoregistry.Files {
 				TypeName: proto.String(".acme.v1.Env.PetVariant"),
 				JsonName: proto.String("pets"),
 			},
+			{Name: proto.String("payload"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".google.protobuf.Any")},
 		},
 		NestedType: []*descriptorpb.DescriptorProto{petVariant},
 	}
+	anyFile := protodesc.ToFileDescriptorProto(anypb.File_google_protobuf_any_proto)
+	structFile := protodesc.ToFileDescriptorProto(structpb.File_google_protobuf_struct_proto)
 	acme := &descriptorpb.FileDescriptorProto{
 		Name:        proto.String("acme/v1/pet.proto"),
 		Package:     proto.String("acme.v1"),
 		Syntax:      proto.String("proto3"),
+		Dependency:  []string{anyFile.GetName(), structFile.GetName()},
 		MessageType: []*descriptorpb.DescriptorProto{cat, dog, env},
 	}
-	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{acme}}
+	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{anyFile, structFile, acme}}
 	files, err := protodesc.NewFiles(fds)
 	if err != nil {
 		t.Fatalf("build files: %v", err)
@@ -898,6 +903,53 @@ func TestListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
 	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || string(out) != valid {
 		t.Errorf("ListValue response = %s, error = %v, want %s", out, werr, valid)
 	}
+}
+
+func TestNestedListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
+	resolver := newDiscResolver(t)
+	const message = "acme.v1.Env"
+	b := tb{resp: message, errs: map[int]string{409: message}}
+	const invalid = `{"pet":{"petType":"cat","details":[{"n":1,"\u006e":2}]}}`
+	for _, a := range []Adapter{NewJSONJSON(resolver), NewProtoJSON(resolver)} {
+		if _, _, werr := a.EncodeResponse(b, []byte(invalid)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeResponse error = %v, want upstream_error", a, werr)
+		}
+		if _, _, werr := a.EncodeError(b, 409, []byte(invalid)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeError error = %v, want upstream_error", a, werr)
+		}
+	}
+	const valid = `{"pet":{"petType":"cat","details":[{"n":9007199254740993},{"n":2}]}}`
+	const want = `{"pet":{"cat":{"details":[{"n":9007199254740993},{"n":2}],"petType":"cat"}}}`
+	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || string(out) != want {
+		t.Errorf("response = %s, error = %v, want %s", out, werr, want)
+	}
+}
+
+func TestJSONAnyPreservesMappedUnionShape(t *testing.T) {
+	a := NewJSONJSON(newDiscResolver(t))
+	const message = "acme.v1.Env"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const payload = `"payload":{"@type":"type.googleapis.com/acme.v1.Env.PetVariant","cat":{"age":0,"meow":""}}`
+	const wrapped = `{` + payload + `,"pet":{"dog":{"woof":"bark"}}}`
+	const backend = `{` + payload + `,"pet":{"petType":"dog","woof":"bark"}}`
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(wrapped))
+		if werr != nil || string(call.Body) != backend {
+			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, backend)
+		}
+	})
+	t.Run("success", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(backend))
+		if werr != nil || string(body) != wrapped {
+			t.Fatalf("response body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, _, werr := a.EncodeError(b, 409, []byte(backend))
+		if werr != nil || string(body) != wrapped {
+			t.Fatalf("error body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
 }
 
 func TestJSONDiscriminatorKeepsExplicitFields(t *testing.T) {
