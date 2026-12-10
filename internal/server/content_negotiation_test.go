@@ -158,7 +158,7 @@ func TestGETCacheControlForFramingAndEncoding(t *testing.T) {
 		name, path, contentType, body, wantCache, wantError, wantText string
 		wantStatus                                                    int
 	}{
-		{"explicit zero length", "/v3/echo", "application/protobuf", "", "max-age=60", "", "", http.StatusOK},
+		{"explicit zero length", "/v3/echo", "application/protobuf", "", "max-age=60, no-cache", "", "", http.StatusOK},
 		{"protobuf body ping", "/v3/echo", "application/protobuf", ping, "max-age=60, no-cache", "", "ping", http.StatusOK},
 		{"protobuf body pang", "/v3/echo", "application/protobuf", pang, "max-age=60, no-cache", "", "pang", http.StatusOK},
 		{"positive length and different decoder", "/v3/echo", "application/json", `{}`, "no-store", "", "", http.StatusOK},
@@ -206,6 +206,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "Origin")
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer upstream.Close()
@@ -217,7 +218,7 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 		name, contentType, contentLength, wantCache string
 		body                                        io.Reader
 	}{
-		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60", nil},
+		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60, no-cache", nil},
 		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "max-age=60, no-cache", bytes.NewReader(payload)},
 		{"omitted length and stable codec", "application/protobuf", "", "max-age=60, no-cache", nil},
 		{"unknown length and empty stream", "application/protobuf", "", "max-age=60, no-cache", io.NopCloser(strings.NewReader(""))},
@@ -233,16 +234,21 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 			if tc.contentLength != "" {
 				req.Header.Set("Content-Length", tc.contentLength)
 			}
-			resp := httptest.NewRecorder()
-			s.DataHandler().ServeHTTP(resp, req)
-			if resp.Code != http.StatusNoContent {
-				t.Fatalf("status = %d, want 204", resp.Code)
+			recorder := httptest.NewRecorder()
+			s.DataHandler().ServeHTTP(recorder, req)
+			resp := recorder.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204", resp.StatusCode)
 			}
-			if got := strings.Join(resp.Header().Values("Cache-Control"), ", "); got != tc.wantCache {
+			if got := strings.Join(resp.Header.Values("Cache-Control"), ", "); got != tc.wantCache {
 				t.Errorf("Cache-Control = %q, want %q", got, tc.wantCache)
 			}
-			if vary := resp.Header().Values("Vary"); !headerValuesContainToken(vary, "Content-Length") {
-				t.Errorf("Vary = %q, missing Content-Length", vary)
+			vary := resp.Header.Values("Vary")
+			for _, header := range []string{"Content-Length", "Origin"} {
+				if !headerValuesContainToken(vary, header) {
+					t.Errorf("Vary = %q, missing %s", vary, header)
+				}
 			}
 		})
 	}

@@ -458,11 +458,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			for _, value := range uresp.Header.Values(headerCacheControl) {
 				h.Add(headerCacheControl, value)
 			}
-			if hasBody || r.Header.Get(headerContentLength) == "" {
-				// Equal lengths can hide different payloads, and an absent
-				// length can match an unknown-length body. Validate before reuse.
-				h.Add(headerCacheControl, "no-cache")
-			}
+			// Equal lengths can hide different payloads. An intermediary can
+			// also add Content-Length: 0 after a cache sees an absent length,
+			// which can match an unknown-length body. Validate before reuse.
+			h.Add(headerCacheControl, "no-cache")
 		}
 		w.WriteHeader(uresp.StatusCode)
 	}
