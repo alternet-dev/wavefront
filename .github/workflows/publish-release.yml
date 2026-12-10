@@ -1,9 +1,10 @@
-name: Release
+name: Publish release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  repository_dispatch:
+    types: [publish-release]
+
+run-name: Publish ${{ github.event.client_payload.tag }}
 
 permissions:
   contents: write
@@ -17,18 +18,36 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      commit: ${{ steps.verify.outputs.commit }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
       - name: Verify trunk ancestry
+        id: verify
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.client_payload.tag }}
         run: |
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/trunk; then
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/trunk ]]; then
+            echo "::error::The release workflow must run from trunk." >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9][0-9A-Za-z._+@-]*$ ]]; then
+            echo "::error::Invalid release input: expected a version tag beginning with v and a digit." >&2
+            exit 1
+          fi
+          if ! commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null); then
+            echo "::error::Release tag $TAG does not point to a commit." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/trunk; then
             echo "::error::Release tag $TAG cannot be published because its commit is not on trunk." >&2
             exit 1
           fi
+          printf 'tag=%s\ncommit=%s\n' "$TAG" "$commit" >> "$GITHUB_OUTPUT"
 
   # Build the per-arch image on a native runner, push it by digest, and
   # publish the digest as an artifact. arm64 via QEMU is ~20x the native
@@ -50,6 +69,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
+          path: source
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -62,7 +85,8 @@ jobs:
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          context: ./source
+          file: ./Dockerfile
           platforms: ${{ matrix.platform }}
           labels: |
             org.opencontainers.image.source=https://github.com/alternet-dev/wavefront
@@ -89,7 +113,7 @@ jobs:
   # Stitch the per-arch digests into a single manifest list and tag it.
   manifest:
     name: manifest
-    needs: build
+    needs: [verify-tag, build]
     runs-on: ubuntu-latest
     concurrency:
       group: wavefront-image-manifest
@@ -102,10 +126,12 @@ jobs:
       - name: Check latest image tag
         id: latest
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
         run: |
           set -euo pipefail
           source scripts/release/tag.sh
+          require_tag_commit "$TAG" "$COMMIT"
           latest=false
           version=$(stable_version "$TAG")
           if [[ -n "$version" ]]; then
@@ -139,7 +165,7 @@ jobs:
           images: ${{ env.REGISTRY_IMAGE }}
           flavor: latest=false
           tags: |
-            type=ref,event=tag
+            type=raw,value=${{ needs.verify-tag.outputs.tag }}
             type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}
 
       - name: Create manifest list and push
@@ -173,24 +199,32 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.verify-tag.outputs.commit }}
+          path: source
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: source/go.sum
 
       - name: Build release binary
+        working-directory: source
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
+          GOTOOLCHAIN: local
         run: |
           set -euo pipefail
           go build -ldflags='-s -w' -trimpath -o wavefront-bundle ./cmd/wavefront-bundle
           file wavefront-bundle || true
 
       - name: Package tarball
+        working-directory: source
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.verify-tag.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -223,8 +257,8 @@ jobs:
         with:
           name: binary-${{ matrix.target }}
           path: |
-            dist/*.tar.gz
-            dist/*.sha256
+            source/dist/*.tar.gz
+            source/dist/*.sha256
           retention-days: 7
           if-no-files-found: error
 
@@ -234,7 +268,7 @@ jobs:
   # prerelease. A rerun checks the bytes of published assets before uploading
   # any missing assets.
   gh-release:
-    needs: [manifest, build-binaries]
+    needs: [verify-tag, manifest, build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -249,10 +283,19 @@ jobs:
           pattern: binary-*
           merge-multiple: true
 
+      - name: Confirm release tag
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          source scripts/release/tag.sh
+          require_tag_commit "$TAG" "$COMMIT"
+
       - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.verify-tag.outputs.tag }}
         run: |
           set -euo pipefail
           assets=(/tmp/binaries/*.tar.gz /tmp/binaries/*.sha256)
@@ -277,13 +320,7 @@ jobs:
             fi
             exit 0
           fi
-          # Use the tag annotation as the opening of the release notes.
-          # `--notes-from-tag` proved unreliable here; reading %(contents)
-          # ourselves is explicit. The checkout fetches all history
-          # (fetch-depth: 0) but the annotated tag object is fetched again so
-          # %(contents) reads the annotation message, not the commit it points
-          # at (an unannotated/commit-only fetch yields the commit subject).
-          git fetch --tags --force
+          # Use the verified tag's annotation as the opening of the release notes.
           git tag -l --format='%(contents)' "$REF_NAME" > /tmp/release-notes.md
           printf '\nBuild the macOS CLI from the tagged source. See the [build instructions](%s/%s/blob/%s/docs/operations.md#build-the-cli-on-macos).\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REF_NAME" >> /tmp/release-notes.md
@@ -297,11 +334,11 @@ jobs:
             "${assets[@]}"
 
   # Publish the wavefront-bundle CLI formula to the alternet-dev Homebrew tap.
-  # The formula is rendered at tag-time by render-homebrew-formula.sh, which
+  # The formula is rendered by render-homebrew-formula.sh, which
   # reads the Linux SHA-256 files from the GitHub Release and pins
-  # the macOS source build to the checked-out tag commit.
+  # the macOS source build to the verified tag commit.
   update-tap:
-    needs: [manifest, gh-release]
+    needs: [verify-tag, manifest, gh-release]
     runs-on: ubuntu-latest
     concurrency:
       group: homebrew-wavefront-bundle
@@ -312,7 +349,7 @@ jobs:
       - name: Check whether the tag advances the tap
         id: tap-version
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -387,13 +424,14 @@ jobs:
       - name: Render formula from release artifacts
         if: steps.tap-version.outputs.update == 'true'
         env:
-          REF_NAME: ${{ github.ref_name }}
+          REF_NAME: ${{ needs.verify-tag.outputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p rendered
           bash scripts/release/render-homebrew-formula.sh \
-            "$REF_NAME" "$REPO" "$(git rev-parse HEAD)" \
+            "$REF_NAME" "$REPO" "$COMMIT" \
             > rendered/wavefront-bundle.rb
           echo "--- rendered formula ---"
           cat rendered/wavefront-bundle.rb
@@ -404,7 +442,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           BOT_USER_ID: ${{ steps.bot.outputs.user-id }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
           set -euo pipefail
           git_auth=(-c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential')

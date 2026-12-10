@@ -197,10 +197,25 @@ request.
 
 ## Publishing a release
 
-Push an annotated `v*` tag pointing to a commit in `trunk` history. The hosted
-Release workflow verifies that ancestry before building the Linux CLI
-tarballs or the multi-architecture container image. CI, the image build,
-and the CLI build use the Go patch version in `go.mod`.
+Keep the legacy tag-push workflow (`.github/workflows/release.yml`) disabled
+in GitHub Actions. Publish releases through the **Publish release** workflow
+(`.github/workflows/publish-release.yml`).
+
+Push an annotated version tag pointing to a commit in `trunk` history. Then
+dispatch the workflow with that tag.
+
+```bash
+tag=v0.8.0 # Replace with the tag you pushed.
+gh api repos/alternet-dev/wavefront/dispatches \
+  -f event_type=publish-release \
+  -f "client_payload[tag]=$tag"
+```
+
+GitHub loads the workflow from `trunk`. The workflow resolves the tag and
+verifies its ancestry before building the Linux CLI tarballs or the
+multi-architecture image. The verified commit supplies the source.
+The workflow's `trunk` revision supplies the pinned Dockerfile and the Go
+patch version used by CI and both release builds.
 
 The image gets a version tag. Only the highest stable version tagged on
 `trunk` is eligible for `latest`. A GitHub Release rerun compares published
@@ -213,13 +228,6 @@ all classify any tag containing a hyphen as a prerelease, including
 `v0.11.0+build-2`. The tap skips incoming prerelease
 and malformed tags. It updates for a higher numeric version and for the
 stable release of an installed prerelease with the same numeric version.
-
-The Homebrew version check and shared queue apply to tags created from
-commits that include them. GitHub Actions reruns use the original tag's
-workflow and are available for up to 30 days after the initial run. The last
-release run before the guard, for `v0.7.4` on June 15, 2026, is outside that
-window. See the [GitHub Actions rerun rules](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
-and the [last pre-guard release run](https://github.com/alternet-dev/wavefront/actions/runs/27580363595).
 
 The first publish requires an absent formula path. For later publishes,
 the workflow requires the URL and version declarations to match the

@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 #
 # Reference shape for the wavefront-bundle CLI formula published to the
-# alternet-dev Homebrew tap. The update-tap job in .github/workflows/release.yml
+# alternet-dev Homebrew tap. The update-tap job in publish-release.yml
 # runs scripts/release/render-homebrew-formula.sh to fill in the tag, source
 # revision, and Linux release checksums.
 #

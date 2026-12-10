@@ -12,8 +12,54 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const verifiedReleaseTag = "${{ needs.verify-tag.outputs.tag }}"
+const verifiedReleaseCommit = "${{ needs.verify-tag.outputs.commit }}"
+
+func TestReleaseUsesTrunkWorkflow(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(workflowsDir, "release.yml")); !os.IsNotExist(err) {
+		t.Error("the retired tag-push workflow path must be absent")
+	}
+	workflow := readWorkflow(t, releaseWorkflowFile)
+	var events map[string]struct{ Types []string }
+	if err := workflow.On.Decode(&events); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || !slices.Equal(events["repository_dispatch"].Types, []string{"publish-release"}) {
+		t.Error("release must use a publish-release repository dispatch so GitHub loads the workflow from trunk")
+	}
+	verify := workflow.Jobs["verify-tag"]
+	for _, step := range verify.Steps {
+		if step.Name == "Verify trunk ancestry" && step.Env["TAG"] == "${{ github.event.client_payload.tag }}" {
+			return
+		}
+	}
+	t.Error("tag verification must read the dispatch payload")
+}
+
+func TestReleaseBuildsVerifiedSourceWithTrunkToolchain(t *testing.T) {
+	workflow := readWorkflow(t, releaseWorkflowFile)
+	for _, jobName := range []string{"build", "build-binaries"} {
+		t.Run(jobName, func(t *testing.T) {
+			source, toolchain := false, false
+			for _, step := range workflow.Jobs[jobName].Steps {
+				switch {
+				case strings.HasPrefix(step.Uses, "actions/checkout@"):
+					source = source || (step.With["ref"] == verifiedReleaseCommit && step.With["path"] == "source")
+				case strings.HasPrefix(step.Uses, "docker/build-push-action@"):
+					toolchain = step.With["context"] == "./source" && step.With["file"] == "./Dockerfile"
+				case strings.HasPrefix(step.Uses, "actions/setup-go@"):
+					toolchain = step.With["go-version-file"] == "go.mod" && step.With["cache-dependency-path"] == "source/go.sum"
+				}
+			}
+			if !source || !toolchain {
+				t.Error("build must use the verified source commit and the toolchain from the trunk workflow checkout")
+			}
+		})
+	}
+}
+
 func TestReleaseRequiresTrunk(t *testing.T) {
-	workflow := readWorkflow(t, "release.yml")
+	workflow := readWorkflow(t, releaseWorkflowFile)
 	for _, name := range []string{"build", "build-binaries"} {
 		job := workflow.Jobs[name]
 		var needs string
@@ -26,33 +72,52 @@ func TestReleaseRequiresTrunk(t *testing.T) {
 		t.Error("tag verification must check out the full trunk history")
 	}
 	for _, tc := range []struct {
-		tag     string
-		allowed bool
+		name, tag, ref, wantError string
 	}{
-		{"v1.9.0", true},
-		{"v1.10.0", true},
-		{"v9.0.0", false},
+		{"maintenance", "v1.9.0", "refs/heads/trunk", ""},
+		{"annotated", "v1.10.0", "refs/heads/trunk", ""},
+		{"unmerged", "v9.0.0", "refs/heads/trunk", "not on trunk"},
+		{"missing", "v8.0.0", "refs/heads/trunk", "does not point to a commit"},
+		{"invalid", "refs/heads/trunk", "refs/heads/trunk", "expected a version tag"},
+		{"other workflow ref", "v1.10.0", "refs/heads/maintenance", "must run from trunk"},
 	} {
-		t.Run(tc.tag, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			script := publishingStep(t, "verify-tag", "Verify trunk ancestry")
 			repo := taggedReleaseRepo(t)
-			runReleaseCommand(t, repo, "git", "checkout", "--detach", tc.tag)
+			runReleaseCommand(t, repo, "git", "checkout", "--detach", "refs/remotes/origin/trunk")
+			output := filepath.Join(repo, "output")
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = repo
-			cmd.Env = append(os.Environ(), "TAG="+tc.tag)
+			cmd.Env = append(os.Environ(), "TAG="+tc.tag, "GITHUB_REF="+tc.ref, "GITHUB_OUTPUT="+output)
 			out, err := cmd.CombinedOutput()
-			if (err == nil) != tc.allowed {
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(string(out), tc.wantError) {
+					t.Fatalf("verification of %s: expected %q, got %v\n%s", tc.tag, tc.wantError, err, out)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("verification of %s: %v\n%s", tc.tag, err, out)
 			}
-			if !tc.allowed && !strings.Contains(string(out), "not on trunk") {
-				t.Errorf("expected a trunk ancestry error, got %q", out)
+			resolve := exec.Command("git", "rev-parse", "refs/tags/"+tc.tag+"^{commit}")
+			resolve.Dir = repo
+			commit, err := resolve.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "tag=" + tc.tag + "\ncommit=" + string(commit); string(data) != want {
+				t.Errorf("verification output = %q, want %q", data, want)
 			}
 		})
 	}
 }
 
 func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
-	manifest := readWorkflow(t, "release.yml").Jobs["manifest"]
+	manifest := readWorkflow(t, releaseWorkflowFile).Jobs["manifest"]
 	if manifest.Concurrency.Group == "" || manifest.Concurrency.Queue != "max" || manifest.Concurrency.CancelInProgress {
 		t.Error("manifest publication must use a shared queue")
 	}
@@ -64,17 +129,21 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 			if !strings.Contains(step.With["tags"], "type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}") {
 				t.Error("latest image tag must use the stable version decision")
 			}
+			if !strings.Contains(step.With["tags"], "type=raw,value="+verifiedReleaseTag) {
+				t.Error("versioned image metadata must use the verified tag")
+			}
 		}
 	}
 
-	for _, tc := range []struct{ tag, latest string }{
-		{"v1.10.0", "true"},
-		{"v1.11.0-rc.1", "false"},
-		{"v1.9.0", "false"},
-		{"v1.10.0+build.1", "true"},
-		{"v1.99.0+build-1", "false"},
+	for _, tc := range []struct{ name, tag, latest, commitRef string }{
+		{"newest stable", "v1.10.0", "true", "v1.10.0"},
+		{"release candidate", "v1.11.0-rc.1", "false", "v1.11.0-rc.1"},
+		{"older maintenance", "v1.9.0", "false", "v1.9.0"},
+		{"stable with build metadata", "v1.10.0+build.1", "true", "v1.10.0+build.1"},
+		{"hyphenated build metadata", "v1.99.0+build-1", "false", "v1.99.0+build-1"},
+		{"tag changed after verification", "v1.10.0", "", "v1.9.0"},
 	} {
-		t.Run(tc.tag, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			script := publishingStep(t, "manifest", "Check latest image tag")
 			repo := taggedReleaseRepo(t)
 			output := filepath.Join(repo, "output")
@@ -85,10 +154,23 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 			if err := os.Symlink(scriptsDir, filepath.Join(repo, "scripts")); err != nil {
 				t.Fatal(err)
 			}
+			resolve := exec.Command("git", "rev-parse", tc.commitRef+"^{commit}")
+			resolve.Dir = repo
+			commit, err := resolve.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = repo
-			cmd.Env = append(os.Environ(), "TAG="+tc.tag, "GITHUB_OUTPUT="+output)
-			if out, err := cmd.CombinedOutput(); err != nil {
+			cmd.Env = append(os.Environ(), "TAG="+tc.tag, "COMMIT="+strings.TrimSpace(string(commit)), "GITHUB_OUTPUT="+output)
+			out, err := cmd.CombinedOutput()
+			if tc.latest == "" {
+				if err == nil || !strings.Contains(string(out), "no longer points to the verified commit") {
+					t.Fatalf("expected the moved tag to fail, got %v\n%s", err, out)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("check latest image tag: %v\n%s", err, out)
 			}
 			data, err := os.ReadFile(output)
@@ -103,7 +185,7 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 }
 
 func TestReleaseActionsArePinned(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join(workflowsDir, "release.yml"))
+	data, err := os.ReadFile(filepath.Join(workflowsDir, releaseWorkflowFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +239,7 @@ func TestReleaseToolchainMatchesPinnedBuilder(t *testing.T) {
 	if len(version) != 0 && !strings.HasPrefix(string(images[0][1]), "golang:"+string(version[1])+"-") {
 		t.Errorf("builder %q must use Go %s from go.mod", images[0][1], version[1])
 	}
-	for _, name := range []string{"ci.yml", "release.yml"} {
+	for _, name := range []string{"ci.yml", releaseWorkflowFile} {
 		for job, steps := range readWorkflow(t, name).Jobs {
 			for _, step := range steps.Steps {
 				if strings.HasPrefix(step.Uses, "actions/setup-go@") && step.With["go-version-file"] != "go.mod" {
@@ -252,7 +334,7 @@ esac
 
 func publishingStep(t *testing.T, job, name string) string {
 	t.Helper()
-	for _, step := range readWorkflow(t, "release.yml").Jobs[job].Steps {
+	for _, step := range readWorkflow(t, releaseWorkflowFile).Jobs[job].Steps {
 		if step.Name == name {
 			return step.Run
 		}
