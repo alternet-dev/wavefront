@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"time"
@@ -56,15 +57,15 @@ func writeDir(tw *tar.Writer, view bundle.DirectorySnapshot, dir string, state *
 		if !entry.Type().IsRegular() {
 			return fmt.Errorf("bundle entry %s is not a regular file", name)
 		}
-		if err := writePackedFile(tw, view, name, state); err != nil {
+		if err := writePackedFile(tw, view, name, entry, state); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writePackedFile(tw *tar.Writer, view bundle.DirectorySnapshot, name string, state *packState) (err error) {
-	file, err := view.OpenFile(name)
+func writePackedFile(tw *tar.Writer, view bundle.DirectorySnapshot, name string, entry fs.DirEntry, state *packState) (err error) {
+	file, err := view.OpenFile(name, entry)
 	if err != nil {
 		return fmt.Errorf("open bundle entry %s: %w", name, err)
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -65,7 +66,15 @@ overrides:
 			t.Errorf("root entries = %v, want the logical layer and manifest", names)
 		}
 		for name, want := range map[string]string{kept + "/versions.yaml": bundletest.ValidVersions, "resolution.yaml": revised} {
-			file, err := view.OpenFile(name)
+			files, err := view.ReadDir(path.Dir(name))
+			if err != nil {
+				return err
+			}
+			index := slices.IndexFunc(files, func(entry fs.DirEntry) bool { return entry.Name() == path.Base(name) })
+			if index < 0 {
+				t.Fatalf("%s is missing from the snapshot listing", name)
+			}
+			file, err := view.OpenFile(name, files[index])
 			if err != nil {
 				return err
 			}

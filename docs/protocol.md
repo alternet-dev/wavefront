@@ -43,10 +43,11 @@ The bundle lists semantic versions and other names by merging their
 sorted lists, comparing the full names at the head of each list. `retire`
 considers only layers strictly newer than the retiring layer. It chooses the
 one with the lowest precedence, using the listing's lexical tie-break when
-newer layers share precedence. Comparisons between earlier and newer layers
-must agree with the split at the retiring layer. Conflicts entirely beyond
-that successor do not prevent the edit. `remove` requires the selected layer
-to compare strictly older than every other layer.
+newer layers share precedence. Every layer that is older than or tied with
+the retiring layer must compare strictly older than every candidate for
+retirement's successor. Conflicts entirely beyond that successor do not
+prevent the edit. `remove` requires the selected layer to compare strictly
+older than every other layer.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for temporary edit
 entries, including case variants. Names with that prefix are excluded from

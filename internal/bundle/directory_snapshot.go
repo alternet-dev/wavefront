@@ -28,8 +28,13 @@ func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 	return entries, err
 }
 
-func (s DirectorySnapshot) OpenFile(name string) (fs.File, error) {
+// OpenFile opens a listed file only if it still matches the directory entry.
+func (s DirectorySnapshot) OpenFile(name string, entry fs.DirEntry) (fs.File, error) {
 	if err := s.checkPath(name); err != nil {
+		return nil, err
+	}
+	expected, err := entry.Info()
+	if err != nil {
 		return nil, err
 	}
 	file, err := s.view.Open(s.view.physicalPath(name))
@@ -44,6 +49,10 @@ func (s DirectorySnapshot) OpenFile(name string) (fs.File, error) {
 	if !info.Mode().IsRegular() {
 		file.Close()
 		return nil, fmt.Errorf("bundle entry %s is not a regular file", name)
+	}
+	if !os.SameFile(expected, info) {
+		file.Close()
+		return nil, fmt.Errorf("bundle entry %s changed while packing", name)
 	}
 	if name == fileResolution && s.view.resolution != nil {
 		return snapshotManifest{

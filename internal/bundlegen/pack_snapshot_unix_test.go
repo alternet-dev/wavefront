@@ -5,8 +5,10 @@ package bundlegen
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -94,7 +96,16 @@ overrides:
 		t.Fatal(err)
 	}
 	if err := bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
-		file, err := view.OpenFile("resolution.yaml")
+		entries, err := view.ReadDir(".")
+		if err != nil {
+			return err
+		}
+		const manifest = "resolution.yaml"
+		index := slices.IndexFunc(entries, func(entry fs.DirEntry) bool { return entry.Name() == manifest })
+		if index < 0 {
+			t.Fatal("manifest is missing from the snapshot listing")
+		}
+		file, err := view.OpenFile(manifest, entries[index])
 		if err != nil {
 			return err
 		}
