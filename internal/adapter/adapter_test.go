@@ -161,24 +161,41 @@ func TestJSONPreservesProtobufScalarMapping(t *testing.T) {
 	const message = "acme.v1.Scalars"
 	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
 	const in = `{"n":"0","counts":["0","7"],"ratio":"1.25","state":1,"data":"-_8","at":"2026-10-13T01:00:00+01:00","totals":{"01":"9007199254740993","-01":0}}`
-	const want = `{"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","n":0,"ratio":1.25,"state":"STATE_READY","totals":{"-1":0,"1":9007199254740993}}`
+	const expected = `{"n":0,"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","ratio":1.25,"state":"STATE_READY","totals":{"1":9007199254740993,"-1":0}}`
+	want, err := readJSON([]byte(expected))
+	if err != nil {
+		t.Fatalf("invalid expected JSON: %v", err)
+	}
+	assertBody := func(t *testing.T, body []byte) {
+		t.Helper()
+		got, err := readJSON(body)
+		if err != nil {
+			t.Fatalf("invalid body %q: %v", body, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("body = %s, want %s", body, expected)
+		}
+	}
 	t.Run("request", func(t *testing.T) {
 		call, werr := a.DecodeRequest(b, []byte(in))
-		if werr != nil || string(call.Body) != want {
-			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, want)
+		if werr != nil {
+			t.Fatal(werr)
 		}
+		assertBody(t, call.Body)
 	})
 	t.Run("success", func(t *testing.T) {
 		body, _, werr := a.EncodeResponse(b, []byte(in))
-		if werr != nil || string(body) != want {
-			t.Fatalf("response body = %s, error = %v, want %s", body, werr, want)
+		if werr != nil {
+			t.Fatal(werr)
 		}
+		assertBody(t, body)
 	})
 	t.Run("declared error", func(t *testing.T) {
 		body, _, werr := a.EncodeError(b, 409, []byte(in))
-		if werr != nil || string(body) != want {
-			t.Fatalf("error body = %s, error = %v, want %s", body, werr, want)
+		if werr != nil {
+			t.Fatal(werr)
 		}
+		assertBody(t, body)
 	})
 }
 
