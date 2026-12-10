@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"slices"
+	"strings"
 )
 
 // LockDirectoryForEdit serializes bundle mutations before they read live state.
@@ -16,34 +18,111 @@ func LockDirectoryForEdit(dir string) (func(), error) {
 	return unlock, nil
 }
 
+// ReadDirectory runs a read under a shared lock and checks for overlapping
+// writers using the portable lock where flock cannot serialize them.
+func ReadDirectory(dir string, read func() error) error {
+	before, err := portableReadGeneration(dir)
+	if err != nil {
+		return &ReadError{File: dir, Err: err}
+	}
+	unlock, err := lockDirectory(dir, false)
+	if err != nil {
+		return &ReadError{File: dir, Err: err}
+	}
+	defer unlock()
+	if err := read(); err != nil {
+		return err
+	}
+	after, err := portableReadGeneration(dir)
+	if err == nil && before != after {
+		err = fmt.Errorf("bundle directory changed during the read; retry")
+	}
+	if err != nil {
+		return &ReadError{File: dir, Err: err}
+	}
+	return nil
+}
+
 // ValidateDirectoryEdit checks the effect of replacing resolution.yaml and
 // omitting a layer before those changes are published. A nil resolution or
 // empty layer name leaves that part of the directory view unchanged.
 func ValidateDirectoryEdit(dir string, resolution []byte, omitLayer string) error {
-	source := directoryEdit{directorySource{os.DirFS(dir)}, resolution, omitLayer}
+	source := directoryEdit{directorySource: directorySource{os.DirFS(dir)}, resolution: resolution, omitLayer: omitLayer}
 	_, err := load(source, dir)
 	return err
 }
 
+func readDirectoryEdit(source directorySource, readResolution bool) (directoryEdit, error) {
+	view := directoryEdit{directorySource: source}
+	if readResolution {
+		pending, err := pendingDirectoryRemoval(source)
+		if err != nil {
+			return view, err
+		}
+		if pending != nil && !pending.Published {
+			view.resolution = pending.Resolution
+			view.omitLayer = pending.Version
+		}
+	}
+	replacement, err := pendingDirectoryReplacement(source)
+	if err == nil && replacement != nil && !replacement.Published {
+		view.replacement = replacement
+	}
+	return view, err
+}
+
 type directoryEdit struct {
 	directorySource
-	resolution []byte
-	omitLayer  string
+	resolution  []byte
+	omitLayer   string
+	replacement *PendingReplacement
 }
 
 func (s directoryEdit) readFile(name string) ([]byte, error) {
 	if name == fileResolution && s.resolution != nil {
 		return s.resolution, nil
 	}
-	return s.directorySource.readFile(name)
+	return s.directorySource.readFile(s.physicalPath(name))
+}
+
+func (s directoryEdit) lstat(name string) error {
+	return s.directorySource.lstat(s.physicalPath(name))
+}
+
+func (s directoryEdit) physicalPath(name string) string {
+	if s.replacement != nil {
+		version, rest, _ := strings.Cut(name, "/")
+		if version == s.replacement.Version {
+			return path.Join(s.replacement.Stage, PreviousLayerDirectory, rest)
+		}
+	}
+	return name
 }
 
 func (s directoryEdit) readDir(name string) ([]fs.DirEntry, error) {
-	entries, err := s.directorySource.readDir(name)
-	if err != nil || name != "." || s.omitLayer == "" {
+	entries, err := s.directorySource.readDir(s.physicalPath(name))
+	if err != nil || name != "." {
 		return entries, err
 	}
-	return slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
-		return entry.Name() == s.omitLayer
-	}), nil
+	if s.omitLayer != "" {
+		entries = slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
+			return entry.Name() == s.omitLayer
+		})
+	}
+	if s.replacement != nil {
+		info, err := fs.Lstat(s.FS, s.physicalPath(s.replacement.Version))
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, layerBackupEntry{DirEntry: fs.FileInfoToDirEntry(info), version: s.replacement.Version})
+		slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	}
+	return entries, nil
 }
+
+type layerBackupEntry struct {
+	fs.DirEntry
+	version string
+}
+
+func (e layerBackupEntry) Name() string { return e.version }

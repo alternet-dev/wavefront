@@ -161,7 +161,8 @@ request.
   layers by default. `add --force` stages the replacement before publishing
   it. It uses atomic directory exchange where available. With ordinary
   renames it keeps the old layer in staging and restores it if the new
-  layer cannot be installed.
+  layer cannot be installed. If the command exits while the old layer is
+  staged, loads and packing use that layer until the next edit restores it.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
   transform override in `resolution.yaml` targeting the next newer version.
   It preserves existing overrides and comments. Fill the request and response
@@ -172,21 +173,24 @@ request.
   the override so you can change it before retrying. Both commands validate
   the proposed bundle before publishing their edits and preserve the mode,
   owner, and group of an existing `resolution.yaml` on Unix. Save manual
-  routing edits before running either command. If the command detects a
-  newer save during validation, it asks you to retry with the current file.
+  routing edits before running either command and wait for it to finish
+  before saving again. The commands recheck the manifest before publication
+  and ask you to retry if they detect a concurrent save.
   Removal stages the new manifest before moving the layer. Once the layer
   moves, directory loads and packing verify that both manifests match the
   removal record beside `resolution.yaml` and that the staged manifest
   matches the edit derived by removing that version's overrides from the
   live manifest. If publication fails, the command restores the layer.
-  After an interruption, retry the command to finish. If recovery reports
-  a manifest mismatch, restore the layer from the named staging directory
-  before retrying. When cleanup fails after publication, the error
-  identifies what still needs cleanup.
+  Retry an interrupted removal to finish publication or to clean up a
+  backup after publication. If recovery reports a manifest mismatch,
+  restore the layer from the named staging directory before retrying.
+  When cleanup fails after publication, the error identifies the backup.
 - **Recover an interrupted edit on a filesystem without advisory locks.**
-  The CLI coordinates writers there with an empty `.wavefront-tmp-edit-lock`
-  directory. If it remains after an interruption, confirm that no editor
-  is running, delete the empty lock directory, and retry the edit.
+  The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock` or a
+  numbered variant if a legacy layer occupies that name. Overlapping
+  commands can ask you to retry. If `held` remains after an interruption,
+  confirm that no editor is running, delete only that subdirectory, and
+  retry the command.
 - **Route a version to a legacy backend.** Add the legacy backend to
   `WAVEFRONT_TARGETS`, then put a `route` override for that version in
   `resolution.yaml` selecting the named target. Other versions are

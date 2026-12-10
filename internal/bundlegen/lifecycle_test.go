@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -212,6 +213,79 @@ overrides:
 		if matches, err := filepath.Glob(filepath.Join(dir, bundle.StagingDirectoryPrefix+"*.remove.json")); err != nil || len(matches) != 0 {
 			t.Errorf("retry left removal records: %v, %v", matches, err)
 		}
+	}
+}
+
+func TestLifecycleFinishesPublishedRemoval(t *testing.T) {
+	dir := t.TempDir()
+	const old, current = "1.0.0", "2.0.0"
+	addLifecycleLayer(t, dir, old, "/v3/echo")
+	addLifecycleLayer(t, dir, current, "/v3/echo")
+	const original = "version: 1\noverrides: [{contract_version: 1.0.0, route: {target: legacy}}]\n"
+	revised, err := bundle.ResolutionWithoutVersion([]byte(original), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"published")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
+		t.Fatal(err)
+	}
+	// The published manifest can receive further operator edits before cleanup.
+	const saved = "version: 1\noverrides: [{contract_version: 2.0.0, route: {target: current}}]\n"
+	bundletest.WriteResolution(t, dir, saved)
+	if err := bundlegen.Remove(dir, old); err != nil {
+		t.Fatalf("retry published removal: %v", err)
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Errorf("retry left the backup stage: %v", err)
+	}
+	if _, err := os.Stat(stage + ".remove.json"); !os.IsNotExist(err) {
+		t.Errorf("retry left the removal record: %v", err)
+	}
+	if got := string(readLifecycleFile(t, filepath.Join(dir, "resolution.yaml"))); got != saved {
+		t.Errorf("retry changed the published resolution: %q", got)
+	}
+}
+
+func TestLifecycleLoadsInterruptedReplacement(t *testing.T) {
+	dir := t.TempDir()
+	const version, route = "1.0.0", "/v3/echo"
+	addLifecycleLayer(t, dir, version, route)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"replacement")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.StageReplacement(stage, version); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, version), filepath.Join(stage, "previous-layer")); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "replacement.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Errorf("pack interrupted replacement: %v", err)
+	}
+	for _, source := range []string{dir, archive} {
+		b, err := bundle.Load(source)
+		if err != nil {
+			t.Errorf("load interrupted replacement: %v", err)
+			continue
+		}
+		if _, ok := b.Lookup(route, "POST", version); !ok {
+			t.Error("interrupted replacement lost the original route")
+		}
+	}
+	if err := bundlegen.Add(lifecycleOpenAPI(t, "2.0.0", route), dir, false); err != nil {
+		t.Fatalf("edit after interruption: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, version, "versions.yaml")); err != nil {
+		t.Errorf("edit did not restore the interrupted layer: %v", err)
 	}
 }
 
@@ -642,18 +716,31 @@ func TestLifecycleConcurrentRetire(t *testing.T) {
 	for _, version := range versions {
 		addLifecycleLayer(t, dir, version, "/v3/echo")
 	}
+	type result struct {
+		version string
+		err     error
+	}
 	start := make(chan struct{})
-	results := make(chan error, len(versions)-1)
+	results := make(chan result, len(versions)-1)
 	for _, version := range versions[:len(versions)-1] {
 		go func() {
 			<-start
-			results <- bundlegen.Retire(dir, version)
+			results <- result{version, bundlegen.Retire(dir, version)}
 		}()
 	}
 	close(start)
+	var contended []string
 	for range len(versions) - 1 {
-		if err := <-results; err != nil {
-			t.Error(err)
+		r := <-results
+		if errors.Is(r.err, os.ErrExist) {
+			contended = append(contended, r.version)
+		} else if r.err != nil {
+			t.Error(r.err)
+		}
+	}
+	for _, version := range contended {
+		if err := bundlegen.Retire(dir, version); err != nil {
+			t.Errorf("retry contended retirement of %s: %v", version, err)
 		}
 	}
 	for i, version := range versions[:len(versions)-1] {

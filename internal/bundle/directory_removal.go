@@ -9,7 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"strings"
+	"path/filepath"
 )
 
 const removalRecordSuffix = ".remove.json"
@@ -23,43 +23,56 @@ type removalRecord struct {
 // StageRemoval binds the staged replacement to the live manifest in a record
 // at the bundle root, where write access also permits replacing the live manifest.
 // The record becomes active when the removed layer moves into staging.
-func StageRemoval(stage, version string, original, replacement []byte) (err error) {
-	record := removalRecord{version, resolutionHash(original), resolutionHash(replacement)}
+func StageRemoval(stage, version string, original, replacement []byte) error {
+	record := removalRecord{Version: version, OriginalHash: resolutionHash(original)}
+	if replacement != nil {
+		record.ReplacementHash = resolutionHash(replacement)
+	}
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(stage+removalRecordSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	return writeEditRecord(stage+removalRecordSuffix, raw)
+}
+
+func writeEditRecord(name string, raw []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(name), TemporaryEntryPrefix+"record-")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		err = errors.Join(err, file.Close())
-		if err != nil {
-			err = errors.Join(err, ClearRemovalRecord(stage))
-		}
-	}()
+	defer os.Remove(file.Name())
+	defer file.Close()
 	if _, err := file.Write(raw); err != nil {
 		return err
 	}
-	return file.Chmod(0o644)
+	if err := file.Chmod(0o644); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), name)
 }
 
 // ClearRemovalRecord removes the root record after publication or rollback.
 func ClearRemovalRecord(stage string) error {
-	name := stage + removalRecordSuffix
+	return removeRecord(stage + removalRecordSuffix)
+}
+
+func removeRecord(name string) error {
 	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove bundle removal record: %w", err)
+		return fmt.Errorf("remove bundle edit record %s: %w", name, err)
 	}
 	return nil
 }
 
-// PendingRemoval describes a layer already moved aside whose replacement
-// resolution.yaml has yet to be installed at the bundle root.
+// PendingRemoval describes an interrupted removal. Resolution is populated
+// while the staged manifest is needed for reads.
 type PendingRemoval struct {
 	Stage      string
 	Version    string
 	Resolution []byte
+	Published  bool
 }
 
 // PendingDirectoryRemoval returns the validated view of an interrupted removal.
@@ -68,25 +81,12 @@ func PendingDirectoryRemoval(dir string) (*PendingRemoval, error) {
 }
 
 func pendingDirectoryRemoval(source directorySource) (*PendingRemoval, error) {
-	entries, err := source.readDir(".")
+	stages, err := stagingDirectories(source)
 	if err != nil {
 		return nil, err
 	}
 	var pending *PendingRemoval
-	for _, entry := range entries {
-		stage := entry.Name()
-		if !entry.IsDir() || !strings.HasPrefix(stage, StagingDirectoryPrefix) {
-			continue
-		}
-		temporary, err := IsTemporaryEntry(entry, func(manifest string) error {
-			return source.lstat(path.Join(stage, manifest))
-		})
-		if err != nil {
-			return nil, err
-		}
-		if !temporary {
-			continue
-		}
+	for _, stage := range stages {
 		removal, err := readPendingRemoval(source, stage)
 		if err != nil {
 			return nil, err
@@ -113,19 +113,6 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("invalid bundle removal record %q: expected a regular file", recordName)
 	}
-	stagedResolution := path.Join(stage, fileResolution)
-	for _, name := range []string{"layer", fileResolution} {
-		info, err := fs.Lstat(source.FS, path.Join(stage, name))
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if (name == "layer" && !info.IsDir()) || (name != "layer" && !info.Mode().IsRegular()) {
-			return nil, fmt.Errorf("invalid bundle removal stage %q: unexpected entry %q", stage, name)
-		}
-	}
 	marker, err := source.readFile(recordName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -138,20 +125,47 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 		return nil, fmt.Errorf("read bundle removal stage %q: %w", stage, err)
 	}
 	version := record.Version
-	if !fs.ValidPath(version) || version == "." || strings.ContainsAny(version, `/\`) {
+	if !validStagedVersion(version) {
 		return nil, fmt.Errorf("invalid layer name in bundle removal stage %q", stage)
 	}
 	if err := source.lstat(version); !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
+	backup, err := fs.Lstat(source.FS, path.Join(stage, "layer"))
+	if err == nil && !backup.IsDir() {
+		return nil, fmt.Errorf("invalid bundle removal stage %q: expected a backup directory", stage)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	pending := &PendingRemoval{Stage: stage, Version: version}
+	manifest := path.Join(stage, fileResolution)
+	staged, err := fs.Lstat(source.FS, manifest)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Publication consumes the staged manifest. A later operator
+		// save is safe if it still has no references to the removed layer.
+		original, err := source.readFile(fileResolution)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		remaining, err := ResolutionWithoutVersion(original, version)
+		if err != nil || remaining != nil {
+			return nil, fmt.Errorf("resolution.yaml still references the removed layer in %q; restore the staged layer before retrying", stage)
+		}
+		pending.Published = true
+		return pending, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if backup == nil || !staged.Mode().IsRegular() {
+		return nil, fmt.Errorf("invalid bundle removal stage %q: expected a backup directory and a regular manifest", stage)
+	}
 	original, err := source.readFile(fileResolution)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	replacement, err := source.readFile(stagedResolution)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil // Publication consumed the staged manifest.
-	}
+	replacement, err := source.readFile(manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +182,8 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 	if expected == nil || !bytes.Equal(replacement, expected) {
 		return nil, fmt.Errorf("staged resolution.yaml in %q differs from the removal derived from the live manifest; restore the staged layer before retrying", stage)
 	}
-	return &PendingRemoval{Stage: stage, Version: version, Resolution: expected}, nil
+	pending.Resolution = expected
+	return pending, nil
 }
 
 func resolutionHash(raw []byte) string {

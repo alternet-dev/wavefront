@@ -33,7 +33,7 @@ func lockUnixDirectory(dir string, edit bool, flock func(int, int) error) (func(
 		if !errors.Is(err, unix.EINTR) {
 			_ = unix.Close(fd)
 			if !edit || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) ||
-				errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
+				errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EBADF) {
 				return lockDirectoryWithMkdir(dir, edit)
 			}
 			return nil, fmt.Errorf("flock: %w", err)

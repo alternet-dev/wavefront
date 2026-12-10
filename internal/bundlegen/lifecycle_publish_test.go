@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -81,5 +82,49 @@ func TestLifecycleRemovalKeepsResolutionWhenLayerMoveFails(t *testing.T) {
 	}
 	if err := original.checkCurrent(path); err != nil {
 		t.Fatalf("original resolution was not restored: %v", err)
+	}
+}
+
+func TestLifecycleRemovalRestoresLayerWhenManifestRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, resolutionName)
+	const previous = "version: 1 # original\n"
+	if err := os.WriteFile(path, []byte(previous), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	original, err := snapshotResolution(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := makeStagingDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage, resolutionName)
+	replacement, err := original.stage(staged, []byte("version: 1 # replacement\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(dir, "old")
+	if err := os.Mkdir(live, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layer, err := os.Stat(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	keep, err := publishDirectoryEdit(dir, stage, "old", original, replacement)
+	if keep || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "publish resolution.yaml") {
+		t.Fatalf("publishDirectoryEdit: keep stage = %t, error = %v", keep, err)
+	}
+	got, err := os.Stat(live)
+	if err != nil || !os.SameFile(layer, got) {
+		t.Errorf("original layer was not restored: %v", err)
+	}
+	if err := original.checkCurrent(path); err != nil {
+		t.Errorf("live resolution changed: %v", err)
 	}
 }

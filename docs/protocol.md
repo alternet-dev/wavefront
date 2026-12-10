@@ -46,8 +46,10 @@ The bundle root reserves the `.wavefront-tmp-` prefix for staging entries.
 skip those entries unless the entry is a directory with its own
 `versions.yaml` at the top level, which identifies an existing layer.
 `add --force` can replace an existing layer with that prefix.
-Private CLI staging directories use the `.wavefront-tmp-stage-` name
-prefix and are skipped when the reader lacks access to inspect them.
+Private CLI staging directories have a companion marker at the bundle
+root. Readers can skip an inaccessible staging directory when this marker
+identifies it. An inaccessible unmarked directory with the reserved
+prefix produces a read error.
 
 Per-version proto packages are version-namespaced (the `wavefront.gen.v<version>`
 convention) so layers are disjoint by construction. `bundle.Load` additionally

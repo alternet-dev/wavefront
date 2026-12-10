@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"time"
@@ -23,10 +24,6 @@ import (
 func Pack(bundleDir, output string) error {
 	if err := Verify(bundleDir); err != nil {
 		return fmt.Errorf("verify source bundle: %w", err)
-	}
-	pending, err := bundle.PendingDirectoryRemoval(bundleDir)
-	if err != nil {
-		return fmt.Errorf("read staged removal: %w", err)
 	}
 	if err := outputOutsideBundle(bundleDir, output); err != nil {
 		return err
@@ -42,7 +39,9 @@ func Pack(bundleDir, output string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := writePackedBundle(tmp, bundleDir, pending); err != nil {
+	if err := readPackView(bundleDir, func(view packView) error {
+		return writePackedBundle(tmp, bundleDir, view)
+	}); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -113,70 +112,76 @@ func pathWithin(dir string, ancestor os.FileInfo) (bool, error) {
 
 type packedFile struct {
 	name string
+	rel  string
 	info fs.FileInfo
 }
 
-func writePackedBundle(dst *os.File, bundleDir string, pending *bundle.PendingRemoval) error {
+func writePackedBundle(dst *os.File, bundleDir string, view packView) error {
 	var files []packedFile
 	var totalBytes int64
 	var entryCount int
-	err := filepath.WalkDir(bundleDir, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if name != bundleDir && filepath.Dir(name) == filepath.Clean(bundleDir) {
-			if pending != nil && entry.IsDir() && entry.Name() == pending.Version {
-				return filepath.SkipDir
-			}
-			temporary, err := bundle.IsTemporaryEntry(entry, func(manifest string) error {
-				_, err := os.Lstat(filepath.Join(name, manifest))
-				return err
-			})
+	walk := func(root, prefix string) error {
+		return filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if temporary {
-				if entry.IsDir() {
-					return filepath.SkipDir
+			if prefix == "" && name != root && filepath.Dir(name) == filepath.Clean(root) {
+				temporary, err := bundle.IsTemporaryEntry(entry, func(rel string) error {
+					_, err := os.Lstat(filepath.Join(bundleDir, rel))
+					return err
+				})
+				if err != nil {
+					return err
 				}
-				return nil
+				if temporary {
+					if entry.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
 			}
-		}
-		entryCount++
-		if entryCount > maxPackEntries {
-			return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
-		}
-		if name != bundleDir {
-			rel, _ := filepath.Rel(bundleDir, name)
-			relSlash := filepath.ToSlash(rel)
-			if len(relSlash) > maxPackPathBytes {
-				return fmt.Errorf("bundle entry path %s exceeds %d bytes", relSlash, maxPackPathBytes)
+			entryCount++
+			if entryCount > maxPackEntries {
+				return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
 			}
-			if !entry.IsDir() {
-				info, e := entry.Info()
-				if e != nil {
-					return e
+			if name != root || prefix != "" {
+				rel, _ := filepath.Rel(root, name)
+				relSlash := path.Join(prefix, filepath.ToSlash(rel))
+				if len(relSlash) > maxPackPathBytes {
+					return fmt.Errorf("bundle entry path %s exceeds %d bytes", relSlash, maxPackPathBytes)
 				}
-				if !info.Mode().IsRegular() {
-					return fmt.Errorf("bundle entry %s is not a regular file", name)
+				if !entry.IsDir() {
+					info, e := entry.Info()
+					if e != nil {
+						return e
+					}
+					if !info.Mode().IsRegular() {
+						return fmt.Errorf("bundle entry %s is not a regular file", name)
+					}
+					size := info.Size()
+					if view.resolution != nil && relSlash == resolutionName {
+						size = int64(len(view.resolution))
+					}
+					if size > maxPackBytes || totalBytes > maxPackBytes-size {
+						return fmt.Errorf("bundle exceeds %d bytes", maxPackBytes)
+					}
+					totalBytes += size
+					files = append(files, packedFile{name: name, rel: relSlash, info: info})
 				}
-				size := info.Size()
-				if pending != nil && relSlash == resolutionName {
-					size = int64(len(pending.Resolution))
-				}
-				if size > maxPackBytes || totalBytes > maxPackBytes-size {
-					return fmt.Errorf("bundle exceeds %d bytes", maxPackBytes)
-				}
-				totalBytes += size
-				files = append(files, packedFile{name: name, info: info})
 			}
-		}
-		return nil
-	})
-	if err != nil {
+			return nil
+		})
+	}
+	if err := walk(bundleDir, ""); err != nil {
 		return err
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
+	if view.replacement != nil {
+		backup := filepath.Join(bundleDir, view.replacement.Stage, bundle.PreviousLayerDirectory)
+		if err := walk(backup, view.replacement.Version); err != nil {
+			return err
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 	gz := gzip.NewWriter(dst)
 	gz.ModTime, gz.OS = time.Time{}, 255
 	tw := tar.NewWriter(gz)
@@ -194,14 +199,13 @@ func writePackedBundle(dst *os.File, bundleDir string, pending *bundle.PendingRe
 			f.Close()
 			return fmt.Errorf("bundle entry %s changed while packing", file.name)
 		}
-		rel, _ := filepath.Rel(bundleDir, file.name)
 		size := info.Size()
 		var input io.Reader = f
-		if pending != nil && rel == resolutionName {
-			size = int64(len(pending.Resolution))
-			input = bytes.NewReader(pending.Resolution)
+		if view.resolution != nil && file.rel == resolutionName {
+			size = int64(len(view.resolution))
+			input = bytes.NewReader(view.resolution)
 		}
-		if err := tw.WriteHeader(&tar.Header{Name: filepath.ToSlash(rel), Mode: int64(info.Mode().Perm()), Size: size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}); err != nil {
+		if err := tw.WriteHeader(&tar.Header{Name: file.rel, Mode: int64(info.Mode().Perm()), Size: size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}); err != nil {
 			f.Close()
 			return err
 		}

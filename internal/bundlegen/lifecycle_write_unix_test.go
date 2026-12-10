@@ -114,10 +114,19 @@ func TestLifecycleWriteLimitHelper(t *testing.T) {
 }
 
 func TestLifecycleRetirePreservesOperatorEdit(t *testing.T) {
+	testLifecyclePreservesOperatorEdit(t, bundlegen.Retire, "1.0.0")
+}
+
+func TestLifecycleRemovePreservesOperatorEdit(t *testing.T) {
+	testLifecyclePreservesOperatorEdit(t, bundlegen.Remove, "2.0.0")
+}
+
+func testLifecyclePreservesOperatorEdit(t *testing.T, edit func(string, string) error, validationLayer string) {
+	t.Helper()
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
 	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
-	openapi := filepath.Join(dir, "1.0.0", "openapi.json")
+	openapi := filepath.Join(dir, validationLayer, "openapi.json")
 	raw := readLifecycleFile(t, openapi)
 	if err := os.Remove(openapi); err != nil {
 		t.Fatal(err)
@@ -125,9 +134,13 @@ func TestLifecycleRetirePreservesOperatorEdit(t *testing.T) {
 	if err := unix.Mkfifo(openapi, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bundletest.WriteResolution(t, dir, "version: 1\n")
+	initial := "version: 1\n"
+	if validationLayer == "2.0.0" {
+		initial += "overrides: [{contract_version: 1.0.0, route: {target: legacy}}]\n"
+	}
+	bundletest.WriteResolution(t, dir, initial)
 	result := make(chan error, 1)
-	go func() { result <- bundlegen.Retire(dir, "1.0.0") }()
+	go func() { result <- edit(dir, "1.0.0") }()
 	var fd int
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -137,8 +150,8 @@ func TestLifecycleRetirePreservesOperatorEdit(t *testing.T) {
 			break
 		}
 		select {
-		case retireErr := <-result:
-			t.Fatalf("Retire stopped before validation: %v", retireErr)
+		case editErr := <-result:
+			t.Fatalf("Edit stopped before validation: %v", editErr)
 		default:
 		}
 		if !errors.Is(err, unix.ENXIO) || time.Now().After(deadline) {
@@ -159,10 +172,13 @@ func TestLifecycleRetirePreservesOperatorEdit(t *testing.T) {
 	select {
 	case err := <-result:
 		if err == nil || !strings.Contains(err.Error(), "resolution.yaml changed") {
-			t.Errorf("Retire returned %v, want a resolution conflict", err)
+			t.Errorf("Edit returned %v, want a resolution conflict", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("Retire did not return")
+		t.Fatal("Edit did not return")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "1.0.0", "versions.yaml")); err != nil {
+		t.Errorf("operator edit displaced the live layer: %v", err)
 	}
 	if got := string(readLifecycleFile(t, filepath.Join(dir, "resolution.yaml"))); got != saved {
 		t.Errorf("operator edit was overwritten: %q", got)
@@ -249,6 +265,33 @@ func TestLifecycleReportsBackupCleanupFailure(t *testing.T) {
 	}
 }
 
+func TestLifecycleRefusesInaccessiblePrefixedLayer(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions must prevent traversal")
+	}
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	layer := filepath.Join(dir, bundle.StagingDirectoryPrefix+"legacy")
+	if err := os.Rename(filepath.Join(dir, "1.0.0"), layer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(layer, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(layer, 0o755); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := bundle.Load(dir); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Load error = %v, want a layer access error", err)
+	}
+	if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "bundle.tar.gz")); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Pack error = %v, want a layer access error", err)
+	}
+}
+
 func TestLifecycleIgnoresInaccessibleStagingDirectory(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("directory permissions must prevent traversal")
@@ -256,6 +299,9 @@ func TestLifecycleIgnoresInaccessibleStagingDirectory(t *testing.T) {
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
 	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"leftover")
+	if err := os.WriteFile(stage+bundle.StageMarkerSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(stage, 0o000); err != nil {
 		t.Fatal(err)
 	}

@@ -314,22 +314,31 @@ func ReadFiles(bundlePath string, names ...string) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if directory, ok := source.(directorySource); ok && slices.Contains(names, fileResolution) {
-		pending, err := pendingDirectoryRemoval(directory)
-		if err != nil {
-			return nil, &ReadError{File: bundlePath, Err: err}
-		}
-		if pending != nil {
-			source = directoryEdit{directory, pending.Resolution, pending.Version}
-		}
-	}
 	files := make([][]byte, len(names))
-	for i, name := range names {
-		data, err := source.readFile(name)
-		if err != nil {
-			return nil, &ReadError{File: name, Err: err}
+	read := func() error {
+		if directory, ok := source.(directorySource); ok {
+			view, err := readDirectoryEdit(directory, slices.Contains(names, fileResolution))
+			if err != nil {
+				return &ReadError{File: bundlePath, Err: err}
+			}
+			source = view
 		}
-		files[i] = data
+		for i, name := range names {
+			data, err := source.readFile(name)
+			if err != nil {
+				return &ReadError{File: name, Err: err}
+			}
+			files[i] = data
+		}
+		return nil
+	}
+	if _, directory := source.(directorySource); directory {
+		err = ReadDirectory(bundlePath, read)
+	} else {
+		err = read()
+	}
+	if err != nil {
+		return nil, err
 	}
 	return files, nil
 }

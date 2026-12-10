@@ -15,7 +15,6 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -475,35 +474,29 @@ func Load(bundlePath string) (*Bundle, error) {
 	if _, directory := source.(directorySource); !directory {
 		return load(source, bundlePath)
 	}
-	unlock, err := lockDirectory(bundlePath, false)
-	if err != nil {
-		return nil, &ReadError{File: bundlePath, Err: err}
-	}
-	defer unlock()
-
-	b, err := load(source, bundlePath)
-	// On Windows a removal can finish between discovering a layer and
-	// opening its files. Discover the live layers again if that happens.
-	if errors.Is(err, fs.ErrNotExist) {
-		return load(source, bundlePath)
-	}
-	return b, err
-}
-
-func load(source bundleSource, bundlePath string) (*Bundle, error) {
-	layerNames, err := layerDirs(source, bundlePath)
+	var b *Bundle
+	err = ReadDirectory(bundlePath, func() error {
+		var err error
+		b, err = load(source, bundlePath)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	return b, nil
+}
+
+func load(source bundleSource, bundlePath string) (*Bundle, error) {
 	if directory, ok := source.(directorySource); ok {
-		pending, err := pendingDirectoryRemoval(directory)
+		view, err := readDirectoryEdit(directory, true)
 		if err != nil {
 			return nil, &ReadError{File: bundlePath, Err: err}
 		}
-		if pending != nil {
-			layerNames = slices.DeleteFunc(layerNames, func(name string) bool { return name == pending.Version })
-			source = directoryEdit{directory, pending.Resolution, pending.Version}
-		}
+		source = view
+	}
+	layerNames, err := layerDirs(source, bundlePath)
+	if err != nil {
+		return nil, err
 	}
 
 	resolutionMap, rerr := loadResolution(source)

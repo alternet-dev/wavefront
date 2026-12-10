@@ -435,7 +435,7 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	} else if err := os.MkdirAll(bundleDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory: %w", err)
 	}
-	unlock, err := lockBundleForEdit(bundleDir)
+	unlock, _, err := lockBundleForEdit(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -450,8 +450,8 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	if exists {
 		if reserved {
 			// A prefixed directory with a manifest is an existing layer.
-			temporary, err := bundle.IsTemporaryEntry(fs.FileInfoToDirEntry(info), func(manifest string) error {
-				_, err := os.Lstat(filepath.Join(layerDir, manifest))
+			temporary, err := bundle.IsTemporaryEntry(fs.FileInfoToDirEntry(info), func(name string) error {
+				_, err := os.Lstat(filepath.Join(bundleDir, name))
 				return err
 			})
 			if err != nil {
@@ -476,7 +476,12 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	}
 	keepStage := false
 	defer func() {
-		if !keepStage {
+		if keepStage {
+			return
+		}
+		if exists {
+			err = errors.Join(err, finishReplacement(stage))
+		} else {
 			err = errors.Join(err, cleanStage(stage))
 		}
 	}()

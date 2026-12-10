@@ -1,13 +1,11 @@
 package bundlegen_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -1339,9 +1337,8 @@ const sampleOpenAPIExtraRoute = `{
   }
 }`
 
-// TestAddForceOverwritesExistingVersion is the inverse of
-// TestAddForceOverwritesExistingVersion checks that replacement publishes
-// the new layer or preserves the original when atomic exchange is unavailable.
+// TestAddForceOverwritesExistingVersion checks that forced replacement
+// publishes the complete new layer on platforms with either rename method.
 func TestAddForceOverwritesExistingVersion(t *testing.T) {
 	in1 := writeOpenAPI(t, sampleOpenAPI)
 	in2 := writeOpenAPI(t, sampleOpenAPIExtraRoute)
@@ -1363,15 +1360,6 @@ func TestAddForceOverwritesExistingVersion(t *testing.T) {
 	post, err := os.ReadFile(versionsPath)
 	if err != nil {
 		t.Fatalf("read versions.yaml after force re-add: %v", err)
-	}
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		if replaceErr == nil || !strings.Contains(replaceErr.Error(), "atomic directory exchange is unsupported") {
-			t.Errorf("replacement error = %v, want unsupported atomic exchange", replaceErr)
-		}
-		if !bytes.Equal(post, pre) {
-			t.Error("failed replacement changed the layer")
-		}
-		return
 	}
 	if replaceErr != nil {
 		t.Fatalf("second Add with force=true: %v", replaceErr)
