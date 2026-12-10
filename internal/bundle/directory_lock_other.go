@@ -2,11 +2,6 @@
 
 package bundle
 
-import "errors"
-
-func lockDirectory(_ string, edit bool) (func(), error) {
-	if edit {
-		return nil, errors.New("directory bundle edits are unsupported on this platform")
-	}
-	return func() {}, nil
+func lockDirectory(dir string, edit bool) (func(), error) {
+	return lockDirectoryWithMkdir(dir, edit)
 }

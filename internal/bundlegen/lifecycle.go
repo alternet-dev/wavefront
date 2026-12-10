@@ -21,7 +21,7 @@ const resolutionName = "resolution.yaml"
 
 // Retire appends a transform override targeting the immediate newer layer.
 func Retire(bundleDir, version string) error {
-	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	unlock, err := lockBundleForEdit(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -71,7 +71,7 @@ func Retire(bundleDir, version string) error {
 // Remove deletes the oldest layer and its overrides, provided at least one
 // layer remains and no remaining transform targets the removed version.
 func Remove(bundleDir, version string) error {
-	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	unlock, err := lockBundleForEdit(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -307,13 +307,6 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err e
 	if err := bundle.ValidateDirectoryEdit(dir, raw, removedLayer); err != nil {
 		return err
 	}
-	if changed && removedLayer != "" {
-		// The intermediate state must also load if the process stops
-		// after publishing resolution.yaml and before moving the layer.
-		if err := bundle.ValidateDirectoryEdit(dir, raw, ""); err != nil {
-			return fmt.Errorf("validate resolution before removing layer: %w", err)
-		}
-	}
 
 	stage, err := makeStagingDirectory(dir)
 	if err != nil {
@@ -330,6 +323,16 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err e
 		replacement, err = r.original.stage(filepath.Join(stage, resolutionName), raw)
 		if err != nil {
 			return err
+		}
+		if removedLayer != "" {
+			if err := bundle.StageRemoval(stage, removedLayer, r.original.data); err != nil {
+				return fmt.Errorf("record staged removal: %w", err)
+			}
+			// A read-only runtime may run under a different user. The staged
+			// manifest keeps the permissions of the original manifest.
+			if err := os.Chmod(stage, 0o755); err != nil {
+				return fmt.Errorf("make staged removal available to readers: %w", err)
+			}
 		}
 	}
 	keepStage, err = publishDirectoryEdit(dir, stage, removedLayer, r.original, replacement)
@@ -367,52 +370,77 @@ func (r resolutionFile) stage(path string, raw []byte) (resolutionFile, error) {
 	return resolutionFile{raw, info}, nil
 }
 
-// publishDirectoryEdit keeps the backup on disk if restoring resolution fails.
+// publishDirectoryEdit keeps staging on disk if restoring the moved layer fails.
 func publishDirectoryEdit(dir, stage, removedLayer string, original, replacement resolutionFile) (bool, error) {
 	path := filepath.Join(dir, resolutionName)
-	previous := filepath.Join(stage, "previous-resolution.yaml")
-	if removedLayer != "" && replacement.info != nil && original.info != nil {
-		if err := os.Link(path, previous); err != nil {
-			return false, fmt.Errorf("back up resolution.yaml: %w", err)
-		}
-	}
 	if err := original.checkCurrent(path); err != nil {
 		return false, err
 	}
-	if replacement.info != nil {
+	if removedLayer == "" {
 		if err := os.Rename(filepath.Join(stage, resolutionName), path); err != nil {
 			return false, fmt.Errorf("publish resolution.yaml: %w", err)
 		}
-	}
-	if removedLayer == "" {
 		return false, nil
 	}
-	if replacement.info != nil {
-		// An editor may have saved a new override since the manifest rename.
-		if err := replacement.checkCurrent(path); err != nil {
-			return false, err
-		}
+	liveLayer, stagedLayer := filepath.Join(dir, removedLayer), filepath.Join(stage, "layer")
+	if err := os.Rename(liveLayer, stagedLayer); err != nil {
+		return false, fmt.Errorf("move removed layer %q into staging: %w", removedLayer, err)
 	}
-	err := os.Rename(filepath.Join(dir, removedLayer), filepath.Join(stage, "layer"))
-	if err == nil {
-		return false, nil
-	}
-	err = fmt.Errorf("move removed layer %q into staging: %w", removedLayer, err)
 	if replacement.info == nil {
-		return false, err
+		return false, nil
 	}
-	restoreErr := replacement.checkCurrent(path)
-	if restoreErr == nil {
-		if original.info == nil {
-			restoreErr = os.Remove(path)
-		} else {
-			restoreErr = os.Rename(previous, path)
+	// The moved layer activates the staged manifest for directory readers.
+	// Keep a concurrent operator save and restore the layer on failure.
+	err := original.checkCurrent(path)
+	if err == nil {
+		err = os.Rename(filepath.Join(stage, resolutionName), path)
+		if err == nil {
+			return false, nil
 		}
+		err = fmt.Errorf("publish resolution.yaml: %w", err)
 	}
-	if restoreErr != nil {
-		return true, errors.Join(err, fmt.Errorf("restore resolution.yaml (staging directory %s): %w", stage, restoreErr))
+	if restoreErr := os.Rename(stagedLayer, liveLayer); restoreErr != nil {
+		return true, errors.Join(err, fmt.Errorf("restore layer %q from %s: %w", removedLayer, stage, restoreErr))
 	}
 	return false, err
+}
+
+// lockBundleForEdit restores an interrupted removal before starting a new edit.
+func lockBundleForEdit(dir string) (func(), error) {
+	unlock, err := bundle.LockDirectoryForEdit(dir)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := bundle.PendingDirectoryRemoval(dir)
+	if err == nil && pending != nil {
+		stage := filepath.Join(dir, pending.Stage)
+		if err = os.Rename(filepath.Join(stage, "layer"), filepath.Join(dir, pending.Version)); err == nil {
+			err = cleanStage(stage)
+		}
+	}
+	if err != nil {
+		unlock()
+		return nil, fmt.Errorf("recover interrupted bundle removal: %w", err)
+	}
+	return unlock, nil
+}
+
+func replaceLayer(staged, live string, exchange func(string, string) error) (bool, error) {
+	if err := exchange(staged, live); err == nil {
+		return false, nil
+	}
+	backup := filepath.Join(filepath.Dir(staged), "previous-layer")
+	if err := os.Rename(live, backup); err != nil {
+		return false, fmt.Errorf("move existing layer %q into staging: %w", filepath.Base(live), err)
+	}
+	if err := os.Rename(staged, live); err != nil {
+		err = fmt.Errorf("publish replacement layer %q: %w", filepath.Base(live), err)
+		if restoreErr := os.Rename(backup, live); restoreErr != nil {
+			return true, errors.Join(err, fmt.Errorf("restore layer from %s: %w", backup, restoreErr))
+		}
+		return false, err
+	}
+	return false, nil
 }
 
 func makeStagingDirectory(bundleDir string) (string, error) {

@@ -4,6 +4,7 @@ package bundlegen
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	cryptorand "crypto/rand"
 	"fmt"
@@ -35,12 +36,16 @@ func Pack(bundleDir, output string) error {
 	if err := Verify(bundleDir); err != nil {
 		return fmt.Errorf("verify source bundle: %w", err)
 	}
+	pending, err := bundle.PendingDirectoryRemoval(bundleDir)
+	if err != nil {
+		return fmt.Errorf("read staged removal: %w", err)
+	}
 	tmp, err := os.CreateTemp("", ".wavefront-bundle-*.tar.gz")
 	if err != nil {
 		return fmt.Errorf("create archive: %w", err)
 	}
 	defer os.Remove(tmp.Name())
-	if err := writePackedBundle(tmp, root); err != nil {
+	if err := writePackedBundle(tmp, root, pending); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -91,7 +96,7 @@ func outputOutsideBundle(bundleDir, output string) error {
 	return nil
 }
 
-func writePackedBundle(dst *os.File, root int) error {
+func writePackedBundle(dst *os.File, root int, pending *bundle.PendingRemoval) error {
 	gz, err := gzip.NewWriterLevel(dst, gzip.BestCompression)
 	if err != nil {
 		return err
@@ -99,7 +104,7 @@ func writePackedBundle(dst *os.File, root int) error {
 	gz.ModTime, gz.OS = time.Time{}, 255
 	tw := tar.NewWriter(gz)
 	var state packState
-	if err := writeDir(tw, root, "", &state); err != nil {
+	if err := writeDir(tw, root, "", &state, pending); err != nil {
 		return err
 	}
 	if err := tw.Close(); err != nil {
@@ -111,7 +116,7 @@ func writePackedBundle(dst *os.File, root int) error {
 	return nil
 }
 
-func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
+func writeDir(tw *tar.Writer, dir int, prefix string, state *packState, pending *bundle.PendingRemoval) error {
 	copyFD, err := unix.Dup(dir)
 	if err != nil {
 		return err
@@ -125,6 +130,9 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
 		if prefix == "" {
+			if pending != nil && entry.Name() == pending.Version {
+				continue
+			}
 			temporary, err := bundle.IsTemporaryEntry(entry, func(manifest string) error {
 				fd, err := unix.Openat(dir, entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 				if err != nil {
@@ -163,7 +171,7 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
 			return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			err = writeDir(tw, fd, name+"/", state)
+			err = writeDir(tw, fd, name+"/", state, nil)
 			unix.Close(fd)
 			if err != nil {
 				return err
@@ -174,17 +182,25 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
 			unix.Close(fd)
 			return fmt.Errorf("bundle entry %s is not a regular file", name)
 		}
-		if st.Size < 0 || st.Size > maxPackBytes || state.totalBytes > maxPackBytes-st.Size {
+		size := st.Size
+		if pending != nil && name == resolutionName {
+			size = int64(len(pending.Resolution))
+		}
+		if size < 0 || size > maxPackBytes || state.totalBytes > maxPackBytes-size {
 			unix.Close(fd)
 			return fmt.Errorf("bundle exceeds %d bytes", maxPackBytes)
 		}
 		src := os.NewFile(uintptr(fd), name)
-		h := &tar.Header{Name: name, Mode: int64(st.Mode & 0o777), Size: st.Size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}
+		h := &tar.Header{Name: name, Mode: int64(st.Mode & 0o777), Size: size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}
 		if err := tw.WriteHeader(h); err != nil {
 			src.Close()
 			return err
 		}
-		_, copyErr := io.Copy(tw, src)
+		var input io.Reader = src
+		if pending != nil && name == resolutionName {
+			input = bytes.NewReader(pending.Resolution)
+		}
+		_, copyErr := io.Copy(tw, input)
 		closeErr := src.Close()
 		if copyErr != nil {
 			return copyErr
@@ -192,7 +208,7 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState) error {
 		if closeErr != nil {
 			return closeErr
 		}
-		state.totalBytes += st.Size
+		state.totalBytes += size
 	}
 	return nil
 }

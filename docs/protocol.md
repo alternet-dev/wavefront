@@ -36,14 +36,16 @@ and other characters lexically. This keeps date-style names in
 chronological order. Break ties lexically by full name.
 
 Mixed-name comparisons can conflict with semantic-version precedence.
-To preserve the order within each group, sort semantic versions and
-other names separately. Merge the lists oldest first by comparing the
-full names of the first remaining version in each list.
+The bundle lists semantic versions and other names by merging their
+sorted lists, comparing the full names at the head of each list. When
+this order cannot satisfy every comparison, `retire` and `remove` refuse
+the edit because there is no consistent version order.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for staging entries.
 `add` rejects new versions with that prefix. Loading, editing, and packing
 skip those entries unless the entry is a directory with its own
 `versions.yaml` at the top level, which identifies an existing layer.
+`add --force` can replace an existing layer with that prefix.
 Private CLI staging directories use the `.wavefront-tmp-stage-` name
 prefix and are skipped when the reader lacks access to inspect them.
 
@@ -81,9 +83,10 @@ method)` is invalid — the binding would be ambiguous.
 `route`, `method`, `request_message`, `response_message` are the binding.
 When generating a layer, `add` requires OpenAPI path keys to start with
 `/` and contain no control characters.
-The loader ignores leading whitespace in manifest routes for compatibility
-with older bundles and preserves trailing whitespace. Cardinality is
-**1:1** — exactly one upstream call per inbound request, and
+The loader trims surrounding whitespace from manifest routes by default.
+An entry with `route_exact: true` binds the path with its whitespace
+intact. `add` emits this option only when trimming would change the path.
+Each binding maps an inbound request to exactly one upstream call, and
 the inbound `(URL.Path, Method)` must match a contract's `(route, method)`
 verbatim. A request that doesn't match any binding — unknown path, or known
 path with a wrong method — returns `unknown_route` 404 (see the error

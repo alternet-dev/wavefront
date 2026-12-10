@@ -158,9 +158,10 @@ request.
   mechanics apply.
 - **Add a new contract version.** Generate a new layer with
   `wavefront-bundle add`, commit, redeploy. `add` never rewrites existing
-  layers by default. Replacing a draft layer with `add --force` requires
-  atomic directory exchange on the bundle filesystem, supported on Linux
-  and macOS.
+  layers by default. `add --force` stages the replacement before publishing
+  it. It uses atomic directory exchange where available. With ordinary
+  renames it keeps the old layer in staging and restores it if the new
+  layer cannot be installed.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
   transform override in `resolution.yaml` targeting the next newer version.
   It preserves existing overrides and comments. Fill the request and response
@@ -173,10 +174,16 @@ request.
   owner, and group of an existing `resolution.yaml` on Unix. Save manual
   routing edits before running either command. If the command detects a
   newer save during validation, it asks you to retry with the current file.
-  Removal publishes the manifest first. If interrupted before the layer
-  moves, run `remove` again to finish. Until then the version being removed
-  uses the default backend. When cleanup fails after publication, the
-  error names the staging directory that still needs cleanup.
+  Removal stages the new manifest before moving the layer. As soon as the
+  layer moves, directory loads and packing use the staged manifest until it
+  is published. If publication fails, the command restores the layer.
+  After an interruption, retry the command to finish. When cleanup fails
+  after publication, the error names the staging directory that still needs
+  cleanup.
+- **Recover an interrupted edit on a filesystem without advisory locks.**
+  The CLI coordinates writers there with an empty `.wavefront-tmp-edit-lock`
+  directory. If it remains after an interruption, confirm that no editor
+  is running, delete the empty lock directory, and retry the edit.
 - **Route a version to a legacy backend.** Add the legacy backend to
   `WAVEFRONT_TARGETS`, then put a `route` override for that version in
   `resolution.yaml` selecting the named target. Other versions are

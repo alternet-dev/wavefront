@@ -251,9 +251,6 @@ func loadAndPrevalidate(openapiSrc string) (raw []byte, doc openAPI, version str
 	if version == "" {
 		return nil, openAPI{}, "", fmt.Errorf("openapi info.version is required (it is the contract version)")
 	}
-	if strings.HasPrefix(version, bundle.TemporaryEntryPrefix) {
-		return nil, openAPI{}, "", fmt.Errorf("contract version %q begins with the reserved prefix %q", version, bundle.TemporaryEntryPrefix)
-	}
 	if !safeLayerName(version) {
 		return nil, openAPI{}, "", fmt.Errorf("contract version %q is not a usable directory name", version)
 	}
@@ -401,6 +398,9 @@ func renderVersionsYAML(version string, entries []contractEntry) (string, error)
 		fmt.Fprintf(&b, "  - contract_version: %q\n", version)
 		b.WriteString("    route: ")
 		b.Write(route)
+		if strings.TrimSpace(e.Route) != e.Route {
+			b.WriteString("    route_exact: true\n")
+		}
 		fmt.Fprintf(&b, "    method: %s\n", e.Method)
 		fmt.Fprintf(&b, "    request_message: %s\n", e.RequestMessage)
 		fmt.Fprintf(&b, "    response_message: %s\n", e.ResponseMessage)
@@ -429,7 +429,7 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory: %w", err)
 	}
-	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	unlock, err := lockBundleForEdit(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -438,6 +438,24 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	layerDir := filepath.Join(bundleDir, version)
 	info, err := os.Lstat(layerDir)
 	exists := err == nil
+	if !exists && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", layerDir, err)
+	}
+	if strings.HasPrefix(version, bundle.TemporaryEntryPrefix) {
+		temporary := true
+		if exists {
+			temporary, err = bundle.IsTemporaryEntry(fs.FileInfoToDirEntry(info), func(manifest string) error {
+				_, err := os.Lstat(filepath.Join(layerDir, manifest))
+				return err
+			})
+			if err != nil {
+				return fmt.Errorf("check existing layer %q: %w", version, err)
+			}
+		}
+		if temporary {
+			return fmt.Errorf("contract version %q begins with the reserved prefix %q", version, bundle.TemporaryEntryPrefix)
+		}
+	}
 	if exists {
 		if !force {
 			return fmt.Errorf("version %q already exists in the bundle; frozen versions are immutable", version)
@@ -445,14 +463,17 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 		if !info.IsDir() {
 			return fmt.Errorf("refusing to overwrite %s: not a directory", layerDir)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("stat %s: %w", layerDir, err)
 	}
 	stage, err := makeStagingDirectory(bundleDir)
 	if err != nil {
 		return fmt.Errorf("stage layer: %w", err)
 	}
-	defer func() { err = errors.Join(err, cleanStage(stage)) }()
+	keepStage := false
+	defer func() {
+		if !keepStage {
+			err = errors.Join(err, cleanStage(stage))
+		}
+	}()
 	stagedLayer := filepath.Join(stage, "layer")
 	if err := os.Mkdir(stagedLayer, 0o755); err != nil {
 		return fmt.Errorf("create staged layer: %w", err)
@@ -476,11 +497,8 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 		}
 	}
 	if exists {
-		if err := exchangeLayers(stagedLayer, layerDir); err != nil {
-			return fmt.Errorf("replace layer %q atomically: %w", version, err)
-		}
-		// The old layer is now inside stage and can be removed safely.
-		return nil
+		keepStage, err = replaceLayer(stagedLayer, layerDir, exchangeLayers)
+		return err
 	}
 	if err := os.Rename(stagedLayer, layerDir); err != nil {
 		return fmt.Errorf("publish layer %q: %w", version, err)

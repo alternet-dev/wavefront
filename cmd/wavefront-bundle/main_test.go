@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -118,15 +117,6 @@ func TestRunAddForceOverwritesExistingLayer(t *testing.T) {
 	post, err := os.ReadFile(versionsPath)
 	if err != nil {
 		t.Fatalf("read versions.yaml after force re-add: %v", err)
-	}
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		if code == 0 || !strings.Contains(stderr.String(), "atomic directory exchange is unsupported") {
-			t.Errorf("add --force: exit %d, output %s", code, stderr.String())
-		}
-		if !bytes.Equal(post, pre) {
-			t.Error("failed replacement changed the layer")
-		}
-		return
 	}
 	if code != 0 {
 		t.Fatalf("add --force: exit %d, output %s", code, stderr.String())

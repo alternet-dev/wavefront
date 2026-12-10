@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"cmp"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,7 +16,7 @@ type semanticVersion struct {
 	prerelease string
 }
 
-func sortVersions(versions []string) {
+func sortVersions(versions []string) error {
 	var semantic []semanticVersion
 	var other []string
 	for _, name := range versions {
@@ -28,17 +29,25 @@ func sortVersions(versions []string) {
 	slices.SortFunc(semantic, compareSemanticVersions)
 	slices.SortFunc(other, compareNaturalNames)
 
-	// Mixed comparisons can conflict with semantic precedence. Merge the
-	// sorted lists by full name at their heads to preserve both list orders.
+	// Merge the sorted lists for display. If a semantic version should
+	// precede a name already emitted from the other list, the requested
+	// comparisons form a cycle and cannot be used for lifecycle edits.
+	var orderErr error
+	var previousOther string
 	for i := range versions {
 		if len(other) == 0 || (len(semantic) > 0 && compareNaturalNames(semantic[0].name, other[0]) < 0) {
 			versions[i] = semantic[0].name
 			semantic = semantic[1:]
+			if orderErr == nil && previousOther != "" && compareNaturalNames(versions[i], previousOther) < 0 {
+				orderErr = fmt.Errorf("no consistent version order: the full-name comparison of %q and %q conflicts with semantic version precedence", versions[i], previousOther)
+			}
 		} else {
 			versions[i] = other[0]
+			previousOther = other[0]
 			other = other[1:]
 		}
 	}
+	return orderErr
 }
 
 func compareSemanticVersions(a, b semanticVersion) int {

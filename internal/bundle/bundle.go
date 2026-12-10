@@ -15,10 +15,10 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -270,13 +270,14 @@ func selectorMatches(rule, request Selectors) bool {
 }
 
 // Versions returns the contract versions present in the bundle, sorted
-// from oldest to newest.
+// from oldest to newest. When version names imply conflicting comparisons,
+// the listing preserves the order within each version format for display.
 func (b *Bundle) Versions() []string {
 	out := make([]string, 0, len(b.byVersion))
 	for cv := range b.byVersion {
 		out = append(out, cv)
 	}
-	sortVersions(out)
+	_ = sortVersions(out)
 	return out
 }
 
@@ -299,6 +300,7 @@ func (b *Bundle) Message(fullName string) (protoreflect.MessageDescriptor, error
 type yamlContract struct {
 	ContractVersion string            `yaml:"contract_version"`
 	Route           string            `yaml:"route"`
+	RouteExact      bool              `yaml:"route_exact"`
 	Method          string            `yaml:"method"`
 	RequestMessage  string            `yaml:"request_message"`
 	ResponseMessage string            `yaml:"response_message"`
@@ -492,6 +494,16 @@ func load(source bundleSource, bundlePath string) (*Bundle, error) {
 	layerNames, err := layerDirs(source, bundlePath)
 	if err != nil {
 		return nil, err
+	}
+	if directory, ok := source.(directorySource); ok {
+		pending, err := pendingDirectoryRemoval(directory)
+		if err != nil {
+			return nil, &ReadError{File: bundlePath, Err: err}
+		}
+		if pending != nil {
+			layerNames = slices.DeleteFunc(layerNames, func(name string) bool { return name == pending.Version })
+			source = directoryEdit{directory, pending.Resolution, pending.Version}
+		}
 	}
 
 	resolutionMap, rerr := loadResolution(source)
@@ -1145,9 +1157,13 @@ func toOps(cv, dir string, raw []yamlOp, reqMsg, respMsg protoreflect.MessageDes
 
 func validateContract(yc yamlContract) (*Contract, error) {
 	cv := strings.TrimSpace(yc.ContractVersion)
+	route := yc.Route
+	if !yc.RouteExact {
+		route = strings.TrimSpace(route)
+	}
 	c := &Contract{
 		contractVersion: cv,
-		route:           strings.TrimLeftFunc(yc.Route, unicode.IsSpace),
+		route:           route,
 		method:          strings.ToUpper(strings.TrimSpace(yc.Method)),
 		requestMessage:  strings.TrimSpace(yc.RequestMessage),
 		responseMessage: strings.TrimSpace(yc.ResponseMessage),

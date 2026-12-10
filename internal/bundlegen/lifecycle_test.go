@@ -2,7 +2,9 @@ package bundlegen_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -123,6 +125,79 @@ overrides:
 	}
 }
 
+func TestLifecycleInterruptedRemoval(t *testing.T) {
+	dir := t.TempDir()
+	const old, current, route = "1.0.0", "2.0.0", "/v3/echo"
+	addLifecycleLayer(t, dir, old, route)
+	addLifecycleLayer(t, dir, current, route)
+	const original = `version: 1
+overrides:
+  - contract_version: 1.0.0
+    tenant: partner
+    route: {target: legacy}
+  - contract_version: 2.0.0
+    tenant: partner
+    route: {target: current}
+`
+	const revised = `version: 1
+overrides:
+  - contract_version: 2.0.0
+    tenant: partner
+    route: {target: current}
+`
+	bundletest.WriteResolution(t, dir, original)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"removal")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	record := fmt.Sprintf(`{"version":%q,"resolution_sha256":"%x"}`, old, sha256.Sum256([]byte(original)))
+	for name, contents := range map[string]string{"remove.json": record, "resolution.yaml": revised} {
+		if err := os.WriteFile(filepath.Join(stage, name), []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := bundle.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectors := bundle.Selectors{Tenant: "partner"}
+	if c, ok := b.Lookup(route, "POST", old, selectors); !ok || c.Target() != "legacy" {
+		t.Error("before the layer move, the old version must keep its selector-scoped route")
+	}
+	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
+		t.Fatal(err)
+	}
+	assertRemoved := func(source string) {
+		t.Helper()
+		b, err := bundle.Load(source)
+		if err != nil {
+			t.Errorf("load after the layer move: %v", err)
+			return
+		}
+		if _, ok := b.Lookup(route, "POST", old, selectors); ok {
+			t.Error("the moved layer still serves requests")
+		}
+		if c, ok := b.Lookup(route, "POST", current, selectors); !ok || c.Target() != "current" {
+			t.Error("the remaining version lost its selector-scoped route")
+		}
+	}
+	assertRemoved(dir)
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Errorf("Pack after the layer move: %v", err)
+	} else {
+		assertRemoved(archive)
+	}
+	if err := bundlegen.Remove(dir, old); err != nil {
+		t.Errorf("retry Remove after interruption: %v", err)
+	} else {
+		assertRemoved(dir)
+		if _, err := os.Stat(stage); !os.IsNotExist(err) {
+			t.Errorf("retry left the interrupted staging directory: %v", err)
+		}
+	}
+}
+
 func TestLifecycleRemoveRefusesIncomingTransform(t *testing.T) {
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
@@ -191,8 +266,6 @@ func TestLifecycleVersionOrder(t *testing.T) {
 		{"mixed natural suffix", []string{"1.2.3-file_1", "1.2.3-z"}},
 		{"mixed natural prefix", []string{"2.0", "v1.0.0"}},
 		{"mixed interleaved", []string{"1.0.0", "build9", "v2.0.0"}},
-		{"mixed prefix cycle", []string{"2024-11", "v1.0.0", "2.0.0", "v2025.1.0"}},
-		{"mixed prerelease cycle", []string{"1.02.3", "1.2.3-file_1", "1.2.3-z", "1.2.3", "1.2.4"}},
 		{"natural", []string{"build9", "build10", "build11"}},
 		{"date", []string{"2024-11", "2025-01", "2026-06"}},
 	} {
@@ -229,6 +302,43 @@ func TestLifecycleVersionOrder(t *testing.T) {
 			}
 			if got := b.Versions(); !slices.Equal(got, tc.want[1:]) {
 				t.Errorf("Versions after Remove = %v, want %v", got, tc.want[1:])
+			}
+		})
+	}
+}
+
+func TestLifecycleRefusesCyclicVersionOrder(t *testing.T) {
+	for _, versions := range [][]string{
+		{"2024-11", "v1.0.0", "2.0.0", "v2025.1.0"},
+		{"1.02.3", "1.2.3-file_1", "1.2.3-z", "1.2.3", "1.2.4"},
+	} {
+		t.Run(versions[0], func(t *testing.T) {
+			dir := t.TempDir()
+			for _, version := range versions {
+				addLifecycleLayer(t, dir, version, "/v3/echo")
+			}
+			b, err := bundle.Load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := b.Versions(); !slices.Equal(got, versions) {
+				t.Errorf("Versions = %v, want %v", got, versions)
+			}
+			for _, edit := range []struct {
+				name string
+				run  func(string, string) error
+			}{{"Retire", bundlegen.Retire}, {"Remove", bundlegen.Remove}} {
+				if err := edit.run(dir, versions[0]); err == nil || !strings.Contains(err.Error(), "no consistent version order") {
+					t.Errorf("%s error = %v, want inconsistent order error", edit.name, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "resolution.yaml")); !os.IsNotExist(err) {
+					t.Errorf("%s changed resolution.yaml: %v", edit.name, err)
+				}
+			}
+			for _, version := range versions {
+				if _, err := os.Stat(filepath.Join(dir, version)); err != nil {
+					t.Errorf("edit changed layer %q: %v", version, err)
+				}
 			}
 		})
 	}
@@ -275,7 +385,8 @@ func TestLifecycleIgnoresTemporaryEntries(t *testing.T) {
 
 func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
 	dir := t.TempDir()
-	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	const replacedRoute = "/v3/replaced"
+	addLifecycleLayer(t, dir, "1.0.0", replacedRoute)
 	addLifecycleLayer(t, dir, "legacy", "/v3/echo")
 	legacy := lifecycleTempPrefix + "legacy"
 	manifest := filepath.Join(dir, "legacy", "versions.yaml")
@@ -286,6 +397,9 @@ func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
 	}
 	if err := os.Rename(filepath.Join(dir, "legacy"), filepath.Join(dir, legacy)); err != nil {
 		t.Fatal(err)
+	}
+	if err := bundlegen.Add(lifecycleOpenAPI(t, legacy, replacedRoute), dir, true); err != nil {
+		t.Errorf("Add --force on existing prefixed layer: %v", err)
 	}
 
 	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
@@ -298,7 +412,7 @@ func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
 			t.Errorf("Load %s: %v", source, err)
 			continue
 		}
-		if _, ok := b.Lookup("/v3/echo", "POST", legacy); !ok {
+		if _, ok := b.Lookup(replacedRoute, "POST", legacy); !ok {
 			t.Errorf("Load %s lost the binding for %q", source, legacy)
 		}
 	}
@@ -336,12 +450,12 @@ func TestLifecycleRouteYAML(t *testing.T) {
 	}
 }
 
-func TestLifecycleLoadsLegacyRouteWithLeadingSpace(t *testing.T) {
+func TestLifecycleLoadsLegacyRouteWithSurroundingSpace(t *testing.T) {
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/catalog/items")
 	manifest := filepath.Join(dir, "1.0.0", "versions.yaml")
 	raw := readLifecycleFile(t, manifest)
-	raw = bytes.Replace(raw, []byte("route: /catalog/items"), []byte(`route: " /catalog/items"`), 1)
+	raw = bytes.Replace(raw, []byte("route: /catalog/items"), []byte(`route: " /catalog/items "`), 1)
 	if err := os.WriteFile(manifest, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +464,7 @@ func TestLifecycleLoadsLegacyRouteWithLeadingSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := b.Lookup("/catalog/items", "POST", "1.0.0"); !ok {
-		t.Error("bundle did not bind the legacy route after trimming leading space")
+		t.Error("bundle did not bind the legacy route after trimming surrounding space")
 	}
 }
 

@@ -25,8 +25,8 @@ func IsTemporaryEntry(entry fs.DirEntry, lstat func(string) error) (bool, error)
 		return true, nil
 	}
 	err := lstat(fileVersions)
-	if errors.Is(err, fs.ErrNotExist) ||
-		(strings.HasPrefix(entry.Name(), StagingDirectoryPrefix) && errors.Is(err, fs.ErrPermission)) {
+	private := entry.Name() == directoryEditLock || strings.HasPrefix(entry.Name(), StagingDirectoryPrefix)
+	if errors.Is(err, fs.ErrNotExist) || (private && errors.Is(err, fs.ErrPermission)) {
 		return true, nil
 	}
 	return false, err
@@ -38,7 +38,9 @@ func DirectoryLayers(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	sortVersions(names)
+	if err := sortVersions(names); err != nil {
+		return nil, err
+	}
 	return names, nil
 }
 

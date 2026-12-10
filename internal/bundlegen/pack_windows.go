@@ -4,6 +4,7 @@ package bundlegen
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -23,6 +24,10 @@ func Pack(bundleDir, output string) error {
 	if err := Verify(bundleDir); err != nil {
 		return fmt.Errorf("verify source bundle: %w", err)
 	}
+	pending, err := bundle.PendingDirectoryRemoval(bundleDir)
+	if err != nil {
+		return fmt.Errorf("read staged removal: %w", err)
+	}
 	if err := outputOutsideBundle(bundleDir, output); err != nil {
 		return err
 	}
@@ -37,7 +42,7 @@ func Pack(bundleDir, output string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := writePackedBundle(tmp, bundleDir); err != nil {
+	if err := writePackedBundle(tmp, bundleDir, pending); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -111,7 +116,7 @@ type packedFile struct {
 	info fs.FileInfo
 }
 
-func writePackedBundle(dst *os.File, bundleDir string) error {
+func writePackedBundle(dst *os.File, bundleDir string, pending *bundle.PendingRemoval) error {
 	var files []packedFile
 	var totalBytes int64
 	var entryCount int
@@ -120,6 +125,9 @@ func writePackedBundle(dst *os.File, bundleDir string) error {
 			return err
 		}
 		if name != bundleDir && filepath.Dir(name) == filepath.Clean(bundleDir) {
+			if pending != nil && entry.IsDir() && entry.Name() == pending.Version {
+				return filepath.SkipDir
+			}
 			temporary, err := bundle.IsTemporaryEntry(entry, func(manifest string) error {
 				_, err := os.Lstat(filepath.Join(name, manifest))
 				return err
@@ -152,10 +160,14 @@ func writePackedBundle(dst *os.File, bundleDir string) error {
 				if !info.Mode().IsRegular() {
 					return fmt.Errorf("bundle entry %s is not a regular file", name)
 				}
-				if info.Size() > maxPackBytes || totalBytes > maxPackBytes-info.Size() {
+				size := info.Size()
+				if pending != nil && relSlash == resolutionName {
+					size = int64(len(pending.Resolution))
+				}
+				if size > maxPackBytes || totalBytes > maxPackBytes-size {
 					return fmt.Errorf("bundle exceeds %d bytes", maxPackBytes)
 				}
-				totalBytes += info.Size()
+				totalBytes += size
 				files = append(files, packedFile{name: name, info: info})
 			}
 		}
@@ -183,11 +195,17 @@ func writePackedBundle(dst *os.File, bundleDir string) error {
 			return fmt.Errorf("bundle entry %s changed while packing", file.name)
 		}
 		rel, _ := filepath.Rel(bundleDir, file.name)
-		if err := tw.WriteHeader(&tar.Header{Name: filepath.ToSlash(rel), Mode: int64(info.Mode().Perm()), Size: info.Size(), ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}); err != nil {
+		size := info.Size()
+		var input io.Reader = f
+		if pending != nil && rel == resolutionName {
+			size = int64(len(pending.Resolution))
+			input = bytes.NewReader(pending.Resolution)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: filepath.ToSlash(rel), Mode: int64(info.Mode().Perm()), Size: size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}); err != nil {
 			f.Close()
 			return err
 		}
-		_, copyErr := io.Copy(tw, f)
+		_, copyErr := io.Copy(tw, input)
 		closeErr := f.Close()
 		if copyErr != nil {
 			return copyErr

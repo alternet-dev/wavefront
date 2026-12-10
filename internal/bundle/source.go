@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -312,6 +313,15 @@ func ReadFiles(bundlePath string, names ...string) ([][]byte, error) {
 	source, err := openSource(bundlePath)
 	if err != nil {
 		return nil, err
+	}
+	if directory, ok := source.(directorySource); ok && slices.Contains(names, fileResolution) {
+		pending, err := pendingDirectoryRemoval(directory)
+		if err != nil {
+			return nil, &ReadError{File: bundlePath, Err: err}
+		}
+		if pending != nil {
+			source = directoryEdit{directory, pending.Resolution, pending.Version}
+		}
 	}
 	files := make([][]byte, len(names))
 	for i, name := range names {
