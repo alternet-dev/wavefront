@@ -218,6 +218,72 @@ overrides:
 	}
 }
 
+func TestLifecycleRetriesRemovalAfterManualRestore(t *testing.T) {
+	dir := t.TempDir()
+	const old, current, route = "1.0.0", "2.0.0", "/v3/echo"
+	addLifecycleLayer(t, dir, old, route)
+	addLifecycleLayer(t, dir, current, route)
+	const original = `version: 1
+overrides:
+  - contract_version: 1.0.0
+    route: {target: legacy}
+  - contract_version: 2.0.0
+    route: {target: current}
+`
+	revised, err := bundle.ResolutionWithoutVersion([]byte(original), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, dir, original)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"restored-removal")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, string(revised))
+	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+		t.Fatal(err)
+	}
+	live, backup := filepath.Join(dir, old), filepath.Join(stage, "layer")
+	if err := os.Rename(live, backup); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, dir, strings.Replace(original, "target: current", "target: saved", 1))
+	if err := bundlegen.Remove(dir, old); err == nil || !strings.Contains(err.Error(), "resolution.yaml changed") {
+		t.Fatalf("interrupted removal with an operator save: %v", err)
+	}
+	if err := os.Rename(backup, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Remove(dir, old); err != nil {
+		t.Fatalf("retry Remove after restoring the layer: %v", err)
+	}
+	for _, name := range []string{stage, stage + ".remove.json"} {
+		if _, err := os.Lstat(name); !os.IsNotExist(err) {
+			t.Errorf("retry left abandoned removal state at %s: %v", name, err)
+		}
+	}
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	sources := []string{dir}
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Errorf("Pack after retry: %v", err)
+	} else {
+		sources = append(sources, archive)
+	}
+	for _, source := range sources {
+		b, err := bundle.Load(source)
+		if err != nil {
+			t.Errorf("Load after retry: %v", err)
+			continue
+		}
+		if _, ok := b.Lookup(route, "POST", old); ok {
+			t.Errorf("%s still serves the removed version", source)
+		}
+		if binding, ok := b.Lookup(route, "POST", current); !ok || binding.Target() != "saved" {
+			t.Errorf("%s lost the operator's routing edit", source)
+		}
+	}
+}
+
 func TestLifecycleFinishesPublishedRemoval(t *testing.T) {
 	dir := t.TempDir()
 	const old, current = "1.0.0", "2.0.0"

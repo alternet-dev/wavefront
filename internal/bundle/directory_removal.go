@@ -73,35 +73,48 @@ type PendingRemoval struct {
 	Version    string
 	Resolution []byte
 	Published  bool
+	abandoned  bool
 }
 
-// PendingDirectoryRemoval returns the validated view of an interrupted removal.
-func PendingDirectoryRemoval(dir string) (*PendingRemoval, error) {
-	return pendingDirectoryRemoval(directorySource{os.DirFS(dir)})
+// DirectoryRemovalRecovery finds a pending removal and any abandoned stages.
+// The caller must hold the directory edit lock through recovery.
+func DirectoryRemovalRecovery(dir string) (*PendingRemoval, []string, error) {
+	return scanDirectoryRemovals(directorySource{os.DirFS(dir)}, true)
 }
 
 func pendingDirectoryRemoval(source directorySource) (*PendingRemoval, error) {
-	stages, err := stagingDirectories(source)
-	if err != nil {
-		return nil, err
-	}
-	var pending *PendingRemoval
-	for _, stage := range stages {
-		removal, err := readPendingRemoval(source, stage)
-		if err != nil {
-			return nil, err
-		}
-		if removal != nil {
-			if pending != nil {
-				return nil, errors.New("multiple interrupted bundle removals")
-			}
-			pending = removal
-		}
-	}
-	return pending, nil
+	pending, _, err := scanDirectoryRemovals(source, false)
+	return pending, err
 }
 
-func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, error) {
+func scanDirectoryRemovals(source directorySource, editing bool) (*PendingRemoval, []string, error) {
+	stages, err := stagingDirectories(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	var pending *PendingRemoval
+	var abandoned []string
+	for _, stage := range stages {
+		removal, err := readPendingRemoval(source, stage, editing)
+		if err != nil {
+			return nil, nil, err
+		}
+		if removal == nil {
+			continue
+		}
+		if removal.abandoned {
+			abandoned = append(abandoned, stage)
+			continue
+		}
+		if pending != nil {
+			return nil, nil, errors.New("multiple interrupted bundle removals")
+		}
+		pending = removal
+	}
+	return pending, abandoned, nil
+}
+
+func readPendingRemoval(source directorySource, stage string, editing bool) (*PendingRemoval, error) {
 	recordName := stage + removalRecordSuffix
 	info, err := fs.Lstat(source.FS, recordName)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -131,10 +144,23 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 	if IsTemporaryEntry(version) {
 		return nil, nil
 	}
-	if _, err := fs.Lstat(source.FS, version); !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+	backupPath := path.Join(stage, "layer")
+	if live, err := fs.Lstat(source.FS, version); !errors.Is(err, fs.ErrNotExist) {
+		if err != nil || !editing || !live.IsDir() {
+			return nil, err
+		}
+		// A restored layer makes the record inactive until the next move.
+		// Clear it before another edit can reactivate it.
+		_, err = fs.Lstat(source.FS, backupPath)
+		if err == nil {
+			return nil, fmt.Errorf("layer %q exists both live and in bundle removal stage %q; resolve the duplicate before retrying", version, stage)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return &PendingRemoval{Stage: stage, Version: version, abandoned: true}, nil
 	}
-	backup, err := fs.Lstat(source.FS, path.Join(stage, "layer"))
+	backup, err := fs.Lstat(source.FS, backupPath)
 	if err == nil && !backup.IsDir() {
 		return nil, fmt.Errorf("invalid bundle removal stage %q: expected a backup directory", stage)
 	}

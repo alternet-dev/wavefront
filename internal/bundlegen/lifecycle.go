@@ -271,9 +271,21 @@ func lockBundleForEdit(dir string) (func(), string, error) {
 }
 
 func recoverRemoval(dir string) (string, error) {
-	pending, err := bundle.PendingDirectoryRemoval(dir)
-	if err != nil || pending == nil {
+	pending, abandoned, err := bundle.DirectoryRemovalRecovery(dir)
+	if err != nil {
 		return "", err
+	}
+	for _, name := range abandoned {
+		stage := filepath.Join(dir, name)
+		if err := bundle.ClearRemovalRecord(stage); err != nil {
+			return "", err
+		}
+		if err := cleanStage(stage); err != nil {
+			return "", err
+		}
+	}
+	if pending == nil {
+		return "", nil
 	}
 	stage := filepath.Join(dir, pending.Stage)
 	if pending.Published {

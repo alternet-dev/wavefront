@@ -26,8 +26,11 @@ func ReadDirectory(dir string, read func() error) error {
 	}, read)
 }
 
-// ReadDirectorySnapshot validates the logical bundle at root and keeps its
-// read lock held while read uses any staged manifest and layer backup.
+// ReadDirectorySnapshot validates the logical bundle at root and calls read
+// with any staged manifest and layer backup. A shared read lock protects the
+// callback where available. With the portable lock, an overlapping edit can
+// invalidate the snapshot after read returns. Publish results only after
+// ReadDirectorySnapshot succeeds.
 func ReadDirectorySnapshot(root *os.Root, read func([]byte, *PendingReplacement) error) error {
 	source := directorySource{root.FS()}
 	return readDirectory(root.Name(), source.FS, func() (func(), error) {

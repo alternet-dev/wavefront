@@ -9,23 +9,26 @@ materialized by the generator and loaded from the bundle manifest.
 
 ## The bundle
 
-A directory the consumer generates and commits; `wavefront` loads it read-only
-at boot. It holds one immutable **layer** per contract version, plus the
+A directory the consumer generates and commits. `wavefront` loads it read-only
+at boot. It holds one **layer** per contract version, plus the
 operator-owned `resolution.yaml` at the root:
 
 ```
 bundle/
   resolution.yaml            # operator-owned: per-version resolution overrides
-  <contract-version>/        # one immutable layer per version
+  <contract-version>/        # one layer per version
     descriptors.binpb        #   proto FileDescriptorSet — this version's message shapes
     openapi.json             #   the frozen OpenAPI surface the version was cut from
     versions.yaml            #   the route bindings (one or more contracts)
     discriminators.yaml      #   OPTIONAL: discriminator wire-transform metadata (#132)
 ```
 
-A layer is emitted once and never rewritten — that immutability is the
-anti-corruption guarantee. `resolution.yaml` is optional; absent, every
-version routes to the default backend with its body untouched.
+Normal `wavefront-bundle add` emits a layer once and refuses to overwrite
+it. `add --force` explicitly replaces the layer for the same contract
+version and can change its routes and message shapes. Keep published
+contracts stable by reserving forced replacement for layers still in
+development. When `resolution.yaml` is absent, every version routes to
+the default backend with its body untouched.
 
 The bundle lists contract versions from oldest to newest. `remove` and
 `retire` use the same comparisons. Semantic versions follow semantic-version
