@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 )
 
 const removalRecordSuffix = ".remove.json"
@@ -76,10 +77,31 @@ type PendingRemoval struct {
 	abandoned  bool
 }
 
-// DirectoryRemovalRecovery finds a pending removal and any abandoned stages.
-// The caller must hold the directory edit lock through recovery.
+// DirectoryRemovalRecovery finds a pending removal and any abandoned stages,
+// including deleted stages whose records remain. The caller must hold the
+// directory edit lock through recovery.
 func DirectoryRemovalRecovery(dir string) (*PendingRemoval, []string, error) {
-	return scanDirectoryRemovals(directorySource{os.DirFS(dir)}, true)
+	source := directorySource{os.DirFS(dir)}
+	pending, abandoned, err := scanDirectoryRemovals(source, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, err := source.readDir(".")
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, entry := range entries {
+		stage, isRecord := strings.CutSuffix(entry.Name(), removalRecordSuffix)
+		if !isRecord || !strings.HasPrefix(stage, StagingDirectoryPrefix) {
+			continue
+		}
+		if _, err := fs.Lstat(source.FS, stage); errors.Is(err, fs.ErrNotExist) {
+			abandoned = append(abandoned, stage)
+		} else if err != nil {
+			return nil, nil, err
+		}
+	}
+	return pending, abandoned, nil
 }
 
 func pendingDirectoryRemoval(source directorySource) (*PendingRemoval, error) {

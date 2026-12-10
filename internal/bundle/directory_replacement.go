@@ -40,6 +40,11 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 	}
 	var pending *PendingReplacement
 	for _, stage := range stages {
+		// Without a backup there is nothing to recover, whatever the record holds.
+		backup, backupErr := fs.Lstat(source.FS, path.Join(stage, PreviousLayerDirectory))
+		if errors.Is(backupErr, fs.ErrNotExist) {
+			continue
+		}
 		record := stage + replacementRecordSuffix
 		info, err := fs.Lstat(source.FS, record)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -62,14 +67,10 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 		if IsTemporaryEntry(version) {
 			continue
 		}
-		info, err = fs.Lstat(source.FS, path.Join(stage, PreviousLayerDirectory))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
+		if backupErr != nil {
+			return nil, backupErr
 		}
-		if err != nil {
-			return nil, err
-		}
-		if !info.IsDir() {
+		if !backup.IsDir() {
 			return nil, fmt.Errorf("invalid bundle replacement stage %q: expected a backup directory", stage)
 		}
 		if !validStagedVersion(version) {

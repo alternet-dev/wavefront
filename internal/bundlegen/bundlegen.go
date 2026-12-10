@@ -258,6 +258,10 @@ func loadAndPrevalidate(openapiSrc string) (raw []byte, doc openAPI, version str
 		if !strings.HasPrefix(path, "/") || strings.ContainsFunc(path, unicode.IsControl) {
 			return nil, openAPI{}, "", fmt.Errorf("invalid OpenAPI path %q: must begin with / and contain no control characters", path)
 		}
+		// The loader trims manifest routes, so it would bind a different path.
+		if strings.TrimSpace(path) != path {
+			return nil, openAPI{}, "", fmt.Errorf("invalid OpenAPI path %q: must not end with whitespace", path)
+		}
 	}
 	return raw, doc, version, nil
 }

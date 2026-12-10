@@ -83,9 +83,9 @@ method)` is invalid — the binding would be ambiguous.
 
 `route`, `method`, `request_message`, `response_message` are the binding.
 When generating a layer, `add` requires OpenAPI path keys to start with
-`/` and contain no control characters. It encodes each path as a YAML
-scalar with quoting as needed. The loader trims surrounding whitespace
-from manifest routes.
+`/`, contain no control characters and not end with whitespace. It encodes
+each path as a YAML scalar with quoting as needed. The loader trims
+surrounding whitespace from manifest routes.
 Each binding maps an inbound request to exactly one upstream call, and
 the inbound `(URL.Path, Method)` must match a contract's `(route, method)`
 verbatim. A request that doesn't match any binding — unknown path, or known

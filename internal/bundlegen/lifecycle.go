@@ -177,14 +177,16 @@ func (r resolutionFile) apply(dir, removedLayer string, raw []byte) (err error) 
 	return err
 }
 
+// finishRemoval deletes the stage before its record, so the next edit can
+// still find a stage that was not fully deleted.
 func finishRemoval(stage string) error {
 	if err := os.RemoveAll(filepath.Join(stage, "layer")); err != nil {
 		return fmt.Errorf("clean up removed layer in %s: %w", stage, err)
 	}
-	if err := bundle.ClearRemovalRecord(stage); err != nil {
+	if err := cleanStage(stage); err != nil {
 		return err
 	}
-	return cleanStage(stage)
+	return bundle.ClearRemovalRecord(stage)
 }
 
 func (r resolutionFile) stage(path string, raw []byte) (resolutionFile, error) {
@@ -247,7 +249,7 @@ func publishDirectoryEdit(dir, stage, removedLayer string, original, replacement
 		}
 		err = fmt.Errorf("publish resolution.yaml: %w", err)
 	}
-	if restoreErr := os.Rename(stagedLayer, liveLayer); restoreErr != nil {
+	if restoreErr := bundle.RestoreLayer(stagedLayer, liveLayer); restoreErr != nil {
 		return true, errors.Join(err, fmt.Errorf("restore layer %q from %s: %w", removedLayer, stage, restoreErr))
 	}
 	return false, err
@@ -276,11 +278,7 @@ func recoverRemoval(dir string) (string, error) {
 		return "", err
 	}
 	for _, name := range abandoned {
-		stage := filepath.Join(dir, name)
-		if err := bundle.ClearRemovalRecord(stage); err != nil {
-			return "", err
-		}
-		if err := cleanStage(stage); err != nil {
+		if err := finishRemoval(filepath.Join(dir, name)); err != nil {
 			return "", err
 		}
 	}
@@ -341,7 +339,7 @@ func replaceLayer(staged, live string, exchange func(string, string) error) (boo
 	}
 	if err := os.Rename(staged, live); err != nil {
 		err = fmt.Errorf("publish replacement layer %q: %w", filepath.Base(live), err)
-		if restoreErr := os.Rename(backup, live); restoreErr != nil {
+		if restoreErr := bundle.RestoreLayer(backup, live); restoreErr != nil {
 			return true, errors.Join(err, fmt.Errorf("restore layer from %s: %w", backup, restoreErr))
 		}
 		return false, err

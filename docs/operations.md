@@ -203,11 +203,11 @@ request.
   reports that it is unsupported, the CLI uses a `held` subdirectory in
   `.wavefront-tmp-edit-lock`. On Windows, the CLI uses `LockFileEx` and
   reports any locking error directly.
-  Overlapping edits can ask you to retry. Loads and packing can read the
-  bundle if an interrupted editor left a hold before publishing its edit
-  generation. If `held` remains after an interruption,
-  confirm that no editor is running, delete only that subdirectory, and
-  retry the command.
+  Loads and packing continue while `held` exists and treat an interrupted
+  edit as described above. They ask you to retry if an edit changes the
+  bundle during the read. Other edits fail while `held` exists. If it
+  remains after an interruption, confirm that no editor is running, delete
+  only that subdirectory, and retry the edit.
 - **Route a version to a legacy backend.** Add the legacy backend to
   `WAVEFRONT_TARGETS`, then put a `route` override for that version in
   `resolution.yaml` selecting the named target. Other versions are

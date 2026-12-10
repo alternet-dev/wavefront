@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -48,7 +49,14 @@ func ReadDirectorySnapshot(root *os.Root, read func([]byte, *PendingReplacement)
 }
 
 func readDirectory(dir string, source fs.FS, lock func() (func(), error), read func() error) error {
-	before, err := portableReadGeneration(source)
+	before, held, err := portableReadGeneration(source)
+	// The hold may belong to an editor that died, so read past it and accept
+	// the result only if the bundle root did not change. Read the generation
+	// first and check it last, because it changes before a layer is restored.
+	var entries []fs.FileInfo
+	if err == nil && held {
+		entries, err = rootEntries(source)
+	}
 	if err != nil {
 		return &ReadError{File: dir, Err: err}
 	}
@@ -57,12 +65,16 @@ func readDirectory(dir string, source fs.FS, lock func() (func(), error), read f
 		return &ReadError{File: dir, Err: err}
 	}
 	defer unlock()
-	if err := read(); err != nil {
-		return err
+	readErr := read()
+	if held {
+		err = checkRootEntries(source, entries)
 	}
-	after, err := portableReadGeneration(source)
-	if err == nil && before != after {
-		err = fmt.Errorf("bundle directory changed during the read; retry")
+	if err == nil {
+		err = checkReadGeneration(source, before)
+	}
+	// An overlapping edit can also move files that the read needs.
+	if readErr != nil && !errors.Is(err, errDirectoryChanged) {
+		return readErr
 	}
 	if err != nil {
 		return &ReadError{File: dir, Err: err}

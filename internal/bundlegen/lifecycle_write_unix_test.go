@@ -288,6 +288,73 @@ func TestLifecycleIgnoresInaccessibleStagingDirectory(t *testing.T) {
 	}
 }
 
+func TestLifecycleIgnoresUnreadableRecordWithoutBackup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions must prevent reads")
+	}
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"incomplete")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stage+".replace", []byte("1.0.0"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); err != nil {
+		t.Errorf("Load: %v", err)
+	}
+	if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "bundle.tar.gz")); err != nil {
+		t.Errorf("Pack: %v", err)
+	}
+	// With a backup in the stage, the record decides which layer it belongs to.
+	if err := os.Mkdir(filepath.Join(stage, bundle.PreviousLayerDirectory), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Load with an unreadable record for a backup: %v, want a permission error", err)
+	}
+}
+
+func TestLifecycleRetriesAbandonedStageCleanup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions must prevent deletion")
+	}
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"abandoned")
+	blocked := filepath.Join(stage, "blocked")
+	if err := os.MkdirAll(filepath.Join(blocked, "entry"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.StageRemoval(stage, "1.0.0", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(blocked, 0o755); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+	})
+	if err := bundlegen.Remove(dir, "1.0.0"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Remove returned %v, want a stage cleanup permission error", err)
+	}
+	if err := os.Chmod(blocked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{stage, stage + ".remove.json"} {
+		if _, err := os.Lstat(name); !os.IsNotExist(err) {
+			t.Errorf("the retry left abandoned removal state at %s: %v", name, err)
+		}
+	}
+}
+
 func TestLifecycleLoadsWhileLayersChange(t *testing.T) {
 	dir := t.TempDir()
 	const first, second = "/v3/echo", "/v3/updated"

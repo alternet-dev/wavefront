@@ -117,6 +117,26 @@ func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
 	}
 }
 
+func TestDirectoryPortableLockLetsItsCreatorWrite(t *testing.T) {
+	dir := t.TempDir()
+	// A group member can create the lock in a bundle its owner cannot write to,
+	// and then owns the lock directory.
+	if err := os.Chmod(dir, 0o570); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(t.TempDir(), "edit-lock")
+	if err := createLockState(dir, lock); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o770 {
+		t.Errorf("lock directory mode = %o, want 770", got)
+	}
+}
+
 func TestDirectoryReadAllowsUninitializedPortableHold(t *testing.T) {
 	dir := t.TempDir()
 	unlock, err := lockDirectoryWithMkdir(dir, true)

@@ -284,6 +284,25 @@ overrides:
 	}
 }
 
+func TestLifecycleClearsRemovalRecordWithoutStage(t *testing.T) {
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"deleted")
+	if err := bundle.StageRemoval(stage, "0.9.0", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); err != nil {
+		t.Errorf("Load: %v", err)
+	}
+	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(stage + ".remove.json"); !os.IsNotExist(err) {
+		t.Errorf("the edit left a removal record without its stage: %v", err)
+	}
+}
+
 func TestLifecycleFinishesPublishedRemoval(t *testing.T) {
 	dir := t.TempDir()
 	const old, current = "1.0.0", "2.0.0"
@@ -766,7 +785,7 @@ func TestLifecycleRouteYAML(t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"catalog/items", " /catalog/items", "/catalog\nitems", "/catalog\u0085items"} {
+	for _, path := range []string{"catalog/items", " /catalog/items", "/catalog/items ", "/catalog/items\u00a0", "/catalog\nitems", "/catalog\u0085items"} {
 		t.Run(path, func(t *testing.T) {
 			if err := bundlegen.Add(lifecycleOpenAPI(t, "1.0.0", path), t.TempDir(), false); err == nil {
 				t.Error("Add accepted an invalid path key")
@@ -777,7 +796,7 @@ func TestLifecycleRouteYAML(t *testing.T) {
 
 func TestLifecycleRouteUsesVersionOneManifest(t *testing.T) {
 	dir := t.TempDir()
-	const route = "/catalog/items: special # detail "
+	const route = "/catalog/items: special # detail"
 	addLifecycleLayer(t, dir, "1.0.0", route)
 	var manifest struct {
 		Version   int `yaml:"version"`
