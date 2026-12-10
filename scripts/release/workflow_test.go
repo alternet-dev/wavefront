@@ -125,6 +125,8 @@ jobs:
         include: ${{ fromJSON('[{"target":"macos"}]') }}
   hosted-macos:
     runs-on: macos-latest
+  hosted-macos-from-mixed-case-labels:
+    runs-on: {group: build-runners, Labels: macos-latest}
   hosted-macos-with-runtime-targets:
     runs-on: [macos-latest]
     strategy:
@@ -225,6 +227,7 @@ jobs:
 		"hosted-macos-from-matrix-with-runtime-exclusions",
 		"hosted-macos-from-matrix-with-runtime-includes",
 		"hosted-macos-from-matrix-with-runtime-targets",
+		"hosted-macos-from-mixed-case-labels",
 		"hosted-macos-with-runtime-targets",
 		"partially-overwritten-macos",
 		"restored-macos",
@@ -244,6 +247,7 @@ func TestWorkflowRunnerLabelsReportNonLabels(t *testing.T) {
 		{"[self-hosted, true]", "runs-on[1]", false},
 		{"{group: macos-latest, labels: {os: macos-latest}}", "runs-on.labels", false},
 		{"{labels: ubuntu-latest, group: [macos-latest]}", "runs-on.group", false},
+		{"{Labels: ubuntu-latest, Group: false}", "runs-on.group", false},
 		{"{}", "runs-on", false},
 		{"{runner: macos-latest}", "runs-on", false},
 		{"[true, macos-latest]", "runs-on[0]", true},
@@ -422,6 +426,8 @@ func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
 	}{
 		{"matrix['runner']", true},
 		{"matrix.RUNNER", true},
+		{"matrix. runner", true},
+		{"matrix . build . runner", true},
 		{"MATRIX['BUild'].RUNNER", true},
 		{"matrix['build'].runner", true},
 		{"matrix.build[ 'runner.label' ]", true},
@@ -444,24 +450,73 @@ func TestWorkflowRunnerLabelsWithMatrixIndexes(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunnerLabelsWithMixedCaseWorkflowFields(t *testing.T) {
+	const file = "case.yml"
+	data := []byte(`
+Jobs:
+  build:
+    Runs-On: ${{ matrix.runner }}
+    Strategy:
+      Matrix:
+        runner: [{Group: build-runners, Labels: windows-latest}]
+`)
+	assertRunnerCheck(t, checkWorkflowRunners(file, data), file, []string{"build"}, "")
+}
+
+func TestWorkflowRunnerLabelsWithNumericMatrixRules(t *testing.T) {
+	const file = "numeric-rules.yml"
+	data := []byte(`
+jobs:
+  excluded:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-latest]
+        version: [1]
+        exclude: [{version: 1.0}]
+  overwritten:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        config: [{versions: [1.0]}]
+        include:
+          - {config: {versions: [1]}, runner: macos-latest}
+          - {runner: ubuntu-latest}
+  reachable:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [macos-latest]
+        version: [1]
+        exclude: [{version: "1"}, {version: true}, {version: 1.5}]
+`)
+	assertRunnerCheck(t, checkWorkflowRunners(file, data), file, []string{"reachable"}, "")
+}
+
 func TestWorkflowRunnerLabelsReportMalformedJobs(t *testing.T) {
 	const file = "jobs.yml"
-	data := []byte("jobs:\n  build: 42\n  later:\n    runs-on: windows-latest\n")
-	assertRunnerCheck(t, checkWorkflowRunners(file, data), file, []string{"later"}, "job")
+	for _, value := range []string{"42", "null"} {
+		t.Run(value, func(t *testing.T) {
+			data := []byte("jobs:\n  build: " + value + "\n  later:\n    runs-on: windows-latest\n")
+			assertRunnerCheck(t, checkWorkflowRunners(file, data), file, []string{"later"}, "job")
+		})
+	}
 }
 
 func TestWorkflowRunnerLabelsReportInvalidMatrixAccess(t *testing.T) {
 	for _, test := range []struct{ path, build string }{
-		{"runner", "42"},
-		{"labels[0]", "{labels: 42}"},
-		{"labels[0]", "{labels: [true]}"},
+		{".runner", "42"},
+		{".runner", "[ubuntu-latest]"},
+		{"['runner']", "[ubuntu-latest]"},
+		{".labels[0]", "{labels: 42}"},
+		{".labels[0]", "{labels: [true]}"},
 	} {
 		t.Run(test.path+" in "+test.build, func(t *testing.T) {
 			const file = "paths.yml"
 			data := `
 jobs:
   build:
-    runs-on: ${{ matrix.build.` + test.path + ` }}
+    runs-on: ${{ matrix.build` + test.path + ` }}
     strategy:
       matrix:
         build: [` + test.build + `]
@@ -545,12 +600,12 @@ func TestWorkflowRunnerLabelsWithLargeMatrix(t *testing.T) {
 		},
 		{
 			name: "excluded across both values of an axis", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, macos-latest]",
-			matrixTail: "          - {runner: macos-latest, pair27-b: a}\n          - {runner: macos-latest, pair27-b: b}\n",
+			matrixTail: "          - {runner: macos-latest, b-pair27: a}\n          - {runner: macos-latest, b-pair27: b}\n",
 			wantJobs:   []string{"later"},
 		},
 		{
 			name: "conditionally excluded macOS label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, macos-latest]",
-			matrixTail: "          - {runner: macos-latest, pair27-b: a}\n",
+			matrixTail: "          - {runner: macos-latest, b-pair27: a}\n",
 			wantJobs:   []string{"build", "later"},
 		},
 		{
@@ -580,12 +635,12 @@ jobs:
 `, test.runsOn, test.runners)
 			const pairs = 28
 			for i := range pairs {
-				fmt.Fprintf(&fixture, "        pair%02d-a: [a, b]\n        pair%02d-b: [a, b]\n", i, i)
+				fmt.Fprintf(&fixture, "        a-pair%02d: [a, b]\n        b-pair%02d: [a, b]\n", i, i)
 			}
 			fixture.WriteString("        exclude:\n")
 			for i := range pairs {
-				fmt.Fprintf(&fixture, "          - {pair%02d-a: a, pair%02d-b: b}\n", i, i)
-				fmt.Fprintf(&fixture, "          - {pair%02d-a: b, pair%02d-b: a}\n", i, i)
+				fmt.Fprintf(&fixture, "          - {a-pair%02d: a, b-pair%02d: b}\n", i, i)
+				fmt.Fprintf(&fixture, "          - {a-pair%02d: b, b-pair%02d: a}\n", i, i)
 			}
 			fixture.WriteString(test.matrixTail)
 			fixture.WriteString("  later:\n    runs-on: windows-latest\n")
@@ -594,6 +649,41 @@ jobs:
 			if test.wantField != "" && len(got.typeErrors) == 1 && !strings.Contains(got.typeErrors[0].detail, "got bool") {
 				t.Errorf("expected a Boolean runner type diagnostic, got %q", got.typeErrors[0].detail)
 			}
+		})
+	}
+}
+
+func TestWorkflowRunnerLabelsAtSearchLimit(t *testing.T) {
+	const file = "search-limit.yml"
+	for _, test := range []struct {
+		name, runsOn, runners, includes string
+		wantJobs                        []string
+		wantField                       string
+	}{
+		{"literal runner", "ubuntu-latest", "ubuntu-latest, macos-latest, false", "", []string{"later"}, ""},
+		{"static Linux label", "${{ matrix.runner }}", "ubuntu-latest", "", []string{"later"}, ""},
+		{"excluded macOS label and wrong type", "${{ matrix.runner }}", "ubuntu-latest, macos-latest, false", "", []string{"build", "later"}, "runs-on"},
+		{"include for an unrelated property", "${{ matrix.runner }}", "ubuntu-latest", "        include: [{label: windows-latest}, {label: ubuntu-latest}]\n", []string{"later"}, ""},
+		{"included label", "${{ matrix.label }}", "ubuntu-latest", "        include: [{label: windows-latest}, {label: ubuntu-latest}]\n", []string{"build", "later"}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The target values require more visits than the search allows.
+			data := fmt.Sprintf(`
+jobs:
+  build:
+    runs-on: %s
+    strategy:
+      matrix:
+        runner: [%s]
+        target: [%sa]
+        exclude:
+          - {target: b}
+          - {runner: macos-latest}
+          - {runner: false}
+%s  later:
+    runs-on: windows-latest
+`, test.runsOn, test.runners, strings.Repeat("a, ", 5000), test.includes)
+			assertRunnerCheck(t, checkWorkflowRunners(file, []byte(data)), file, test.wantJobs, test.wantField)
 		})
 	}
 }
@@ -614,13 +704,19 @@ type jobRunnerCheck struct {
 
 func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 	// Decode jobs separately so a bad shape cannot stop the scan.
-	var workflow struct{ Jobs map[string]yaml.Node }
+	var workflow map[string]yaml.Node
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		return runnerCheckResult{workflowError: err}
 	}
+	var jobs map[string]yaml.Node
+	if node, ok := workflowProperty(workflow, "jobs"); ok {
+		if err := node.Decode(&jobs); err != nil {
+			return runnerCheckResult{workflowError: err}
+		}
+	}
 	var result runnerCheckResult
-	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
-		node := workflow.Jobs[name]
+	for _, name := range slices.Sorted(maps.Keys(jobs)) {
+		node := jobs[name]
 		check := jobRunnerCheck{
 			report: func(field, detail string) {
 				issue := runnerTypeError{file, name, field, detail}
@@ -629,24 +725,27 @@ func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 				}
 			},
 		}
-		var job struct {
-			RunsOn   yaml.Node `yaml:"runs-on"`
-			Strategy yaml.Node
-		}
+		var job map[string]yaml.Node
 		if err := node.Decode(&job); err != nil {
 			check.report("job", err.Error())
 			continue
 		}
-		if job.RunsOn.Kind == 0 {
+		if job == nil {
+			check.report("job", "expected a mapping, got null")
+			continue
+		}
+		runsOn, ok := workflowProperty(job, "runs-on")
+		if !ok {
 			continue
 		}
 		var value any
-		if err := job.RunsOn.Decode(&value); err != nil {
+		if err := runsOn.Decode(&value); err != nil {
 			check.report("runs-on", err.Error())
 			continue
 		}
+		strategy, _ := workflowProperty(job, "strategy")
 		check.matrix = sync.OnceValue(func() runnerMatrix {
-			return check.readMatrix(job.Strategy)
+			return check.readMatrix(strategy)
 		})
 		check.runnerValue(value, runsOnValue, "runs-on", true)
 		if check.nonLinux {
@@ -671,7 +770,7 @@ func (check *jobRunnerCheck) wrongType(field, expected string, value any) {
 
 var nonLinuxLabel = regexp.MustCompile(`(?i)^(macos|windows)(-|$)`)
 
-var matrixRunnerProperty = regexp.MustCompile(`^(?:\.([\w-]+)|\[\s*(?:'((?:[^']|'')*)'|(-?[0-9]+))\s*\])`)
+var matrixRunnerProperty = regexp.MustCompile(`^(?:\.\s*([\w-]+)|\[\s*(?:'((?:[^']|'')*)'|(-?[0-9]+))\s*\])`)
 
 type matrixAccess struct {
 	key       string
@@ -731,8 +830,8 @@ func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition
 		}
 	case map[string]any:
 		if position == runsOnValue {
-			group, hasGroup := value["group"]
-			labels, hasLabels := value["labels"]
+			group, hasGroup := workflowProperty(value, "group")
+			labels, hasLabels := workflowProperty(value, "labels")
 			if hasGroup {
 				check.runnerValue(group, runnerGroupValue, field+".group", resolveMatrix)
 			}
@@ -756,16 +855,16 @@ func (check *jobRunnerCheck) matrixRunnerValue(value any, path []matrixAccess, f
 		switch collection := value.(type) {
 		case map[string]any:
 			var ok bool
-			value, ok = matrixProperty(collection, access.key)
+			value, ok = workflowProperty(collection, access.key)
 			if !ok {
 				return nil, false
 			}
 		case []any:
-			if !access.subscript {
+			index, err := strconv.Atoi(access.key)
+			if !access.subscript || errors.Is(err, strconv.ErrSyntax) {
 				check.wrongType(field, "a mapping to resolve property "+access.key, value)
 				return nil, false
 			}
-			index, err := strconv.Atoi(access.key)
 			if err != nil || index < 0 || index >= len(collection) {
 				return nil, false
 			}
@@ -778,7 +877,7 @@ func (check *jobRunnerCheck) matrixRunnerValue(value any, path []matrixAccess, f
 	return value, true
 }
 
-func matrixProperty(fields map[string]any, key string) (any, bool) {
+func workflowProperty[V any](fields map[string]V, key string) (V, bool) {
 	if value, ok := fields[key]; ok {
 		return value, true
 	}
@@ -787,7 +886,8 @@ func matrixProperty(fields map[string]any, key string) (any, bool) {
 			return value, true
 		}
 	}
-	return nil, false
+	var zero V
+	return zero, false
 }
 
 type matrixInclude struct {
@@ -818,7 +918,7 @@ func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
 		}
 		return result
 	}
-	value, ok := strategy["matrix"]
+	value, ok := workflowProperty(strategy, "matrix")
 	if !ok || isExpression(value) {
 		// A runtime matrix has no values to resolve from the workflow YAML.
 		return result
@@ -855,6 +955,8 @@ func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
 	return result
 }
 
+const matrixSearchLimit = 4096
+
 func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 	key := strings.ToLower(property)
 	var includes []matrixInclude
@@ -871,9 +973,13 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 		return
 	}
 	exclusionCount := make(map[string]int)
-	for _, exclude := range matrix.excludes {
+	firstExclusion := make(map[string]int)
+	for i, exclude := range matrix.excludes {
 		for axis := range exclude {
 			relevant[axis] = true
+			if exclusionCount[axis] == 0 {
+				firstExclusion[axis] = i
+			}
 			exclusionCount[axis]++
 		}
 	}
@@ -893,19 +999,32 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 			axes = append(axes, axis)
 		}
 	}
-	// Try axes shared by many exclusions first so those rules can prune early.
+	// Try axes shared by many exclusions first. For ties, keep axes from
+	// the same exclusion together so the rule can be resolved early.
 	slices.SortFunc(axes, func(a, b string) int {
 		if diff := exclusionCount[b] - exclusionCount[a]; diff != 0 {
+			return diff
+		}
+		if diff := firstExclusion[a] - firstExclusion[b]; diff != 0 {
 			return diff
 		}
 		return strings.Compare(a, b)
 	})
 	matched := make([]bool, len(includes))
 	row := make(map[string]any, len(axes)+1)
-	visitRows := func() {
-		seen := make([]map[string]bool, len(axes)+1)
-		var visit func(int)
-		visit = func(depth int) {
+	visitsLeft := matrixSearchLimit
+	visitRows := func() bool {
+		type searchState struct {
+			depth int
+			rules string
+		}
+		seen := make(map[searchState]bool)
+		var visit func(int) bool
+		visit = func(depth int) bool {
+			if visitsLeft == 0 {
+				return false
+			}
+			visitsLeft--
 			// With the same runner value and remaining rules, both partial rows
 			// produce the same runner values and match the same includes.
 			states := make([]byte, len(matrix.excludes)+len(includes))
@@ -913,28 +1032,27 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 			for i, exclude := range matrix.excludes {
 				states[i] = matrixRuleState(row, exclude)
 				if states[i] == matrixRuleMatched {
-					return
+					return true
 				}
 			}
 			for i, include := range includes {
 				includeStates[i] = matrixRuleState(row, include.constraints)
 			}
-			state := string(states)
-			if seen[depth][state] {
-				return
+			state := searchState{depth, string(states)}
+			if seen[state] {
+				return true
 			}
-			if seen[depth] == nil {
-				seen[depth] = make(map[string]bool)
-			}
-			seen[depth][state] = true
+			seen[state] = true
 			if depth < len(axes) {
 				axis := axes[depth]
 				for _, value := range matrix.axes[axis] {
 					row[axis] = value
-					visit(depth + 1)
+					if !visit(depth + 1) {
+						return false
+					}
 				}
 				delete(row, axis)
-				return
+				return true
 			}
 			value, found := row[key]
 			for i, include := range includes {
@@ -946,29 +1064,40 @@ func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 			if found {
 				yield(value)
 			}
+			return true
 		}
-		visit(0)
+		return visit(0)
 	}
+	complete := true
 	if hasOriginalRows {
 		if values := matrix.axes[key]; values != nil {
 			for _, value := range values {
 				row[key] = value
-				visitRows()
+				if !visitRows() {
+					complete = false
+					break
+				}
 			}
 		} else {
-			visitRows()
+			complete = visitRows()
+		}
+	}
+	// An incomplete search checks all declared values for this property.
+	if !complete {
+		for _, value := range matrix.axes[key] {
+			yield(value)
 		}
 	}
 	// An include that did not match an original row is a standalone job.
 	for i, include := range includes {
-		if !matched[i] {
+		if !complete || !matched[i] {
 			yield(include.values[key])
 		}
 	}
 }
 
 func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []map[string]any {
-	value, ok := matrixProperty(matrix, key)
+	value, ok := workflowProperty(matrix, key)
 	if !ok || isExpression(value) {
 		return nil
 	}
@@ -1013,11 +1142,38 @@ func matrixRuleState(row, filter map[string]any) byte {
 	for key, value := range filter {
 		if axis, ok := row[key]; !ok {
 			state = matrixRulePending
-		} else if !reflect.DeepEqual(axis, value) {
+		} else if !matrixValuesEqual(axis, value) {
 			return matrixRuleMismatch
 		}
 	}
 	return state
+}
+
+func matrixValuesEqual(a, b any) bool {
+	switch a := a.(type) {
+	case []any:
+		b, ok := b.([]any)
+		return ok && slices.EqualFunc(a, b, matrixValuesEqual)
+	case map[string]any:
+		b, ok := b.(map[string]any)
+		return ok && maps.EqualFunc(a, b, matrixValuesEqual)
+	default:
+		return reflect.DeepEqual(matrixNumericValue(a), matrixNumericValue(b))
+	}
+}
+
+// GitHub Actions stores YAML integers and decimals as the same number type.
+func matrixNumericValue(value any) any {
+	switch value := value.(type) {
+	case int:
+		return float64(value)
+	case int64:
+		return float64(value)
+	case uint64:
+		return float64(value)
+	default:
+		return value
+	}
 }
 
 func TestReleasePublishesOnLinux(t *testing.T) {
