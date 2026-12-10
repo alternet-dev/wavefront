@@ -208,8 +208,8 @@ func coerce(v any, to string) (any, error) {
 	return nil, errors.New("unknown coerce target " + to)
 }
 
-// exactInteger converts a decimal integer to a JSON integer lexeme. Moving the
-// decimal point by the exponent keeps every digit, including beyond int64.
+// exactInteger converts a decimal integer to an exact JSON number token.
+// Large exponents stay compact so the output remains bounded by the input.
 func exactInteger(s string) (string, bool) {
 	sign := ""
 	if strings.HasPrefix(s, "-") {
@@ -218,12 +218,20 @@ func exactInteger(s string) (string, bool) {
 		s = strings.TrimPrefix(s, "+")
 	}
 	var exponent int
+	var exponentText string
 	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		var err error
-		exponent, err = strconv.Atoi(s[i+1:])
-		if err != nil {
+		exponentText = s[i+1:]
+		digits := exponentText
+		if strings.HasPrefix(digits, "+") || strings.HasPrefix(digits, "-") {
+			digits = digits[1:]
+		}
+		if digits == "" || strings.Trim(digits, "0123456789") != "" {
 			return "", false
 		}
+		// ParseInt saturates on overflow. Either bound is enough to decide
+		// whether the decimal point is past the end of the supplied digits.
+		parsed, _ := strconv.ParseInt(exponentText, 10, strconv.IntSize)
+		exponent = int(parsed)
 		s = s[:i]
 	}
 	whole, fraction, _ := strings.Cut(s, ".")
@@ -235,12 +243,20 @@ func exactInteger(s string) (string, bool) {
 	if digits == "" {
 		return sign + "0", true
 	}
-	// Bound the expansion of short inputs with large exponents. The existing
-	// floating-point conversion supports at most 309 decimal digits.
-	if exponent < -len(digits) || exponent-len(fraction) > 308 {
+	if exponent < len(fraction)-len(digits) {
 		return "", false
 	}
 	shift := exponent - len(fraction)
+	if shift > 308 {
+		whole = strings.TrimLeft(whole, "0")
+		if whole == "" {
+			whole = "0"
+		}
+		if fraction != "" {
+			whole += "." + fraction
+		}
+		return sign + whole + "e" + exponentText, true
+	}
 	if shift >= 0 {
 		return sign + digits + strings.Repeat("0", shift), true
 	}

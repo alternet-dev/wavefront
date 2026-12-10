@@ -45,7 +45,13 @@ const jsonValuesOpenAPI = `{
       "open": {"type": "object"},
       "value": {}
     }},
-    "Nested": {"type": "object", "properties": {"count": {"type": "integer"}}}
+    "Nested": {"type": "object", "properties": {
+      "count": {"type": "integer"},
+      "enabled": {"type": "boolean"},
+      "labels": {"type": "array", "items": {"type": "string"}},
+      "name": {"type": "string"},
+      "note": {"type": "string", "nullable": true}
+    }}
   }}
 }`
 
@@ -115,8 +121,8 @@ func assertExactJSON(t *testing.T, body io.Reader, expected string) {
 
 func TestJSONExchangeKeepsExplicitValues(t *testing.T) {
 	b := jsonValuesBundle(t, "")
-	const explicit = `{"count":0,"enabled":false,"display_name":"","nested":{"count":0},"parts":[],"note":null,"open":{}}`
-	const expected = `{"count":0,"enabled":false,"display-name":"","nested":{"count":0},"parts":[],"note":null,"open":{}}`
+	const explicit = `{"count":0,"enabled":false,"display_name":"","nested":{"count":0,"enabled":false,"labels":[],"name":"","note":null},"parts":[],"note":null,"open":{}}`
+	const expected = `{"count":0,"enabled":false,"display-name":"","nested":{"count":0,"enabled":false,"labels":[],"name":"","note":null},"parts":[],"note":null,"open":{}}`
 	for name, status := range map[string]int{"success": http.StatusOK, "declared error": http.StatusConflict} {
 		t.Run(name, func(t *testing.T) {
 			checkJSONExchange(t, b, "application/json", explicit, expected, status, explicit, expected)

@@ -67,10 +67,21 @@ func testFiles(t *testing.T) *protoregistry.Files {
 			{Name: proto.String("Ping"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), i32("n", 2)}},
 			{Name: proto.String("Pong"), Field: []*descriptorpb.FieldDescriptorProto{str("text", 1), tsField}},
 			{Name: proto.String("Envelope"), Field: []*descriptorpb.FieldDescriptorProto{anyField}},
+			{Name: proto.String("Scalars"), Field: []*descriptorpb.FieldDescriptorProto{
+				i32("n", 1), tsField,
+				{Name: proto.String("ratio"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_FLOAT.Enum()},
+				{Name: proto.String("data"), Number: proto.Int32(4), Type: descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum()},
+				{Name: proto.String("state"), Number: proto.Int32(5), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".acme.v1.State")},
+				{Name: proto.String("counts"), Number: proto.Int32(6), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
+			}},
 			// Empty mirrors the generator's synthetic zero-field message bound
 			// to bodyless operations: no fields, used to detect the bodyless case.
 			{Name: proto.String("Empty")},
 		},
+		EnumType: []*descriptorpb.EnumDescriptorProto{{Name: proto.String("State"), Value: []*descriptorpb.EnumValueDescriptorProto{
+			{Name: proto.String("STATE_UNSPECIFIED"), Number: proto.Int32(0)},
+			{Name: proto.String("STATE_READY"), Number: proto.Int32(1)},
+		}}},
 	}
 	fds := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{tsFDP, anyFDP, acme}}
 	files, err := protodesc.NewFiles(fds)
@@ -132,6 +143,32 @@ func TestAdaptersResolveAny(t *testing.T) {
 	})
 	t.Run("runtime-registered payload", func(t *testing.T) {
 		testAnyPayload(t, `{"payload":{"@type":"type.googleapis.com/google.protobuf.Timestamp","value":"2026-10-13T00:00:00Z"}}`, true)
+	})
+}
+
+func TestJSONPreservesProtobufScalarMapping(t *testing.T) {
+	a := NewJSONJSON(testResolver{testFiles(t)})
+	const message = "acme.v1.Scalars"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const in = `{"n":"0","counts":["0","7"],"ratio":"1.25","state":1,"data":"-_8","at":"2026-10-13T01:00:00+01:00"}`
+	const want = `{"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","n":0,"ratio":1.25,"state":"STATE_READY"}`
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(in))
+		if werr != nil || string(call.Body) != want {
+			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, want)
+		}
+	})
+	t.Run("success", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(in))
+		if werr != nil || string(body) != want {
+			t.Fatalf("response body = %s, error = %v, want %s", body, werr, want)
+		}
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, _, werr := a.EncodeError(b, 409, []byte(in))
+		if werr != nil || string(body) != want {
+			t.Fatalf("error body = %s, error = %v, want %s", body, werr, want)
+		}
 	})
 }
 
@@ -685,7 +722,12 @@ func discFiles(t *testing.T) *protoregistry.Files {
 			OneofIndex: proto.Int32(0),
 		}
 	}
-	cat := &descriptorpb.DescriptorProto{Name: proto.String("Cat"), Field: []*descriptorpb.FieldDescriptorProto{str("petType", 1), str("meow", 2)}}
+	cat := &descriptorpb.DescriptorProto{Name: proto.String("Cat"), Field: []*descriptorpb.FieldDescriptorProto{
+		str("petType", 1), str("meow", 2),
+		{Name: proto.String("enabled"), Number: proto.Int32(3), Type: descriptorpb.FieldDescriptorProto_TYPE_BOOL.Enum()},
+		{Name: proto.String("toys"), Number: proto.Int32(4), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
+		{Name: proto.String("age"), Number: proto.Int32(5), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum()},
+	}}
 	dog := &descriptorpb.DescriptorProto{Name: proto.String("Dog"), Field: []*descriptorpb.FieldDescriptorProto{str("woof", 1)}}
 	petVariant := &descriptorpb.DescriptorProto{
 		Name:      proto.String("PetVariant"),
@@ -771,8 +813,8 @@ func TestJSONDiscriminatorKeepsExplicitFields(t *testing.T) {
 	a := NewJSONJSON(newDiscResolver(t))
 	const message = "acme.v1.Env"
 	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
-	const wrapped = `{"pet":{"cat":{"meow":"","petType":"cat"}},"pets":[{"dog":{"woof":null}}]}`
-	const flat = `{"pet":{"meow":"","petType":"cat"},"pets":[{"petType":"dog","woof":null}]}`
+	const wrapped = `{"pet":{"cat":{"age":0,"enabled":false,"meow":"","petType":"cat","toys":[]}},"pets":[{"dog":{"woof":null}}]}`
+	const flat = `{"pet":{"age":0,"enabled":false,"meow":"","petType":"cat","toys":[]},"pets":[{"petType":"dog","woof":null}]}`
 	t.Run("request", func(t *testing.T) {
 		call, werr := a.DecodeRequest(b, []byte(wrapped))
 		if werr != nil || string(call.Body) != flat {
@@ -930,7 +972,7 @@ func TestTransformFlatToWrappedOmitsUndeclaredDiscriminator(t *testing.T) {
 	if got, want := string(wrapped), `{"dog":{"woof":"bark"}}`; got != want {
 		t.Fatalf("wrapped = %s, want %s", got, want)
 	}
-	flat, err := transformWrappedToFlat(md, r, nil, wrapped)
+	flat, err := transformWrappedToFlat(md, r, nil, nil, wrapped)
 	if err != nil {
 		t.Fatalf("transformWrappedToFlat: %v", err)
 	}

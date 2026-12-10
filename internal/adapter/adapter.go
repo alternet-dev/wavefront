@@ -137,15 +137,14 @@ func (a *descriptorAdapter) DecodeRequest(b Binding, in []byte) (UpstreamCall, *
 	if empty {
 		return call, nil
 	}
-	wrapped := in
-	if a.mediaType == MediaTypeProtobuf {
-		wrapped, err = protojson.Marshal(msg)
-		if err != nil {
-			return UpstreamCall{}, wireerror.DecodeFailed("could not re-encode request as JSON")
-		}
+	canonical, err := a.marshalJSON(msg)
+	if err != nil {
+		return UpstreamCall{}, wireerror.DecodeFailed("could not re-encode request as JSON")
 	}
-	// Keep the validated JSON document as the source of field presence and values.
-	call.Body, err = transformWrappedToFlat(md, a.resolver, a.jsonUnmarshal.Resolver, wrapped)
+	if a.mediaType == MediaTypeProtobuf {
+		in = nil
+	}
+	call.Body, err = transformWrappedToFlat(md, a.resolver, a.jsonUnmarshal.Resolver, in, canonical)
 	if err != nil {
 		return UpstreamCall{}, wireerror.DecodeFailed("could not convert request to upstream JSON: " + err.Error())
 	}
@@ -189,7 +188,11 @@ func (a *descriptorAdapter) encodeMessage(name string, upstreamJSON []byte) ([]b
 	}
 	var out []byte
 	if a.mediaType == MediaTypeJSON {
-		out, err = jsonWalk{dir: dirCanonical, types: a.jsonUnmarshal.Resolver}.rewrite(md, upstreamJSON)
+		var canonical []byte
+		canonical, err = a.marshalJSON(msg)
+		if err == nil {
+			out, err = jsonWalk{dir: dirCanonical, types: a.jsonUnmarshal.Resolver}.rewrite(md, upstreamJSON, canonical)
+		}
 	} else {
 		out, err = proto.Marshal(msg)
 	}
@@ -197,4 +200,8 @@ func (a *descriptorAdapter) encodeMessage(name string, upstreamJSON []byte) ([]b
 		return nil, "", wireerror.UpstreamError("could not encode upstream response")
 	}
 	return out, a.mediaType, nil
+}
+
+func (a *descriptorAdapter) marshalJSON(msg proto.Message) ([]byte, error) {
+	return (protojson.MarshalOptions{Resolver: a.jsonUnmarshal.Resolver}).Marshal(msg)
 }
