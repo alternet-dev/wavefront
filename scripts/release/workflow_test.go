@@ -1700,26 +1700,22 @@ func TestPackageLinuxRelease(t *testing.T) {
 				t.Error("repackaging the same binary must produce identical archive bytes")
 			}
 
-			clean := t.TempDir()
-			dist := filepath.Join(clean, "dist")
-			if err := os.Mkdir(dist, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			download := t.TempDir()
 			for _, name := range []string{archive, archive + ".sha256"} {
 				data, err := os.ReadFile(filepath.Join(repo, "dist", name))
 				if err != nil {
 					t.Fatal(err)
 				}
-				writeReleaseFixture(t, filepath.Join(dist, name), string(data), 0o644)
+				writeReleaseFixture(t, filepath.Join(download, name), string(data), 0o644)
 			}
-			runReleaseCommand(t, clean, "shasum", "-a", "256", "-c", "dist/"+archive+".sha256")
-			runReleaseCommand(t, dist, "tar", "-xzf", archive)
+			runReleaseCommand(t, download, "shasum", "-a", "256", "-c", archive+".sha256")
+			runReleaseCommand(t, download, "tar", "-xzf", archive)
 			for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE"} {
-				if _, err := os.Stat(filepath.Join(dist, stage, file)); err != nil {
+				if _, err := os.Stat(filepath.Join(download, stage, file)); err != nil {
 					t.Fatal(err)
 				}
 			}
-			binary, err := elf.Open(filepath.Join(dist, stage, "wavefront-bundle"))
+			binary, err := elf.Open(filepath.Join(download, stage, "wavefront-bundle"))
 			if err != nil {
 				t.Fatal(err)
 			}
