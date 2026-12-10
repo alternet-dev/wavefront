@@ -63,7 +63,7 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 			if step.With["flavor"] != "latest=false" {
 				t.Error("metadata must disable automatic latest tagging")
 			}
-			if !slices.Contains(strings.Split(step.With["tags"], "\n"), "type=ref,event=tag") {
+			if !slices.ContainsFunc(strings.Split(step.With["tags"], "\n"), publishesGitTag) {
 				t.Error("metadata must publish the versioned image tag")
 			}
 			if !strings.Contains(step.With["tags"], "type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}") {
@@ -110,6 +110,18 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 	}
 }
 
+// publishesGitTag reports whether a docker/metadata-action rule always tags the
+// image with the pushed Git tag.
+func publishesGitTag(rule string) bool {
+	fields := strings.Split(rule, ",")
+	for i, field := range fields {
+		fields[i] = strings.TrimSpace(field)
+	}
+	slices.Sort(fields)
+	fields = slices.DeleteFunc(fields, func(field string) bool { return field == "enable=true" })
+	return slices.Equal(fields, []string{"event=tag", "type=ref"})
+}
+
 func TestReleaseActionsArePinned(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(workflowsDir, "release.yml"))
 	if err != nil {
@@ -152,18 +164,21 @@ func TestReleaseToolchainMatchesPinnedBuilder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	images := regexp.MustCompile(`(?m)^FROM (\S+)`).FindAllSubmatch(dockerfile, -1)
-	if len(images) != 2 {
-		t.Fatalf("expected builder and runtime base images, got %d", len(images))
-	}
+	stages := regexp.MustCompile(`(?m)^FROM (?:--\S+ )*(\S+)(?: AS (\S+))?`).FindAllStringSubmatch(string(dockerfile), -1)
 	digest := regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
-	for _, image := range images {
-		if !digest.Match(image[1]) {
-			t.Errorf("base image %q must use a digest", image[1])
+	images := map[string]string{}
+	for _, stage := range stages {
+		image, name := stage[1], stage[2]
+		// A stage can start from an earlier stage instead of a base image.
+		if _, earlier := images[image]; !earlier && !digest.MatchString(image) {
+			t.Errorf("base image %q must use a digest", image)
+		}
+		if name != "" {
+			images[name] = image
 		}
 	}
-	if len(version) != 0 && !strings.HasPrefix(string(images[0][1]), "golang:"+string(version[1])+"-") {
-		t.Errorf("builder %q must use Go %s from go.mod", images[0][1], version[1])
+	if len(version) != 0 && !strings.HasPrefix(images["builder"], "golang:"+string(version[1])+"-") {
+		t.Errorf("builder %q must use Go %s from go.mod", images["builder"], version[1])
 	}
 	for _, name := range []string{"ci.yml", "release.yml"} {
 		for job, steps := range readWorkflow(t, name).Jobs {

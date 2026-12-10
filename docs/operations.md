@@ -202,11 +202,13 @@ Release workflow verifies that ancestry before building the Linux CLI
 tarballs or the multi-architecture container image. CI, the image build,
 and the CLI build use the Go patch version in `go.mod`.
 
-The image gets a version tag. Only the highest stable version tagged on
-`trunk` is eligible for `latest`. Rerunning a release compares the published
-tarballs and SHA-256 checksum files with the rebuilt files, uploads missing
-files, and fails on any difference. The workflow publishes the image tags
-only after the GitHub Release job succeeds.
+The image tag is the Git tag, with `-` in place of characters that image tags
+do not allow. For example, the image for `v1.2.3+build.1` is tagged
+`v1.2.3-build.1`. Only the highest stable version tagged on `trunk` is eligible
+for `latest`. Rerunning a release compares the published tarballs and SHA-256
+checksum files with the rebuilt files, uploads missing files, and fails on any
+difference. The workflow publishes the image tags only after the GitHub Release
+job succeeds.
 
 After the image and GitHub Release are published, the workflow queues
 Homebrew formula updates one at a time. The image, GitHub Release, and tap
@@ -222,8 +224,9 @@ them. The `trunk` check catches a release tagged from the wrong commit by
 mistake.
 
 GitHub Actions reruns use the original tag's workflow and are available for up
-to 30 days after the initial run. The last release run before these checks,
-for `v0.7.4` on June 15, 2026, is outside that window. See the [GitHub Actions rerun rules](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+to 30 days after the initial run. The last release run before the Homebrew
+version check, for `v0.7.4` on June 15, 2026, is outside that window. See the
+[GitHub Actions rerun rules](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 and the [`v0.7.4` release run](https://github.com/alternet-dev/wavefront/actions/runs/27580363595).
 
 The first publish requires an absent formula path. For later publishes,

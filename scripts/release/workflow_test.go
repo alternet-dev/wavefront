@@ -1252,8 +1252,13 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 	}
 	manifest := workflow.Jobs["manifest"]
 	var manifestNeeds []string
-	if err := manifest.Needs.Decode(&manifestNeeds); err != nil || !slices.Equal(manifestNeeds, []string{"build", "gh-release"}) || manifest.If != "" {
-		t.Errorf("image tags must wait for the image builds and successful GitHub Release asset checks, got needs %v with if %q (%v)", manifestNeeds, manifest.If, err)
+	if err := manifest.Needs.Decode(&manifestNeeds); err != nil {
+		t.Fatal(err)
+	}
+	// A job without a condition runs only when every job it needs succeeds.
+	onSuccess := []string{"", "success()", "${{ success() }}"}
+	if !slices.Contains(manifestNeeds, "build") || !slices.Contains(manifestNeeds, "gh-release") || !slices.Contains(onSuccess, manifest.If) {
+		t.Errorf("image tags must wait for the image builds and successful GitHub Release asset checks, got needs %v with if %q", manifestNeeds, manifest.If)
 	}
 	for _, step := range release.Steps {
 		if step.Name == "Create or update release" {

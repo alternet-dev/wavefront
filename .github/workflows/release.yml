@@ -233,8 +233,9 @@ jobs:
 
   # Create the GitHub Release entry for this tag and attach the Linux
   # wavefront-bundle tarballs + .sha256 files. The notes begin with the tag's
-  # annotation. Any tag containing `-` is marked as a prerelease. A rerun checks
-  # the bytes of published assets before uploading any missing assets.
+  # annotation, or with the commit message for a lightweight tag. Any tag
+  # containing `-` is marked as a prerelease. A rerun checks the bytes of
+  # published assets before uploading any missing assets.
   gh-release:
     needs: [build, build-binaries]
     runs-on: ubuntu-latest
