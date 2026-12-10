@@ -197,12 +197,20 @@ request.
 
 ## Publishing a release
 
-Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
-and publishes the Linux CLI tarballs and their SHA-256 checksums, and it
-publishes the multi-architecture container image. After both are published,
-the workflow queues Homebrew formula updates one at a time. The GitHub
-Release and the tap both classify any tag containing a hyphen as a
-prerelease, including `v0.11.0+build-2`. The tap skips incoming prerelease
+Push an annotated `v*` tag pointing to a commit in `trunk` history. The hosted
+Release workflow verifies that ancestry before building the Linux CLI
+tarballs or the multi-architecture container image. CI, the image build,
+and the CLI build use the Go patch version in `go.mod`.
+
+The image gets a version tag. Only the highest stable version tagged on
+`trunk` is eligible for `latest`. A GitHub Release rerun compares published
+tarballs and SHA-256 checksum files with the rebuilt files, uploads missing
+files, and fails on any difference.
+
+After the image and GitHub Release are published, the workflow queues
+Homebrew formula updates one at a time. The image, GitHub Release, and tap
+all classify any tag containing a hyphen as a prerelease, including
+`v0.11.0+build-2`. The tap skips incoming prerelease
 and malformed tags. It updates for a higher numeric version and for the
 stable release of an installed prerelease with the same numeric version.
 
@@ -227,9 +235,9 @@ on Apple Silicon Macs.
 
 ### Build the CLI on macOS
 
-Install Git and the Go toolchain specified in `go.mod` at the release tag
-(Go 1.25.0 or newer for the current source). In a checkout of
-`alternet-dev/wavefront`, select the release tag and build the CLI:
+Install Git and the Go toolchain specified in `go.mod` at the release tag.
+In a checkout of `alternet-dev/wavefront`, select the release tag and build the
+CLI:
 
 ```bash
 tag=v0.7.4 # Replace with the release tag you want to build.

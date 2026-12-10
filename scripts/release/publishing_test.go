@@ -231,7 +231,7 @@ esac
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME=v1.0.0", "PUBLISHED="+published)
+				"REF_NAME=v1.0.0", "PUBLISHED="+published, "RUNNER_TEMP="+dir)
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != tc.wantError {
 				t.Fatalf("release rerun: %v\n%s", err, out)

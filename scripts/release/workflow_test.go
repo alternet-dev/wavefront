@@ -1603,7 +1603,7 @@ func TestNoPublicMacOSUploader(t *testing.T) {
 }
 
 func TestPackageLinuxRelease(t *testing.T) {
-	for _, tool := range []string{"bash", "go", "shasum", "tar"} {
+	for _, tool := range []string{"bash", "go", "python3", "shasum", "tar"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is required to package the Linux release", tool)
 		}
@@ -1645,8 +1645,8 @@ func TestPackageLinuxRelease(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			changed := time.Unix(1_700_000_000, 0)
 			for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE", "wavefront-bundle"} {
-				changed := time.Unix(1_700_000_000, 0)
 				if err := os.Chtimes(filepath.Join(repo, file), changed, changed); err != nil {
 					t.Fatal(err)
 				}
