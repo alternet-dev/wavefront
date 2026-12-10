@@ -151,6 +151,46 @@ func TestReleaseActionsArePinned(t *testing.T) {
 	}
 }
 
+// baseImages lists the images that a Dockerfile's stages start from, leaving
+// out scratch and earlier stages. Keywords and stage names ignore case.
+func baseImages(dockerfile string) []string {
+	var images []string
+	stages := map[string]bool{"scratch": true}
+	for line := range strings.Lines(strings.ReplaceAll(dockerfile, "\\\n", " ")) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !strings.EqualFold(fields[0], "FROM") {
+			continue
+		}
+		fields = slices.DeleteFunc(fields[1:], func(field string) bool { return strings.HasPrefix(field, "--") })
+		if len(fields) == 0 {
+			continue
+		}
+		if !stages[strings.ToLower(fields[0])] {
+			images = append(images, fields[0])
+		}
+		if len(fields) == 3 && strings.EqualFold(fields[1], "AS") {
+			stages[strings.ToLower(fields[2])] = true
+		}
+	}
+	return images
+}
+
+func TestBaseImages(t *testing.T) {
+	const dockerfile = `# FROM comment
+FROM --platform=$BUILDPLATFORM golang:1 AS Build
+RUN echo \
+  from a command
+from build as test
+  From \
+  certs:2 as certs
+FROM scratch
+from runtime:3
+`
+	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "runtime:3"}; !slices.Equal(got, want) {
+		t.Errorf("base images = %q, want %q", got, want)
+	}
+}
+
 func TestReleaseToolchainMatchesPinnedBuilder(t *testing.T) {
 	mod, err := os.ReadFile("../../go.mod")
 	if err != nil {
@@ -164,21 +204,24 @@ func TestReleaseToolchainMatchesPinnedBuilder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stages := regexp.MustCompile(`(?m)^FROM (?:--\S+ )*(\S+)(?: AS (\S+))?`).FindAllStringSubmatch(string(dockerfile), -1)
 	digest := regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
-	images := map[string]string{}
-	for _, stage := range stages {
-		image, name := stage[1], stage[2]
-		// A stage can start from an earlier stage instead of a base image.
-		if _, earlier := images[image]; !earlier && !digest.MatchString(image) {
+	golang := regexp.MustCompile(`(?:^|/)golang[:@](.*)`)
+	builders := 0
+	for _, image := range baseImages(string(dockerfile)) {
+		if !digest.MatchString(image) {
 			t.Errorf("base image %q must use a digest", image)
 		}
-		if name != "" {
-			images[name] = image
+		tag := golang.FindStringSubmatch(image)
+		if tag == nil {
+			continue
+		}
+		builders++
+		if len(version) != 0 && !strings.HasPrefix(tag[1], string(version[1])+"-") && !strings.HasPrefix(tag[1], string(version[1])+"@") {
+			t.Errorf("builder %q must use Go %s from go.mod", image, version[1])
 		}
 	}
-	if len(version) != 0 && !strings.HasPrefix(images["builder"], "golang:"+string(version[1])+"-") {
-		t.Errorf("builder %q must use Go %s from go.mod", images["builder"], version[1])
+	if builders == 0 {
+		t.Error("Dockerfile must build with a golang image")
 	}
 	for _, name := range []string{"ci.yml", "release.yml"} {
 		for job, steps := range readWorkflow(t, name).Jobs {
