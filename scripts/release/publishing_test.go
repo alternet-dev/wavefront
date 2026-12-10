@@ -1,0 +1,281 @@
+package release_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+func TestReleaseRequiresTrunk(t *testing.T) {
+	workflow := readWorkflow(t, "release.yml")
+	for _, name := range []string{"build", "build-binaries"} {
+		job := workflow.Jobs[name]
+		var needs string
+		if err := job.Needs.Decode(&needs); err != nil || needs != "verify-tag" {
+			t.Errorf("%s must depend on verify-tag, got %q (%v)", name, needs, err)
+		}
+	}
+	verify := workflow.Jobs["verify-tag"]
+	if len(verify.Steps) == 0 || verify.Steps[0].With["fetch-depth"] != "0" {
+		t.Error("tag verification must check out the full trunk history")
+	}
+	for _, tc := range []struct {
+		tag     string
+		allowed bool
+	}{
+		{"v1.9.0", true},
+		{"v1.10.0", true},
+		{"v9.0.0", false},
+	} {
+		t.Run(tc.tag, func(t *testing.T) {
+			script := publishingStep(t, "verify-tag", "Verify trunk ancestry")
+			repo := taggedReleaseRepo(t)
+			runReleaseCommand(t, repo, "git", "checkout", "--detach", tc.tag)
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(), "TAG="+tc.tag)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.allowed {
+				t.Fatalf("verification of %s: %v\n%s", tc.tag, err, out)
+			}
+			if !tc.allowed && !strings.Contains(string(out), "not on trunk") {
+				t.Errorf("expected a trunk ancestry error, got %q", out)
+			}
+		})
+	}
+}
+
+func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
+	manifest := readWorkflow(t, "release.yml").Jobs["manifest"]
+	if manifest.Concurrency.Group == "" || manifest.Concurrency.Queue != "max" || manifest.Concurrency.CancelInProgress {
+		t.Error("manifest publication must use a shared queue")
+	}
+	for _, step := range manifest.Steps {
+		if step.ID == "meta" {
+			if step.With["flavor"] != "latest=false" {
+				t.Error("metadata must disable automatic latest tagging")
+			}
+			if !strings.Contains(step.With["tags"], "type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}") {
+				t.Error("latest image tag must use the stable version decision")
+			}
+		}
+	}
+
+	for _, tc := range []struct{ tag, latest string }{
+		{"v1.10.0", "true"},
+		{"v1.11.0-rc.1", "false"},
+		{"v1.9.0", "false"},
+		{"v1.10.0+build.1", "true"},
+		{"v1.99.0+build-1", "false"},
+	} {
+		t.Run(tc.tag, func(t *testing.T) {
+			script := publishingStep(t, "manifest", "Check latest image tag")
+			repo := taggedReleaseRepo(t)
+			output := filepath.Join(repo, "output")
+			scriptsDir, err := filepath.Abs("..")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(scriptsDir, filepath.Join(repo, "scripts")); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(), "TAG="+tc.tag, "GITHUB_OUTPUT="+output)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("check latest image tag: %v\n%s", err, out)
+			}
+			data, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := strings.TrimSpace(string(data)), "latest="+tc.latest; got != want {
+				t.Errorf("tag %s: got %q, want %q", tc.tag, got, want)
+			}
+		})
+	}
+}
+
+func TestReleaseActionsArePinned(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(workflowsDir, "release.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Uses  yaml.Node
+			Steps []struct{ Uses yaml.Node }
+		}
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	sha := regexp.MustCompile(`@[0-9a-f]{40}$`)
+	version := regexp.MustCompile(`^# v[0-9]+\.[0-9]+\.[0-9]+$`)
+	check := func(job string, use yaml.Node) {
+		if use.Kind != 0 && (!sha.MatchString(use.Value) || !version.MatchString(use.LineComment)) {
+			t.Errorf("%s: %q must use a full commit SHA and a version comment", job, use.Value)
+		}
+	}
+	for name, job := range workflow.Jobs {
+		check(name, job.Uses)
+		for _, step := range job.Steps {
+			check(name, step.Uses)
+		}
+	}
+}
+
+func TestReleaseToolchainMatchesPinnedBuilder(t *testing.T) {
+	mod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := regexp.MustCompile(`(?m)^go (1\.27\.[0-9]+)$`).FindSubmatch(mod)
+	if len(version) == 0 {
+		t.Error("go.mod must specify a Go 1.27 patch version")
+	}
+	dockerfile, err := os.ReadFile("../../Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	images := regexp.MustCompile(`(?m)^FROM (\S+)`).FindAllSubmatch(dockerfile, -1)
+	if len(images) != 2 {
+		t.Fatalf("expected builder and runtime base images, got %d", len(images))
+	}
+	digest := regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	for _, image := range images {
+		if !digest.Match(image[1]) {
+			t.Errorf("base image %q must use a digest", image[1])
+		}
+	}
+	if len(version) != 0 && !strings.HasPrefix(string(images[0][1]), "golang:"+string(version[1])+"-") {
+		t.Errorf("builder %q must use Go %s from go.mod", images[0][1], version[1])
+	}
+	for _, name := range []string{"ci.yml", "release.yml"} {
+		for job, steps := range readWorkflow(t, name).Jobs {
+			for _, step := range steps.Steps {
+				if strings.HasPrefix(step.Uses, "actions/setup-go@") && step.With["go-version-file"] != "go.mod" {
+					t.Errorf("%s job %s must install Go from go.mod", name, job)
+				}
+			}
+		}
+	}
+}
+
+func TestBufSetupUsesJobToken(t *testing.T) {
+	for _, step := range readWorkflow(t, "ci.yml").Jobs["buf-breaking"].Steps {
+		if strings.HasPrefix(step.Uses, "bufbuild/buf-setup-action@") {
+			if step.With["github_token"] != "${{ github.token }}" {
+				t.Error("Buf setup must use the job token for GitHub API requests")
+			}
+			return
+		}
+	}
+	t.Fatal("missing Buf setup in buf-breaking")
+}
+
+func TestReleaseRerunPreservesPublishedAssets(t *testing.T) {
+	for _, tc := range []struct {
+		name, archive string
+		checksum      bool
+		wantUpload    []string
+		wantError     bool
+	}{
+		{name: "missing assets", wantUpload: []string{"archive.tar.gz", "archive.tar.gz.sha256"}},
+		{name: "partial release", archive: "archive content", wantUpload: []string{"archive.tar.gz.sha256"}},
+		{name: "identical release", archive: "archive content", checksum: true},
+		{name: "different archive", archive: "published content", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			published := filepath.Join(dir, "published")
+			if err := os.Mkdir(published, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.archive != "" {
+				writeReleaseFixture(t, filepath.Join(published, "archive.tar.gz"), tc.archive, 0o644)
+			}
+			if tc.checksum {
+				writeReleaseFixture(t, filepath.Join(published, "archive.tar.gz.sha256"), "checksum", 0o644)
+			}
+			writeReleaseFixture(t, filepath.Join(dir, "archive.tar.gz"), "archive content", 0o644)
+			writeReleaseFixture(t, filepath.Join(dir, "archive.tar.gz.sha256"), "checksum", 0o644)
+			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
+set -euo pipefail
+case "$1 $2" in
+  'release view')
+    if [[ "$#" -gt 3 ]]; then
+      for asset in "$PUBLISHED"/*; do
+        [[ ! -f "$asset" ]] || basename "$asset"
+      done
+    fi
+    ;;
+  'release download')
+    [[ "$4" == --pattern && "$6" == --dir ]]
+    cp "$PUBLISHED/$5" "$7/"
+    ;;
+  'release upload')
+    shift 3
+    for asset in "$@"; do printf '%s\n' "${asset##*/}"; done > "$PUBLISHED/uploaded"
+    ;;
+  *) exit 2 ;;
+esac
+`, 0o755)
+			script := strings.ReplaceAll(publishingStep(t, "gh-release", "Create or update release"), "/tmp/binaries", "$PWD")
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"REF_NAME=v1.0.0", "PUBLISHED="+published)
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantError {
+				t.Fatalf("release rerun: %v\n%s", err, out)
+			}
+			if tc.wantError && !strings.Contains(string(out), "archive.tar.gz differs") {
+				t.Errorf("expected archive mismatch error, got %q", out)
+			}
+			data, err := os.ReadFile(filepath.Join(published, "uploaded"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(string(data)); !slices.Equal(got, tc.wantUpload) {
+				t.Errorf("uploaded %v, want %v", got, tc.wantUpload)
+			}
+		})
+	}
+}
+
+func publishingStep(t *testing.T, job, name string) string {
+	t.Helper()
+	for _, step := range readWorkflow(t, "release.yml").Jobs[job].Steps {
+		if step.Name == name {
+			return step.Run
+		}
+	}
+	t.Fatalf("missing %q step in %s", name, job)
+	return ""
+}
+
+func taggedReleaseRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	runReleaseCommand(t, repo, "git", "init", "--quiet", "--initial-branch=trunk")
+	runReleaseCommand(t, repo, "git", "config", "user.name", "Release Test")
+	runReleaseCommand(t, repo, "git", "config", "user.email", "release-test@example.com")
+	runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "Maintenance release")
+	runReleaseCommand(t, repo, "git", "tag", "v1.9.0")
+	runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "Stable release")
+	runReleaseCommand(t, repo, "git", "update-ref", "refs/remotes/origin/trunk", "HEAD")
+	runReleaseCommand(t, repo, "git", "tag", "-am", "Stable release", "v1.10.0")
+	for _, tag := range []string{"v1.10.0+build.1", "v1.11.0-rc.1", "v1.99.0+build-1", "version"} {
+		runReleaseCommand(t, repo, "git", "tag", tag)
+	}
+	runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "Outside trunk")
+	runReleaseCommand(t, repo, "git", "tag", "v9.0.0")
+	return repo
+}

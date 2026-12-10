@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,6 +31,7 @@ type releaseWorkflow struct {
 		Steps    []struct {
 			Name, ID, Run, If, Uses string
 			Env                     map[string]string
+			With                    map[string]string
 		}
 		Concurrency struct {
 			Group, Queue     string
@@ -1636,6 +1638,26 @@ func TestPackageLinuxRelease(t *testing.T) {
 			t.Setenv("CGO_ENABLED", "0")
 			for _, step := range packageSteps {
 				runReleaseCommand(t, repo, "bash", "-c", step)
+			}
+
+			archivePath := filepath.Join(repo, "dist", archive)
+			before, err := os.ReadFile(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE", "wavefront-bundle"} {
+				changed := time.Unix(1_700_000_000, 0)
+				if err := os.Chtimes(filepath.Join(repo, file), changed, changed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runReleaseCommand(t, repo, "bash", "-c", "umask 077\n"+packageSteps[1])
+			after, err := os.ReadFile(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(before, after) {
+				t.Error("repackaging the same binary must produce identical archive bytes")
 			}
 
 			clean := t.TempDir()
