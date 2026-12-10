@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -151,14 +152,53 @@ func TestReleaseActionsArePinned(t *testing.T) {
 	}
 }
 
+// shellWords splits an instruction into words at unquoted whitespace and keeps
+// the quotes and escapes in each word, as BuildKit does before it looks for
+// heredocs.
+func shellWords(instruction string) []string {
+	var words []string
+	var word strings.Builder
+	var quote rune
+	escaped := false
+	for _, r := range instruction {
+		switch {
+		case escaped:
+			escaped = false
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else if r == '\\' && quote == '"' {
+				escaped = true
+			}
+		case r == '\\':
+			escaped = true
+		case r == '\'' || r == '"':
+			quote = r
+		case unicode.IsSpace(r):
+			if word.Len() > 0 {
+				words = append(words, word.String())
+				word.Reset()
+			}
+			continue
+		}
+		word.WriteRune(r)
+	}
+	if word.Len() > 0 {
+		words = append(words, word.String())
+	}
+	return words
+}
+
 // instructions splits a Dockerfile into the fields of each instruction. It drops
-// comments and heredoc bodies and joins continued lines.
+// comments and heredoc bodies and joins continued lines. A heredoc opens at a
+// word of a RUN, COPY or ADD instruction that starts with <<, as in BuildKit.
 func instructions(dockerfile string) [][]string {
 	type heredoc struct {
 		end  string
 		tabs bool
 	}
-	opening := regexp.MustCompile(`(?:^|[^<])<<(-?)["']?([A-Za-z_][A-Za-z0-9_]*)`)
+	opening := regexp.MustCompile(`^[0-9]*<<(-?)([^<]+)$`)
+	unquote := strings.NewReplacer(`'`, "", `"`, "")
 	var parsed [][]string
 	var bodies []heredoc
 	instruction := ""
@@ -184,8 +224,10 @@ func instructions(dockerfile string) [][]string {
 		}
 		fields := strings.Fields(instruction)
 		if slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(fields[0])) {
-			for _, match := range opening.FindAllStringSubmatch(instruction, -1) {
-				bodies = append(bodies, heredoc{end: match[2], tabs: match[1] != ""})
+			for _, word := range shellWords(instruction) {
+				if match := opening.FindStringSubmatch(word); match != nil {
+					bodies = append(bodies, heredoc{end: unquote.Replace(match[2]), tabs: match[1] != ""})
+				}
 			}
 		}
 		parsed = append(parsed, fields)
@@ -237,8 +279,14 @@ from tabs
 FROM scratch
 RUN cat <<<"$VALUE"
 from runtime:3
+RUN echo '<<EOF' "marker<<EOF"
+FROM quoted:5
+RUN cat <<END-SCRIPT
+FROM hidden:6
+END-SCRIPT
+FROM dashed:7
 `
-	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3"}; !slices.Equal(got, want) {
+	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3", "quoted:5", "dashed:7"}; !slices.Equal(got, want) {
 		t.Errorf("base images = %q, want %q", got, want)
 	}
 }
@@ -320,8 +368,11 @@ func TestReleaseRerunPreservesPublishedAssets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			published := filepath.Join(dir, "published")
-			if err := os.Mkdir(published, 0o755); err != nil {
-				t.Fatal(err)
+			runnerTemp := filepath.Join(dir, "runner")
+			for _, path := range []string{published, runnerTemp} {
+				if err := os.Mkdir(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.archive != "" {
 				writeReleaseFixture(t, filepath.Join(published, "archive.tar.gz"), tc.archive, 0o644)
@@ -374,7 +425,7 @@ esac
 				cmd := exec.Command("bash", "-c", script)
 				cmd.Dir = dir
 				cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-					"REF_NAME=v1.0.0", "PUBLISHED="+published, "RUNNER_TEMP="+dir,
+					"REF_NAME=v1.0.0", "PUBLISHED="+published, "RUNNER_TEMP="+runnerTemp,
 					"GITHUB_REPOSITORY=alternet-dev/wavefront", "LOOKUP_ERROR="+tc.lookupError)
 				out, err := cmd.CombinedOutput()
 				if (err != nil) != (tc.wantError != "") {
@@ -389,6 +440,9 @@ esac
 				}
 				if got := strings.Fields(string(data)); !slices.Equal(got, step.wantUpload) {
 					t.Errorf("%s uploaded %v, want %v", step.job, got, step.wantUpload)
+				}
+				if left, err := os.ReadDir(runnerTemp); err != nil || len(left) != 0 {
+					t.Errorf("%s left %v in RUNNER_TEMP (%v)", step.job, left, err)
 				}
 			}
 		})

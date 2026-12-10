@@ -21,13 +21,18 @@ compare_published_assets() {
   for asset in "$@"; do
     name=${asset##*/}
     if grep -Fxq -- "$name" <<< "$published_assets"; then
-      gh release download "$REF_NAME" --pattern "$name" --dir "$published_dir"
+      if ! gh release download "$REF_NAME" --pattern "$name" --dir "$published_dir"; then
+        rm -rf "$published_dir"
+        return 1
+      fi
       if ! cmp -s "$asset" "$published_dir/$name"; then
         echo "::error::Published release asset $name differs from the rebuilt file." >&2
+        rm -rf "$published_dir"
         return 1
       fi
     else
       missing+=("$asset")
     fi
   done
+  rm -rf "$published_dir"
 }
