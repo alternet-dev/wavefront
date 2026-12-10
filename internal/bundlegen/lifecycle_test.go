@@ -254,6 +254,48 @@ overrides:
 	}
 }
 
+func TestLifecycleRejectsRecordedRemovalChangingSurvivingOverrides(t *testing.T) {
+	const old, current, route = "1.0.0", "2.0.0", "/v3/echo"
+	const surviving = `  - contract_version: 2.0.0
+    tenant: partner
+    route: {target: current}
+`
+	const header = "version: 1\noverrides:\n"
+	const original = header + "  - contract_version: 1.0.0\n    route: {target: legacy}\n" + surviving
+	for _, tc := range []struct{ name, replacement string }{
+		{"missing override", "version: 1\noverrides: []\n"},
+		{"changed selector", header + strings.Replace(surviving, "tenant: partner", "tenant: affiliate", 1)},
+		{"changed target", header + strings.Replace(surviving, "target: current", "target: future", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			addLifecycleLayer(t, dir, old, route)
+			addLifecycleLayer(t, dir, current, route)
+			bundletest.WriteResolution(t, dir, original)
+			stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"removal")
+			if err := os.Mkdir(stage, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bundletest.WriteResolution(t, stage, tc.replacement)
+			if err := bundle.StageRemoval(stage, old, []byte(original), []byte(tc.replacement)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bundle.Load(dir); err == nil {
+				t.Error("Load accepted a change to surviving overrides")
+			}
+			if _, err := bundle.ReadFile(dir, "resolution.yaml"); err == nil {
+				t.Error("ReadFile accepted a change to surviving overrides")
+			}
+			if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "bundle.tar.gz")); err == nil {
+				t.Error("Pack accepted a change to surviving overrides")
+			}
+		})
+	}
+}
+
 func TestLifecycleRemoveRefusesIncomingTransform(t *testing.T) {
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
@@ -451,6 +493,19 @@ func testLifecyclePreservesLegacyPrefixedLayer(t *testing.T, legacy string) {
 	t.Helper()
 	dir := t.TempDir()
 	const replacedRoute = "/v3/replaced"
+	source := lifecycleOpenAPI(t, legacy, replacedRoute)
+	if err := bundlegen.Add(source, dir, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
+		t.Fatalf("Add --force must reject a new prefixed layer: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Add(source, dir, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
+		t.Fatalf("Add --force must reject a prefixed staging directory: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, legacy)); err != nil {
+		t.Fatal(err)
+	}
 	addLifecycleLayer(t, dir, "1.0.0", replacedRoute)
 	addLifecycleLayer(t, dir, "legacy", "/v3/echo")
 	manifest := filepath.Join(dir, "legacy", "versions.yaml")
@@ -462,7 +517,10 @@ func testLifecyclePreservesLegacyPrefixedLayer(t *testing.T, legacy string) {
 	if err := os.Rename(filepath.Join(dir, "legacy"), filepath.Join(dir, legacy)); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundlegen.Add(lifecycleOpenAPI(t, legacy, replacedRoute), dir, true); err != nil {
+	if err := bundlegen.Add(source, dir, false); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("Add must protect an existing prefixed layer: %v", err)
+	}
+	if err := bundlegen.Add(source, dir, true); err != nil {
 		t.Errorf("Add --force on existing prefixed layer: %v", err)
 	}
 
