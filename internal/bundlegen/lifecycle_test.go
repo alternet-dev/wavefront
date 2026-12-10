@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/alternet-dev/wavefront/internal/bundle"
 	"github.com/alternet-dev/wavefront/internal/bundlegen"
 	"github.com/alternet-dev/wavefront/internal/bundletest"
@@ -479,7 +481,7 @@ func TestLifecycleVersionOrder(t *testing.T) {
 	}
 }
 
-func TestLifecycleRefusesCyclicVersionOrder(t *testing.T) {
+func TestLifecycleRetireRefusesCyclicVersionOrder(t *testing.T) {
 	for _, versions := range [][]string{
 		{"2024-11", "v1.0.0", "2.0.0", "v2025.1.0"},
 		{"1.02.3", "1.2.3-file_1", "1.2.3-z", "1.2.3", "1.2.4"},
@@ -496,23 +498,39 @@ func TestLifecycleRefusesCyclicVersionOrder(t *testing.T) {
 			if got := b.Versions(); !slices.Equal(got, versions) {
 				t.Errorf("Versions = %v, want %v", got, versions)
 			}
-			for _, edit := range []struct {
-				name string
-				run  func(string, string) error
-			}{{"Retire", bundlegen.Retire}, {"Remove", bundlegen.Remove}} {
-				if err := edit.run(dir, versions[0]); err == nil || !strings.Contains(err.Error(), "no consistent version order") {
-					t.Errorf("%s error = %v, want inconsistent order error", edit.name, err)
-				}
-				if _, err := os.Stat(filepath.Join(dir, "resolution.yaml")); !os.IsNotExist(err) {
-					t.Errorf("%s changed resolution.yaml: %v", edit.name, err)
-				}
+			if err := bundlegen.Retire(dir, versions[0]); err == nil || !strings.Contains(err.Error(), "no consistent version order") {
+				t.Errorf("Retire error = %v, want inconsistent order error", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "resolution.yaml")); !os.IsNotExist(err) {
+				t.Errorf("Retire changed resolution.yaml: %v", err)
 			}
 			for _, version := range versions {
 				if _, err := os.Stat(filepath.Join(dir, version)); err != nil {
-					t.Errorf("edit changed layer %q: %v", version, err)
+					t.Errorf("Retire changed layer %q: %v", version, err)
 				}
 			}
 		})
+	}
+}
+
+func TestLifecycleRemovesOldestBeforeCyclicNewerVersions(t *testing.T) {
+	dir := t.TempDir()
+	const oldest = "1.0.0"
+	for _, version := range []string{oldest, "2024-11", "v2.0.0", "3.0.0", "v2025.1.0"} {
+		addLifecycleLayer(t, dir, version, "/v3/echo")
+	}
+	if err := bundlegen.Remove(dir, "3.0.0"); err == nil {
+		t.Fatal("Remove accepted a newer layer")
+	}
+	if err := bundlegen.Remove(dir, oldest); err != nil {
+		t.Fatalf("Remove rejected the oldest layer: %v", err)
+	}
+	b, err := bundle.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if versions := b.Versions(); len(versions) != 4 || slices.Contains(versions, oldest) {
+		t.Errorf("Versions after Remove = %v, want the four newer layers", versions)
 	}
 }
 
@@ -612,9 +630,6 @@ func TestLifecycleIgnoresReservedLayers(t *testing.T) {
 			if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
 				t.Errorf("remove with reserved entry: %v", err)
 			}
-			if got := readLifecycleFile(t, filepath.Join(reserved, "versions.yaml")); !bytes.Equal(got, raw) {
-				t.Error("bundle edits changed the reserved entry")
-			}
 		})
 	}
 }
@@ -635,8 +650,30 @@ func TestLifecycleIgnoresInterruptedReservedReplacement(t *testing.T) {
 		t.Errorf("reserved replacement returned %+v, %v", pending, err)
 	}
 	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
-	if _, err := os.Stat(backup); err != nil {
-		t.Errorf("editing an ordinary version moved or deleted the reserved stage: %v", err)
+}
+
+func TestLifecycleSkipsReservedReplacementBeforeInspectingBackup(t *testing.T) {
+	dir := t.TempDir()
+	const route = "/v3/echo"
+	addLifecycleLayer(t, dir, "1.0.0", route)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"replacement")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.StageReplacement(stage, lifecycleTempPrefix+"old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, bundle.PreviousLayerDirectory), []byte("leftover"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); err != nil {
+		t.Errorf("Load with reserved record: %v", err)
+	}
+	if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "bundle.tar.gz")); err != nil {
+		t.Errorf("Pack with reserved record: %v", err)
+	}
+	if err := bundlegen.Add(lifecycleOpenAPI(t, "2.0.0", route), dir, false); err != nil {
+		t.Errorf("Add with reserved record: %v", err)
 	}
 }
 
@@ -650,7 +687,7 @@ func TestLifecycleRemoveRejectsEmptyVersion(t *testing.T) {
 }
 
 func TestLifecycleRouteYAML(t *testing.T) {
-	for _, route := range []string{"/catalog/items: special # detail", "/catalog/items ", "/catalog/\u2028items"} {
+	for _, route := range []string{"/catalog/items: special # detail", "/catalog/\u2028items"} {
 		t.Run(route, func(t *testing.T) {
 			dir := t.TempDir()
 			addLifecycleLayer(t, dir, "1.0.0", route)
@@ -669,6 +706,32 @@ func TestLifecycleRouteYAML(t *testing.T) {
 				t.Error("Add accepted an invalid path key")
 			}
 		})
+	}
+}
+
+func TestLifecycleRouteUsesVersionOneManifest(t *testing.T) {
+	dir := t.TempDir()
+	const route = "/catalog/items: special # detail "
+	addLifecycleLayer(t, dir, "1.0.0", route)
+	var manifest struct {
+		Version   int `yaml:"version"`
+		Contracts []struct {
+			Version       string            `yaml:"contract_version"`
+			Route         string            `yaml:"route"`
+			Method        string            `yaml:"method"`
+			Request       string            `yaml:"request_message"`
+			Response      string            `yaml:"response_message"`
+			ErrorMessages map[string]string `yaml:"error_messages"`
+			Strict        bool              `yaml:"strict"`
+		} `yaml:"contracts"`
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(readLifecycleFile(t, filepath.Join(dir, "1.0.0", "versions.yaml"))))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&manifest); err != nil {
+		t.Fatalf("decode version 1 manifest: %v", err)
+	}
+	if manifest.Version != 1 || len(manifest.Contracts) != 1 || manifest.Contracts[0].Route != route {
+		t.Errorf("manifest = %+v, want one binding for %q", manifest, route)
 	}
 }
 

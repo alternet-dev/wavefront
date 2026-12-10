@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 )
 
@@ -72,31 +73,30 @@ func lockDirectoryWithMkdir(dir string, edit bool) (func(), error) {
 	return unlock, nil
 }
 
-func portableReadGeneration(dir string) (string, error) {
-	lock := filepath.Join(dir, directoryEditLock)
-	info, err := os.Lstat(lock)
+func portableReadGeneration(source fs.FS) (string, error) {
+	info, err := fs.Lstat(source, directoryEditLock)
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	generation, err := readEditGeneration(filepath.Join(lock, "generation"))
+	generation, err := readEditGeneration(source, path.Join(directoryEditLock, "generation"))
 	if err != nil {
 		return "", err
 	}
 	if generation != "" {
-		held, err := readEditGeneration(filepath.Join(lock, "held", "generation"))
+		held, err := readEditGeneration(source, path.Join(directoryEditLock, "held", "generation"))
 		if err != nil {
 			return "", err
 		}
 		if held == generation {
-			return "", fmt.Errorf("bundle edit lock %s is held; retry the read", lock)
+			return "", fmt.Errorf("bundle edit lock %s is held; retry the read", directoryEditLock)
 		}
 	}
 	// On Windows a reader can start just before the first writer creates
 	// the advisory lock. Detect that transition too.
-	_, err = os.Lstat(filepath.Join(lock, "lock"))
+	_, err = fs.Lstat(source, path.Join(directoryEditLock, "lock"))
 	if err == nil {
 		return "lock:" + generation, nil
 	}
@@ -106,8 +106,8 @@ func portableReadGeneration(dir string) (string, error) {
 	return generation, nil
 }
 
-func readEditGeneration(path string) (string, error) {
-	info, err := os.Lstat(path)
+func readEditGeneration(source fs.FS, name string) (string, error) {
+	info, err := fs.Lstat(source, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}
@@ -115,9 +115,9 @@ func readEditGeneration(path string) (string, error) {
 		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("invalid bundle edit generation %s: expected a regular file", path)
+		return "", fmt.Errorf("invalid bundle edit generation %s: expected a regular file", name)
 	}
-	file, err := os.Open(path)
+	file, err := source.Open(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}
@@ -130,7 +130,7 @@ func readEditGeneration(path string) (string, error) {
 		return "", err
 	}
 	if len(raw) > maxEditGenerationBytes {
-		return "", fmt.Errorf("invalid bundle edit generation %s: exceeds %d bytes", path, maxEditGenerationBytes)
+		return "", fmt.Errorf("invalid bundle edit generation %s: exceeds %d bytes", name, maxEditGenerationBytes)
 	}
 	return string(raw), nil
 }

@@ -4,13 +4,23 @@ package bundlegen
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/alternet-dev/wavefront/internal/bundle"
+	"github.com/alternet-dev/wavefront/internal/bundletest"
 )
 
 func TestPackViewHoldsReadLockThroughArchiveWalk(t *testing.T) {
-	dir := t.TempDir()
+	dir := bundletest.Dir(t, "")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	writer, err := openDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +38,13 @@ func TestPackViewHoldsReadLockThroughArchiveWalk(t *testing.T) {
 	if err := unix.Flock(writer, unix.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	if err := readPackView(dir, func(packView) error {
+	if err := os.Rename(dir, filepath.Join(t.TempDir(), "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(bundletest.Dir(t, ""), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := readPackView(root, func(packView) error {
 		err := unix.Flock(writer, unix.LOCK_EX|unix.LOCK_NB)
 		if !errors.Is(err, unix.EWOULDBLOCK) {
 			t.Errorf("writer lock during archive walk = %v, want contention", err)
@@ -39,5 +55,49 @@ func TestPackViewHoldsReadLockThroughArchiveWalk(t *testing.T) {
 	}
 	if err := unix.Flock(writer, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		t.Errorf("writer lock after archive walk: %v", err)
+	}
+}
+
+func TestPackViewUsesPinnedDirectory(t *testing.T) {
+	const original = `version: 1
+overrides:
+  - contract_version: 2024-10
+    route: {target: legacy}
+  - contract_version: 2024-11
+    route: {target: original}
+`
+	const revised = `version: 1
+overrides:
+  - contract_version: 2024-11
+    route: {target: original}
+`
+	dir := bundletest.Dir(t, "")
+	bundletest.WriteResolution(t, dir, original)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"removal")
+	if err := os.MkdirAll(filepath.Join(stage, "layer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, revised)
+	if err := bundle.StageRemoval(stage, "2024-10", []byte(original), []byte(revised)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := os.Rename(dir, filepath.Join(t.TempDir(), "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(bundletest.Dir(t, ""), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := readPackView(root, func(view packView) error {
+		if string(view.resolution) != revised {
+			t.Errorf("staged manifest = %q, want the manifest from the pinned directory", view.resolution)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

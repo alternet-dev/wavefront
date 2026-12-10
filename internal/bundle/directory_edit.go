@@ -21,11 +21,35 @@ func LockDirectoryForEdit(dir string) (func(), error) {
 // ReadDirectory runs a read under a shared lock and checks for overlapping
 // writers using the portable lock where flock cannot serialize them.
 func ReadDirectory(dir string, read func() error) error {
-	before, err := portableReadGeneration(dir)
+	return readDirectory(dir, os.DirFS(dir), func() (func(), error) {
+		return lockDirectory(dir, false)
+	}, read)
+}
+
+// ReadDirectorySnapshot validates the logical bundle at root and keeps its
+// read lock held while read uses any staged manifest and layer backup.
+func ReadDirectorySnapshot(root *os.Root, read func([]byte, *PendingReplacement) error) error {
+	source := directorySource{root.FS()}
+	return readDirectory(root.Name(), source.FS, func() (func(), error) {
+		return lockDirectoryForRead(root)
+	}, func() error {
+		view, err := readDirectoryEdit(source, true)
+		if err != nil {
+			return &ReadError{File: root.Name(), Err: err}
+		}
+		if _, err := load(view, root.Name()); err != nil {
+			return fmt.Errorf("verify source bundle: %w", err)
+		}
+		return read(view.resolution, view.replacement)
+	})
+}
+
+func readDirectory(dir string, source fs.FS, lock func() (func(), error), read func() error) error {
+	before, err := portableReadGeneration(source)
 	if err != nil {
 		return &ReadError{File: dir, Err: err}
 	}
-	unlock, err := lockDirectory(dir, false)
+	unlock, err := lock()
 	if err != nil {
 		return &ReadError{File: dir, Err: err}
 	}
@@ -33,7 +57,7 @@ func ReadDirectory(dir string, read func() error) error {
 	if err := read(); err != nil {
 		return err
 	}
-	after, err := portableReadGeneration(dir)
+	after, err := portableReadGeneration(source)
 	if err == nil && before != after {
 		err = fmt.Errorf("bundle directory changed during the read; retry")
 	}
@@ -83,10 +107,6 @@ func (s directoryEdit) readFile(name string) ([]byte, error) {
 		return s.resolution, nil
 	}
 	return s.directorySource.readFile(s.physicalPath(name))
-}
-
-func (s directoryEdit) lstat(name string) error {
-	return s.directorySource.lstat(s.physicalPath(name))
 }
 
 func (s directoryEdit) physicalPath(name string) string {

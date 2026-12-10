@@ -13,25 +13,31 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/alternet-dev/wavefront/internal/bundle"
 )
 
-// Pack writes a deterministic archive on Windows. Windows does not expose
-// directory-descriptor operations through the standard library, so it rejects
-// link entries and checks the output's existing ancestors before writing it.
+// Pack writes a deterministic archive from a pinned bundle directory. It
+// rejects link entries and checks the output's existing ancestors.
 func Pack(bundleDir, output string) error {
-	if err := Verify(bundleDir); err != nil {
-		return fmt.Errorf("verify source bundle: %w", err)
+	root, err := os.OpenRoot(bundleDir)
+	if err != nil {
+		return fmt.Errorf("open bundle directory: %w", err)
 	}
-	if err := outputOutsideBundle(bundleDir, output); err != nil {
+	defer root.Close()
+	info, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat bundle directory: %w", err)
+	}
+	if err := outputOutsideBundle(info, output); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
-	if err := outputOutsideBundle(bundleDir, output); err != nil {
+	if err := outputOutsideBundle(info, output); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(output), ".wavefront-bundle-*.tar.gz")
@@ -39,8 +45,8 @@ func Pack(bundleDir, output string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := readPackView(bundleDir, func(view packView) error {
-		return writePackedBundle(tmp, bundleDir, view)
+	if err := readPackView(root, func(view packView) error {
+		return writePackedBundle(tmp, root, view)
 	}); err != nil {
 		tmp.Close()
 		return err
@@ -57,15 +63,7 @@ func Pack(bundleDir, output string) error {
 	return nil
 }
 
-func outputOutsideBundle(bundleDir, output string) error {
-	bundle, err := filepath.EvalSymlinks(bundleDir)
-	if err != nil {
-		return fmt.Errorf("resolve bundle directory: %w", err)
-	}
-	bi, err := os.Stat(bundle)
-	if err != nil {
-		return fmt.Errorf("stat bundle directory: %w", err)
-	}
+func outputOutsideBundle(bundleInfo os.FileInfo, output string) error {
 	p, err := filepath.Abs(filepath.Dir(output))
 	if err != nil {
 		return fmt.Errorf("resolve output path: %w", err)
@@ -76,7 +74,7 @@ func outputOutsideBundle(bundleDir, output string) error {
 			if err != nil {
 				return fmt.Errorf("resolve output directory: %w", err)
 			}
-			inside, err := pathWithin(resolved, bi)
+			inside, err := pathWithin(resolved, bundleInfo)
 			if err != nil {
 				return fmt.Errorf("check archive output containment: %w", err)
 			}
@@ -116,16 +114,16 @@ type packedFile struct {
 	info fs.FileInfo
 }
 
-func writePackedBundle(dst *os.File, bundleDir string, view packView) error {
+func writePackedBundle(dst *os.File, root *os.Root, view packView) error {
 	var files []packedFile
 	var totalBytes int64
 	var entryCount int
-	walk := func(root, prefix string) error {
-		return filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+	walk := func(dir, prefix string) error {
+		return fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if prefix == "" && name != root && filepath.Dir(name) == filepath.Clean(root) && bundle.IsTemporaryEntry(entry.Name()) {
+			if prefix == "" && name != dir && path.Dir(name) == dir && bundle.IsTemporaryEntry(entry.Name()) {
 				if entry.IsDir() {
 					return filepath.SkipDir
 				}
@@ -135,9 +133,11 @@ func writePackedBundle(dst *os.File, bundleDir string, view packView) error {
 			if entryCount > maxPackEntries {
 				return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
 			}
-			if name != root || prefix != "" {
-				rel, _ := filepath.Rel(root, name)
-				relSlash := path.Join(prefix, filepath.ToSlash(rel))
+			if name != dir || prefix != "" {
+				relSlash := name
+				if prefix != "" {
+					relSlash = prefix + strings.TrimPrefix(name, dir)
+				}
 				if len(relSlash) > maxPackPathBytes {
 					return fmt.Errorf("bundle entry path %s exceeds %d bytes", relSlash, maxPackPathBytes)
 				}
@@ -163,11 +163,11 @@ func writePackedBundle(dst *os.File, bundleDir string, view packView) error {
 			return nil
 		})
 	}
-	if err := walk(bundleDir, ""); err != nil {
+	if err := walk(".", ""); err != nil {
 		return err
 	}
 	if view.replacement != nil {
-		backup := filepath.Join(bundleDir, view.replacement.Stage, bundle.PreviousLayerDirectory)
+		backup := path.Join(view.replacement.Stage, bundle.PreviousLayerDirectory)
 		if err := walk(backup, view.replacement.Version); err != nil {
 			return err
 		}
@@ -177,7 +177,7 @@ func writePackedBundle(dst *os.File, bundleDir string, view packView) error {
 	gz.ModTime, gz.OS = time.Time{}, 255
 	tw := tar.NewWriter(gz)
 	for _, file := range files {
-		f, err := os.Open(file.name)
+		f, err := root.Open(file.name)
 		if err != nil {
 			return err
 		}

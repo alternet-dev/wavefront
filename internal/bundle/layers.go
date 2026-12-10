@@ -17,16 +17,9 @@ func IsTemporaryEntry(name string) bool {
 	return strings.HasPrefix(strings.ToLower(name), TemporaryEntryPrefix)
 }
 
-// DirectoryLayers lists a directory bundle's layer names in version order.
+// DirectoryLayers lists the layer names discovered in a directory bundle.
 func DirectoryLayers(dir string) ([]string, error) {
-	names, err := layerDirs(directorySource{os.DirFS(dir)}, dir)
-	if err != nil {
-		return nil, err
-	}
-	if err := sortVersions(names); err != nil {
-		return nil, err
-	}
-	return names, nil
+	return layerDirs(directorySource{os.DirFS(dir)}, dir)
 }
 
 // layerDirs keeps the source's lexical directory order for loading.

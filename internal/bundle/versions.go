@@ -16,7 +16,9 @@ type semanticVersion struct {
 	prerelease string
 }
 
-func sortVersions(versions []string) error {
+// SortVersions orders versions from oldest to newest. It reports conflicts
+// between semantic precedence and full-name comparisons in mixed bundles.
+func SortVersions(versions []string) error {
 	var semantic []semanticVersion
 	var other []string
 	for _, name := range versions {
@@ -31,7 +33,7 @@ func sortVersions(versions []string) error {
 
 	// Merge the sorted lists for display. If a semantic version should
 	// precede a name already emitted from the other list, the requested
-	// comparisons form a cycle and cannot be used for lifecycle edits.
+	// comparisons form a cycle and cannot determine a consistent successor.
 	var orderErr error
 	var previousOther string
 	for i := range versions {
@@ -48,6 +50,17 @@ func sortVersions(versions []string) error {
 		}
 	}
 	return orderErr
+}
+
+// CompareVersions compares two versions using semantic precedence when both
+// names are semantic versions and numeric digit runs otherwise.
+func CompareVersions(a, b string) int {
+	left, leftSemantic := parseSemanticVersion(a)
+	right, rightSemantic := parseSemanticVersion(b)
+	if leftSemantic && rightSemantic {
+		return compareSemanticVersions(left, right)
+	}
+	return compareNaturalNames(a, b)
 }
 
 func compareSemanticVersions(a, b semanticVersion) int {

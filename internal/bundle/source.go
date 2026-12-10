@@ -43,7 +43,6 @@ func (e *ArchiveError) Unwrap() error { return e.Err }
 type bundleSource interface {
 	readFile(name string) ([]byte, error)
 	readDir(name string) ([]fs.DirEntry, error)
-	lstat(name string) error
 }
 
 type directorySource struct{ fs.FS }
@@ -51,11 +50,6 @@ type directorySource struct{ fs.FS }
 func (s directorySource) readFile(name string) ([]byte, error) { return fs.ReadFile(s.FS, name) }
 func (s directorySource) readDir(name string) ([]fs.DirEntry, error) {
 	return fs.ReadDir(s.FS, name)
-}
-
-func (s directorySource) lstat(name string) error {
-	_, err := fs.Lstat(s.FS, name)
-	return err
 }
 
 type memorySource struct {
@@ -69,16 +63,6 @@ func (s *memorySource) readFile(name string) ([]byte, error) {
 		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
 	}
 	return data, nil
-}
-
-func (s *memorySource) lstat(name string) error {
-	if _, ok := s.files[name]; ok {
-		return nil
-	}
-	if _, ok := s.dirs[name]; ok {
-		return nil
-	}
-	return &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrNotExist}
 }
 
 func (s *memorySource) readDir(name string) ([]fs.DirEntry, error) {

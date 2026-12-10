@@ -28,7 +28,7 @@ anti-corruption guarantee. `resolution.yaml` is optional; absent, every
 version routes to the default backend with its body untouched.
 
 The bundle lists contract versions from oldest to newest. `remove` and
-`retire` use the same order. Semantic versions follow semantic-version
+`retire` use the same comparisons. Semantic versions follow semantic-version
 precedence, so a prerelease comes before its release. A leading `v` is
 accepted, and build metadata does not affect precedence. For other
 comparisons, use the full names, comparing digit runs by numeric value
@@ -38,8 +38,9 @@ chronological order. Break ties lexically by full name.
 Mixed-name comparisons can conflict with semantic-version precedence.
 The bundle lists semantic versions and other names by merging their
 sorted lists, comparing the full names at the head of each list. When
-this order cannot satisfy every comparison, `retire` and `remove` refuse
-the edit because there is no consistent version order.
+this order cannot satisfy every comparison, `retire` refuses the edit
+because there is no consistent order for choosing a successor. `remove`
+requires the selected layer to compare older than every other layer.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for temporary edit
 entries, including case variants. Names with that prefix are excluded from
@@ -79,10 +80,9 @@ method)` is invalid — the binding would be ambiguous.
 
 `route`, `method`, `request_message`, `response_message` are the binding.
 When generating a layer, `add` requires OpenAPI path keys to start with
-`/` and contain no control characters.
-The loader trims surrounding whitespace from manifest routes by default.
-An entry with `route_exact: true` binds the path with its whitespace
-intact. `add` emits this option only when trimming would change the path.
+`/` and contain no control characters. It encodes each path as a YAML
+scalar with quoting as needed. The loader trims surrounding whitespace
+from manifest routes.
 Each binding maps an inbound request to exactly one upstream call, and
 the inbound `(URL.Path, Method)` must match a contract's `(route, method)`
 verbatim. A request that doesn't match any binding — unknown path, or known

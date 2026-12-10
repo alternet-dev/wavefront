@@ -51,6 +51,17 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("invalid bundle replacement record %q: expected a regular file", record)
 		}
+		raw, err := source.readFile(record)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		version := string(raw)
+		if IsTemporaryEntry(version) {
+			continue
+		}
 		info, err = fs.Lstat(source.FS, path.Join(stage, PreviousLayerDirectory))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -61,16 +72,8 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 		if !info.IsDir() {
 			return nil, fmt.Errorf("invalid bundle replacement stage %q: expected a backup directory", stage)
 		}
-		raw, err := source.readFile(record)
-		if err != nil {
-			return nil, err
-		}
-		version := string(raw)
 		if !validStagedVersion(version) {
 			return nil, fmt.Errorf("invalid layer name in bundle replacement stage %q", stage)
-		}
-		if IsTemporaryEntry(version) {
-			continue
 		}
 		live, err := fs.Lstat(source.FS, version)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {

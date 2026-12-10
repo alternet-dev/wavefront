@@ -1,7 +1,7 @@
 package bundlegen
 
 import (
-	"fmt"
+	"os"
 
 	"github.com/alternet-dev/wavefront/internal/bundle"
 )
@@ -11,23 +11,8 @@ type packView struct {
 	replacement *bundle.PendingReplacement
 }
 
-func readPackView(dir string, write func(packView) error) error {
-	return bundle.ReadDirectory(dir, func() error {
-		removal, err := bundle.PendingDirectoryRemoval(dir)
-		if err != nil {
-			return fmt.Errorf("read staged removal: %w", err)
-		}
-		replacement, err := bundle.PendingDirectoryReplacement(dir)
-		if err != nil {
-			return fmt.Errorf("read staged replacement: %w", err)
-		}
-		var view packView
-		if removal != nil {
-			view.resolution = removal.Resolution
-		}
-		if replacement != nil && !replacement.Published {
-			view.replacement = replacement
-		}
-		return write(view)
+func readPackView(root *os.Root, write func(packView) error) error {
+	return bundle.ReadDirectorySnapshot(root, func(resolution []byte, replacement *bundle.PendingReplacement) error {
+		return write(packView{resolution: resolution, replacement: replacement})
 	})
 }

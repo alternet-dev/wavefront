@@ -131,7 +131,7 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 	if IsTemporaryEntry(version) {
 		return nil, nil
 	}
-	if err := source.lstat(version); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := fs.Lstat(source.FS, version); !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	backup, err := fs.Lstat(source.FS, path.Join(stage, "layer"))

@@ -25,23 +25,30 @@ import (
 // through a destination parent descriptor it has already checked is outside
 // the bundle.
 func Pack(bundleDir, output string) error {
-	root, err := openDir(bundleDir)
+	directory, err := os.OpenRoot(bundleDir)
 	if err != nil {
 		return fmt.Errorf("open bundle directory: %w", err)
 	}
-	defer unix.Close(root)
-	if err := outputOutsideBundle(bundleDir, output); err != nil {
-		return err
+	defer directory.Close()
+	file, err := directory.Open(".")
+	if err != nil {
+		return fmt.Errorf("open bundle directory: %w", err)
 	}
-	if err := Verify(bundleDir); err != nil {
-		return fmt.Errorf("verify source bundle: %w", err)
+	defer file.Close()
+	root := int(file.Fd())
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat bundle directory: %w", err)
+	}
+	if err := outputOutsideBundle(info, output); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp("", ".wavefront-bundle-*.tar.gz")
 	if err != nil {
 		return fmt.Errorf("create archive: %w", err)
 	}
 	defer os.Remove(tmp.Name())
-	if err := readPackView(bundleDir, func(view packView) error {
+	if err := readPackView(directory, func(view packView) error {
 		return writePackedBundle(tmp, root, view)
 	}); err != nil {
 		tmp.Close()
@@ -68,21 +75,13 @@ func openDir(name string) (int, error) {
 	return unix.Open(resolved, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 }
 
-func outputOutsideBundle(bundleDir, output string) error {
-	bundle, err := filepath.EvalSymlinks(bundleDir)
-	if err != nil {
-		return fmt.Errorf("resolve bundle directory: %w", err)
-	}
-	bi, err := os.Stat(bundle)
-	if err != nil {
-		return fmt.Errorf("stat bundle directory: %w", err)
-	}
+func outputOutsideBundle(bundleInfo os.FileInfo, output string) error {
 	p, err := filepath.Abs(filepath.Dir(output))
 	if err != nil {
 		return fmt.Errorf("resolve output path: %w", err)
 	}
 	for {
-		if i, e := os.Stat(p); e == nil && os.SameFile(bi, i) {
+		if i, e := os.Stat(p); e == nil && os.SameFile(bundleInfo, i) {
 			return fmt.Errorf("archive output must be outside the canonical bundle directory")
 		}
 		n := filepath.Dir(p)

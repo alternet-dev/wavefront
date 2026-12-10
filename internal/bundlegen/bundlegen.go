@@ -398,9 +398,6 @@ func renderVersionsYAML(version string, entries []contractEntry) (string, error)
 		fmt.Fprintf(&b, "  - contract_version: %q\n", version)
 		b.WriteString("    route: ")
 		b.Write(route)
-		if strings.TrimSpace(e.Route) != e.Route {
-			b.WriteString("    route_exact: true\n")
-		}
 		fmt.Fprintf(&b, "    method: %s\n", e.Method)
 		fmt.Fprintf(&b, "    request_message: %s\n", e.RequestMessage)
 		fmt.Fprintf(&b, "    response_message: %s\n", e.ResponseMessage)

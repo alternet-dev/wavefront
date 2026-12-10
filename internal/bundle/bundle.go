@@ -276,7 +276,7 @@ func (b *Bundle) Versions() []string {
 	for cv := range b.byVersion {
 		out = append(out, cv)
 	}
-	_ = sortVersions(out)
+	_ = SortVersions(out)
 	return out
 }
 
@@ -299,7 +299,6 @@ func (b *Bundle) Message(fullName string) (protoreflect.MessageDescriptor, error
 type yamlContract struct {
 	ContractVersion string            `yaml:"contract_version"`
 	Route           string            `yaml:"route"`
-	RouteExact      bool              `yaml:"route_exact"`
 	Method          string            `yaml:"method"`
 	RequestMessage  string            `yaml:"request_message"`
 	ResponseMessage string            `yaml:"response_message"`
@@ -1150,13 +1149,9 @@ func toOps(cv, dir string, raw []yamlOp, reqMsg, respMsg protoreflect.MessageDes
 
 func validateContract(yc yamlContract) (*Contract, error) {
 	cv := strings.TrimSpace(yc.ContractVersion)
-	route := yc.Route
-	if !yc.RouteExact {
-		route = strings.TrimSpace(route)
-	}
 	c := &Contract{
 		contractVersion: cv,
-		route:           route,
+		route:           strings.TrimSpace(yc.Route),
 		method:          strings.ToUpper(strings.TrimSpace(yc.Method)),
 		requestMessage:  strings.TrimSpace(yc.RequestMessage),
 		responseMessage: strings.TrimSpace(yc.ResponseMessage),

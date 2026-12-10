@@ -27,6 +27,9 @@ func Retire(bundleDir, version string) error {
 	if err != nil {
 		return err
 	}
+	if err := bundle.SortVersions(layers); err != nil {
+		return err
+	}
 	index := slices.Index(layers, version)
 	if index < 0 {
 		return fmt.Errorf("version %q is not a layer in the bundle", version)
@@ -66,8 +69,13 @@ func Remove(bundleDir, version string) error {
 	if len(layers) < 2 {
 		return fmt.Errorf("refusing to remove %q: a bundle must keep at least one layer", version)
 	}
-	if version != layers[0] {
-		return fmt.Errorf("refusing to remove %q: only the oldest layer (%q) may be removed", version, layers[0])
+	if !slices.Contains(layers, version) {
+		return fmt.Errorf("version %q is not a layer in the bundle", version)
+	}
+	for _, layer := range layers {
+		if bundle.CompareVersions(layer, version) < 0 {
+			return fmt.Errorf("refusing to remove %q: only the oldest layer may be removed, and %q is older", version, layer)
+		}
 	}
 
 	resolution, err := readResolution(bundleDir)
