@@ -958,145 +958,141 @@ func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
 	return result
 }
 
-const matrixSearchLimit = 4096
-
 func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 	key := strings.ToLower(property)
 	var includes []matrixInclude
-	relevant := make(map[string]bool)
+	var overrides []map[string]any
 	for _, include := range matrix.includes {
 		if _, ok := include.values[key]; ok {
 			includes = append(includes, include)
-			for axis := range include.constraints {
-				relevant[axis] = true
-			}
+			overrides = append(overrides, include.constraints)
 		}
 	}
-	if matrix.axes[key] == nil && len(includes) == 0 {
+	if len(matrix.axes[key]) == 0 && len(includes) == 0 {
 		return
 	}
-	exclusionCount := make(map[string]int)
-	firstExclusion := make(map[string]int)
-	for i, exclude := range matrix.excludes {
-		for axis := range exclude {
-			relevant[axis] = true
-			if exclusionCount[axis] == 0 {
-				firstExclusion[axis] = i
-			}
-			exclusionCount[axis]++
-		}
-	}
-
-	// The referenced axis is assigned separately. Other axes only matter when
-	// they can affect an exclusion or an include that sets this property.
-	var axes []string
 	hasOriginalRows := len(matrix.axes) > 0
-	for axis, values := range matrix.axes {
-		if values == nil {
-			continue
-		}
-		if len(values) == 0 {
+	for _, values := range matrix.axes {
+		if values != nil && len(values) == 0 {
 			hasOriginalRows = false
-		}
-		if axis != key && relevant[axis] {
-			axes = append(axes, axis)
+			break
 		}
 	}
-	// Try axes shared by many exclusions first. For ties, keep axes from
-	// the same exclusion together so the rule can be resolved early.
+	if hasOriginalRows {
+		for _, value := range matrix.axes[key] {
+			if matrix.hasRow(map[string]any{key: value}, matrix.excludes, overrides) {
+				yield(value)
+			}
+		}
+	}
+	for i, include := range includes {
+		// An include can supply the value on a surviving original row until
+		// a later matching include overrides it. Without an original match,
+		// the include supplies its value on a standalone row.
+		fixed := include.constraints
+		if !hasOriginalRows || !matrix.canAssign(fixed) ||
+			matrix.hasRow(fixed, matrix.excludes, overrides[i+1:]) || !matrix.hasRow(fixed, matrix.excludes) {
+			yield(include.values[key])
+		}
+	}
+}
+
+func (matrix runnerMatrix) canAssign(fixed map[string]any) bool {
+	for axis, value := range fixed {
+		if !slices.ContainsFunc(matrix.axes[axis], func(choice any) bool {
+			return matrixValuesEqual(choice, value)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasRow finds one original row with the fixed assignments that avoids all
+// forbidden rules. The rule sets contain exclusions and applicable overrides.
+func (matrix runnerMatrix) hasRow(fixed map[string]any, forbidden ...[]map[string]any) bool {
+	var rules []map[string]any
+	ruleCount := make(map[string]int)
+	firstRule := make(map[string]int)
+	for _, set := range forbidden {
+	nextRule:
+		for _, rule := range set {
+			switch matrixRuleState(fixed, rule) {
+			case matrixRuleMatched:
+				return false
+			case matrixRuleMismatch:
+				continue
+			}
+			for axis := range rule {
+				// Absent and runtime axes supply no static values to match.
+				if matrix.axes[axis] == nil {
+					continue nextRule
+				}
+			}
+			for axis := range rule {
+				if _, assigned := fixed[axis]; assigned {
+					continue
+				}
+				if ruleCount[axis] == 0 {
+					firstRule[axis] = len(rules)
+				}
+				ruleCount[axis]++
+			}
+			rules = append(rules, rule)
+		}
+	}
+	if len(rules) == 0 {
+		return true
+	}
+	axes := slices.Collect(maps.Keys(ruleCount))
+	// Try axes shared by many rules first. Keep axes from the same rule
+	// together on ties so the rule can be resolved early.
 	slices.SortFunc(axes, func(a, b string) int {
-		if diff := exclusionCount[b] - exclusionCount[a]; diff != 0 {
+		if diff := ruleCount[b] - ruleCount[a]; diff != 0 {
 			return diff
 		}
-		if diff := firstExclusion[a] - firstExclusion[b]; diff != 0 {
+		if diff := firstRule[a] - firstRule[b]; diff != 0 {
 			return diff
 		}
 		return strings.Compare(a, b)
 	})
-	matched := make([]bool, len(includes))
-	row := make(map[string]any, len(axes)+1)
-	visitsLeft := matrixSearchLimit
-	visitRows := func() bool {
-		type searchState struct {
-			depth int
-			rules string
-		}
-		seen := make(map[searchState]bool)
-		var visit func(int) bool
-		visit = func(depth int) bool {
-			if visitsLeft == 0 {
+	type searchState struct {
+		depth int
+		rules string
+	}
+	seen := make(map[searchState]bool)
+	row := maps.Clone(fixed)
+	var visit func(int) bool
+	visit = func(depth int) bool {
+		states := make([]byte, len(rules))
+		pending := false
+		for i, rule := range rules {
+			states[i] = matrixRuleState(row, rule)
+			if states[i] == matrixRuleMatched {
 				return false
 			}
-			visitsLeft--
-			// With the same runner value and remaining rules, both partial rows
-			// produce the same runner values and match the same includes.
-			states := make([]byte, len(matrix.excludes)+len(includes))
-			includeStates := states[len(matrix.excludes):]
-			for i, exclude := range matrix.excludes {
-				states[i] = matrixRuleState(row, exclude)
-				if states[i] == matrixRuleMatched {
-					return true
-				}
-			}
-			for i, include := range includes {
-				includeStates[i] = matrixRuleState(row, include.constraints)
-			}
-			state := searchState{depth, string(states)}
-			if seen[state] {
-				return true
-			}
-			seen[state] = true
-			if depth < len(axes) {
-				axis := axes[depth]
-				for _, value := range matrix.axes[axis] {
-					row[axis] = value
-					if !visit(depth + 1) {
-						return false
-					}
-				}
-				delete(row, axis)
-				return true
-			}
-			value, found := row[key]
-			for i, include := range includes {
-				if includeStates[i] == matrixRuleMatched {
-					matched[i] = true
-					value, found = include.values[key], true
-				}
-			}
-			if found {
-				yield(value)
-			}
+			pending = pending || states[i] == matrixRulePending
+		}
+		if !pending {
 			return true
 		}
-		return visit(0)
-	}
-	complete := true
-	if hasOriginalRows {
-		if values := matrix.axes[key]; values != nil {
-			for _, value := range values {
-				row[key] = value
-				if !visitRows() {
-					complete = false
-					break
-				}
+		// Equivalent partial rows leave the same choices for the remaining axes.
+		state := searchState{depth, string(states)}
+		if seen[state] {
+			return false
+		}
+		seen[state] = true
+		axis := axes[depth]
+		for _, value := range matrix.axes[axis] {
+			row[axis] = value
+			if visit(depth + 1) {
+				return true
 			}
-		} else {
-			complete = visitRows()
 		}
+		delete(row, axis)
+		return false
 	}
-	// An incomplete search checks all declared values for this property.
-	if !complete {
-		for _, value := range matrix.axes[key] {
-			yield(value)
-		}
-	}
-	// An include that did not match an original row is a standalone job.
-	for i, include := range includes {
-		if !complete || !matched[i] {
-			yield(include.values[key])
-		}
-	}
+	return visit(0)
 }
 
 func (check *jobRunnerCheck) matrixEntries(matrix map[string]any, key string) []map[string]any {
