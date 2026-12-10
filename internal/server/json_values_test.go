@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -99,23 +100,51 @@ func checkJSONExchange(t *testing.T, b *bundle.Bundle, contentType, input, wantR
 	assertExactJSON(t, resp.Body, wantReply)
 }
 
+func decodeExactJSON(src io.Reader) (any, error) {
+	var doc any
+	dec := json.NewDecoder(src)
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	switch err := dec.Decode(new(any)); err {
+	case io.EOF:
+		return doc, nil
+	case nil:
+		return nil, errors.New("multiple top-level JSON values")
+	default:
+		return nil, err
+	}
+}
+
 func assertExactJSON(t *testing.T, body io.Reader, expected string) {
 	t.Helper()
-	decode := func(src io.Reader) (any, error) {
-		var doc any
-		dec := json.NewDecoder(src)
-		dec.UseNumber()
-		err := dec.Decode(&doc)
-		return doc, err
-	}
-	got, err := decode(body)
+	got, err := decodeExactJSON(body)
 	if err != nil {
 		t.Errorf("decode JSON: %v", err)
 		return
 	}
-	want, err := decode(strings.NewReader(expected))
+	want, err := decodeExactJSON(strings.NewReader(expected))
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("body = %#v, want %s (fixture error: %v)", got, expected, err)
+	}
+}
+
+func TestDecodeExactJSONRequiresSingleValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		wantError    bool
+	}{
+		{name: "whitespace", suffix: " \n\t"},
+		{name: "second object", suffix: " {}", wantError: true},
+		{name: "invalid trailing data", suffix: " invalid", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeExactJSON(strings.NewReader(`{"id":9007199254740993}` + tc.suffix))
+			if (err != nil) != tc.wantError {
+				t.Errorf("error = %v, want error = %t", err, tc.wantError)
+			}
+		})
 	}
 }
 

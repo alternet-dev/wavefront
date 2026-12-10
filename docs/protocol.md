@@ -168,7 +168,7 @@ Mechanical only — no expressions, no code. Unknown verbs are refused at load
 - `optionalize { field }` — tolerate absence
 - `coerce { field, to }` — primitive type/representation change that preserves
   exact decimal values when converting between strings and numbers and leaves
-  null unchanged
+  null unchanged. Nonzero values with exponents above 308 keep exponent notation.
 - `route` — structural, not a body verb: the internal path a version binds to
   in its layer manifest, plus the named backend a `route` override in
   `resolution.yaml` selects.
@@ -259,9 +259,15 @@ JSON uses protobuf's JSON mapping for the binding's message descriptor.
 Wavefront writes field keys under their JSON names and preserves explicitly
 supplied values in JSON requests, success responses, and declared error
 bodies. Explicit values include zero, false, empty strings, empty arrays,
-empty objects, and null. Omitted fields stay omitted. Malformed JSON, unknown
-fields, or values incompatible with the descriptor return `decode_failed` on
-requests.
+empty objects, and null. When flattening a mapped discriminated union for the
+backend, Wavefront adds or replaces the discriminator property with the active
+member's tag. Other omitted fields stay omitted. When wrapping a backend
+response, Wavefront keeps the discriminator property only if the selected member
+declares it. Mapped unions inside `google.protobuf.Any` keep their protobuf JSON
+shape.
+
+Malformed JSON, unknown fields, or values incompatible with the descriptor
+return `decode_failed` on requests.
 
 Wavefront writes 64-bit protobuf integers as JSON numbers in backend requests
 from either codec and in JSON responses, including list items, map values, and

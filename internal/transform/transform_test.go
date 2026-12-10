@@ -165,6 +165,8 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 		{"integer exponent to string", "string", `{"id":9.007199254740993e15}`, `{"id":"9007199254740993"}`},
 		{"integer exponent to number", "number", `{"id":"9.007199254740993e15"}`, `{"id":9007199254740993}`},
 		{"large exponent to number", "number", `{"id":"1e309"}`, `{"id":1e309}`},
+		{"large exponent with fractional digits to number", "number", `{"id":"1.0e309"}`, `{"id":1.0e309}`},
+		{"large exponent with fractional digits to string", "string", `{"id":1.0e309}`, `{"id":"1.0e309"}`},
 		{"padded large exponent to number", "number", `{"id":"+.1E+310"}`, `{"id":0.1e+310}`},
 		{"exponent beyond machine range to number", "number", `{"id":"1e999999999999999999999"}`, `{"id":1e999999999999999999999}`},
 		{"small exponent to string", "string", `{"id":1e-400}`, `{"id":"1e-400"}`},

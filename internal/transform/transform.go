@@ -1,9 +1,8 @@
-// Package transform is the mechanical transform runtime. It is a pure,
-// codec-agnostic unit: a closed set of four hardcoded verbs over the
-// top-level fields of a JSON object, applied in listed order, strict. It
-// depends only on wireerror and the standard library. The server passes ops
-// and bytes, so the runtime has no transport or codec knowledge and a
-// future GraphQL/gRPC adapter reuses it untouched.
+// Package transform applies four mechanical verbs to JSON object fields in
+// the listed order. Field paths can address top-level fields, nested fields,
+// and fields inside array elements. The runtime depends only on wireerror
+// and the standard library. It receives operations and bytes and has no
+// transport or codec knowledge.
 package transform
 
 import (
@@ -150,7 +149,7 @@ func apply(ops []Op, body []byte, request bool) ([]byte, *wireerror.Error) {
 	return out, nil
 }
 
-// coerce converts a non-null JSON scalar to string, number, or bool.
+// coerce converts a JSON scalar to string, number, or bool and preserves null.
 func coerce(v any, to string) (any, error) {
 	if v == nil {
 		return nil, nil
@@ -203,7 +202,7 @@ func coerce(v any, to string) (any, error) {
 }
 
 // exactDecimal converts decimal notation to an exact JSON number token.
-// Fractions and large exponents keep their compact representation.
+// Nonzero values with exponents above 308 stay in exponent notation.
 func exactDecimal(s string) (string, bool) {
 	sign := ""
 	if strings.HasPrefix(s, "-") {
@@ -237,16 +236,14 @@ func exactDecimal(s string) (string, bool) {
 	if digits == "" {
 		return sign + "0", true
 	}
-	if exponent >= len(fraction)-len(digits) {
+	if exponent <= 308 && exponent >= len(fraction)-len(digits) {
 		shift := exponent - len(fraction)
-		if shift >= 0 && shift <= 308 {
+		if shift >= 0 {
 			return sign + digits + strings.Repeat("0", shift), true
 		}
-		if shift < 0 {
-			end := len(digits) + shift
-			if end > 0 && strings.TrimRight(digits[end:], "0") == "" {
-				return sign + digits[:end], true
-			}
+		end := len(digits) + shift
+		if end > 0 && strings.TrimRight(digits[end:], "0") == "" {
+			return sign + digits[:end], true
 		}
 	}
 	whole = strings.TrimLeft(whole, "0")

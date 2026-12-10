@@ -32,7 +32,7 @@ type discInfo struct {
 }
 
 // transformWrappedToFlat writes validated JSON in the upstream shape and
-// flattens any mapped discriminator wrappers.
+// flattens mapped discriminator wrappers outside google.protobuf.Any payloads.
 func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageResolver, types jsonResolver, in, canonical []byte) ([]byte, error) {
 	disc, _ := resolver.(DiscriminatorResolver)
 	if types == nil {
@@ -303,7 +303,7 @@ func (w jsonWalk) anyMessage(v, normalized any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Any's payload uses its own protobuf JSON representation.
+	// Keep the protobuf JSON wrapper shape for discriminated unions inside Any.
 	w.dir, w.disc = dirCanonical, nil
 	md := mt.Descriptor()
 	canonical, _ := normalized.(map[string]any)
