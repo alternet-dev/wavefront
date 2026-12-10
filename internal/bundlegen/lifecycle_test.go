@@ -580,6 +580,7 @@ func TestLifecycleVersionOrder(t *testing.T) {
 		want []string
 	}{
 		{"semantic", []string{"1.9.0", "1.10.0-rc.2", "1.10.0-rc.10", "1.10.0"}},
+		{"semantic build metadata", []string{"0.9.0", "1.0.0+build10", "1.0.0+build2"}},
 		{"mixed date and semantic", []string{"2024-11", "2025.1.0"}},
 		{"mixed natural suffix", []string{"1.2.3-file_1", "1.2.3-z"}},
 		{"mixed natural prefix", []string{"2.0", "v1.0.0"}},

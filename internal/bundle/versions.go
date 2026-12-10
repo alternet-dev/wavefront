@@ -48,12 +48,11 @@ func sortVersions(versions []string) {
 	}
 }
 
-// NextVersion finds the immediate strictly newer layer. Comparisons must
-// agree across the split at version, and the successor must precede the
-// rest of the newer layers. Order within the rest is immaterial.
+// NextVersion finds the immediate strictly newer layer, breaking ties by name.
+// Comparisons must agree across the split at version, and the successor must
+// have the lowest precedence among newer layers.
 func NextVersion(versions []string, version string) (string, error) {
 	var earlier, newer []string
-	var next string
 	for _, candidate := range versions {
 		if CompareVersions(candidate, version) <= 0 {
 			if candidate != version {
@@ -62,12 +61,14 @@ func NextVersion(versions []string, version string) (string, error) {
 			continue
 		}
 		newer = append(newer, candidate)
-		if next == "" || CompareVersions(candidate, next) < 0 {
-			next = candidate
-		}
 	}
+	if len(newer) == 0 {
+		return "", nil
+	}
+	sortVersions(newer)
+	next := newer[0]
 	for _, later := range newer {
-		if later != next && CompareVersions(next, later) >= 0 {
+		if CompareVersions(next, later) > 0 {
 			return "", fmt.Errorf("no consistent version order for retiring %q: cannot choose a successor between %q and %q", version, next, later)
 		}
 		for _, prior := range earlier {

@@ -41,11 +41,12 @@ chronological order. The listing breaks ties lexically by full name.
 Mixed-name comparisons can conflict with semantic-version precedence.
 The bundle lists semantic versions and other names by merging their
 sorted lists, comparing the full names at the head of each list. `retire`
-requires one strictly newer successor that compares older than all other
-newer layers. Comparisons between earlier and newer layers must agree with
-the split at the retiring layer. Conflicts entirely beyond that successor
-do not prevent the edit. `remove` requires the selected layer to compare
-strictly older than every other layer.
+considers only layers strictly newer than the retiring layer. It chooses the
+one with the lowest precedence, using the listing's lexical tie-break when
+newer layers share precedence. Comparisons between earlier and newer layers
+must agree with the split at the retiring layer. Conflicts entirely beyond
+that successor do not prevent the edit. `remove` requires the selected layer
+to compare strictly older than every other layer.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for temporary edit
 entries, including case variants. Names with that prefix are excluded from
