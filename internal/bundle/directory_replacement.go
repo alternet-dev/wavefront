@@ -40,35 +40,20 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 	}
 	var pending *PendingReplacement
 	for _, stage := range stages {
-		// Without a backup there is nothing to recover, whatever the record holds.
-		backup, backupErr := fs.Lstat(source.FS, path.Join(stage, PreviousLayerDirectory))
-		if errors.Is(backupErr, fs.ErrNotExist) {
+		version, recordErr := readReplacementVersion(source, stage+replacementRecordSuffix)
+		if errors.Is(recordErr, fs.ErrNotExist) || IsTemporaryEntry(version) {
 			continue
 		}
-		record := stage + replacementRecordSuffix
-		info, err := fs.Lstat(source.FS, record)
+		// An incomplete stage needs no recovery, even if its record is unreadable.
+		backup, err := fs.Lstat(source.FS, path.Join(stage, PreviousLayerDirectory))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("invalid bundle replacement record %q: expected a regular file", record)
-		}
-		raw, err := source.readFile(record)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
+		if recordErr != nil {
+			return nil, recordErr
 		}
 		if err != nil {
 			return nil, err
-		}
-		version := string(raw)
-		if IsTemporaryEntry(version) {
-			continue
-		}
-		if backupErr != nil {
-			return nil, backupErr
 		}
 		if !backup.IsDir() {
 			return nil, fmt.Errorf("invalid bundle replacement stage %q: expected a backup directory", stage)
@@ -89,6 +74,21 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 		pending = &PendingReplacement{Stage: stage, Version: version, Published: err == nil}
 	}
 	return pending, nil
+}
+
+func readReplacementVersion(source directorySource, record string) (string, error) {
+	info, err := fs.Lstat(source.FS, record)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid bundle replacement record %q: expected a regular file", record)
+	}
+	raw, err := source.readFile(record)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 func validStagedVersion(version string) bool {

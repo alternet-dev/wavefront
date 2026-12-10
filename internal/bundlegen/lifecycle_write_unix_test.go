@@ -229,6 +229,95 @@ func TestLifecyclePreservesResolutionOwnership(t *testing.T) {
 	}
 }
 
+func TestLifecycleRecoversRemovalWithCurrentResolutionMode(t *testing.T) {
+	dir := t.TempDir()
+	const old, current = "1.0.0", "2.0.0"
+	addLifecycleLayer(t, dir, old, "/v3/echo")
+	addLifecycleLayer(t, dir, current, "/v3/echo")
+	const original = "version: 1\noverrides: [{contract_version: 1.0.0, route: {target: legacy}}]\n"
+	revised, err := bundle.ResolutionWithoutVersion([]byte(original), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, dir, original)
+	manifest := filepath.Join(dir, "resolution.yaml")
+	if err := os.Chmod(manifest, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"removal")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, string(revised))
+	if err := os.Chmod(filepath.Join(stage, "resolution.yaml"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
+		t.Fatal(err)
+	}
+	const currentMode = 0o640
+	if err := os.Chmod(manifest, currentMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Remove(dir, old); err != nil {
+		t.Fatalf("retry Remove: %v", err)
+	}
+	info, err := os.Stat(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != currentMode {
+		t.Errorf("recovered manifest has mode %o, want %o", got, currentMode)
+	}
+	if b, err := bundle.Load(dir); err != nil {
+		t.Fatal(err)
+	} else if got := b.Versions(); !slices.Equal(got, []string{current}) {
+		t.Errorf("Versions = %v, want %s", got, current)
+	}
+}
+
+func TestPackIgnoresPrivatePublishedReplacementBackup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions must prevent reads")
+	}
+	dir := t.TempDir()
+	const version, route = "1.0.0", "/v3/current"
+	addLifecycleLayer(t, dir, version, route)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"replacement")
+	backup := filepath.Join(stage, bundle.PreviousLayerDirectory)
+	if err := os.MkdirAll(backup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backup, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(backup, 0o755); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := bundle.StageReplacement(stage, version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); err != nil {
+		t.Fatalf("Load installed layer: %v", err)
+	}
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Fatalf("Pack installed layer: %v", err)
+	}
+	b, err := bundle.Load(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.Lookup(route, "POST", version); !ok {
+		t.Error("packed bundle lost the installed layer's route")
+	}
+}
+
 func TestLifecycleReportsBackupCleanupFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("directory permissions must prevent cleanup")

@@ -303,13 +303,13 @@ func recoverRemoval(dir string) (string, error) {
 	return pending.Version, finishRemoval(stage)
 }
 
-func publishRecoveredRemoval(dir, stage string, pending *bundle.PendingRemoval) error {
+func publishRecoveredRemoval(dir, stage string, pending *bundle.PendingRemoval) (err error) {
 	path := filepath.Join(dir, resolutionName)
 	original, err := snapshotResolution(path)
 	if err != nil {
 		return err
 	}
-	if !pending.MatchesOriginalResolution(original.data) {
+	if original.info == nil || !pending.MatchesOriginalResolution(original.data) {
 		return fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
 	staged := filepath.Join(stage, resolutionName)
@@ -317,8 +317,24 @@ func publishRecoveredRemoval(dir, stage string, pending *bundle.PendingRemoval) 
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(replacement.data, pending.Resolution) {
+	if replacement.info == nil || !bytes.Equal(replacement.data, pending.Resolution) {
 		return fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
+	}
+	if original.info.Mode() != replacement.info.Mode() || !sameOwner(original.info, replacement.info) {
+		// Refresh the staged file atomically so recovery can still find it
+		// if this editor is interrupted before publishing it.
+		tmp, stageErr := makeStagingDirectory(stage)
+		if stageErr != nil {
+			return fmt.Errorf("restage recovered resolution.yaml: %w", stageErr)
+		}
+		defer func() { err = errors.Join(err, cleanStage(tmp)) }()
+		updated := filepath.Join(tmp, resolutionName)
+		if _, err := original.stage(updated, replacement.data); err != nil {
+			return err
+		}
+		if err := os.Rename(updated, staged); err != nil {
+			return fmt.Errorf("refresh staged resolution.yaml: %w", err)
+		}
 	}
 	if err := original.checkCurrent(path); err != nil {
 		return err

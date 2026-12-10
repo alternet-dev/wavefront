@@ -110,13 +110,17 @@ func (s snapshotSource) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.readDirEntries(name, names)
+}
+
+func (s snapshotSource) readDirEntries(name string, names []string) ([]fs.DirEntry, error) {
 	slices.Sort(names)
 	entries := make([]fs.DirEntry, 0, len(names))
 	for _, base := range names {
 		// Go 1.25 resolves Readdir's metadata using the file's original
 		// path. Resolve it through the pinned root instead.
 		info, err := s.Lstat(path.Join(name, base))
-		if errors.Is(err, fs.ErrNotExist) {
+		if name == "." && IsTemporaryEntry(base) && errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -125,6 +129,10 @@ func (s snapshotSource) ReadDir(name string) ([]fs.DirEntry, error) {
 		entries = append(entries, fs.FileInfoToDirEntry(info))
 	}
 	return entries, nil
+}
+
+func (s snapshotSource) ReadLink(name string) (string, error) {
+	return fs.ReadLink(s.root.FS(), name)
 }
 
 func (s snapshotSource) Lstat(name string) (fs.FileInfo, error) {

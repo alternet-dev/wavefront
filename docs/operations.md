@@ -196,7 +196,9 @@ request.
   rollback rename also fails, the error gives the staging location of the
   backup. The next edit finishes an interrupted removal before applying its
   own changes, so a version already absent from directory reads and packing
-  stays absent. If recovery reports a manifest mismatch,
+  stays absent. If the live manifest's contents still match, recovery uses
+  its current permissions and group when publishing the staged manifest.
+  If recovery reports a manifest mismatch,
   move the backup layer from the named staging directory back to its live
   path before retrying. The retry clears the abandoned record and its
   staging directory before starting a new removal with the current
