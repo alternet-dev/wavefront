@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -57,6 +58,14 @@ func testFiles(t *testing.T) *protoregistry.Files {
 		Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
 		TypeName: proto.String(".google.protobuf.Any"),
 	}
+	totalsEntry := &descriptorpb.DescriptorProto{
+		Name:    proto.String("TotalsEntry"),
+		Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+		Field: []*descriptorpb.FieldDescriptorProto{
+			i32("key", 1),
+			{Name: proto.String("value"), Number: proto.Int32(2), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum()},
+		},
+	}
 
 	acme := &descriptorpb.FileDescriptorProto{
 		Name:       proto.String("acme/v1/types.proto"),
@@ -73,7 +82,8 @@ func testFiles(t *testing.T) *protoregistry.Files {
 				{Name: proto.String("data"), Number: proto.Int32(4), Type: descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum()},
 				{Name: proto.String("state"), Number: proto.Int32(5), Type: descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(), TypeName: proto.String(".acme.v1.State")},
 				{Name: proto.String("counts"), Number: proto.Int32(6), Type: descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
-			}},
+				{Name: proto.String("totals"), Number: proto.Int32(7), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".acme.v1.Scalars.TotalsEntry"), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum()},
+			}, NestedType: []*descriptorpb.DescriptorProto{totalsEntry}},
 			// Empty mirrors the generator's synthetic zero-field message bound
 			// to bodyless operations: no fields, used to detect the bodyless case.
 			{Name: proto.String("Empty")},
@@ -150,8 +160,8 @@ func TestJSONPreservesProtobufScalarMapping(t *testing.T) {
 	a := NewJSONJSON(testResolver{testFiles(t)})
 	const message = "acme.v1.Scalars"
 	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
-	const in = `{"n":"0","counts":["0","7"],"ratio":"1.25","state":1,"data":"-_8","at":"2026-10-13T01:00:00+01:00"}`
-	const want = `{"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","n":0,"ratio":1.25,"state":"STATE_READY"}`
+	const in = `{"n":"0","counts":["0","7"],"ratio":"1.25","state":1,"data":"-_8","at":"2026-10-13T01:00:00+01:00","totals":{"01":"9007199254740993","-01":0}}`
+	const want = `{"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","n":0,"ratio":1.25,"state":"STATE_READY","totals":{"-1":0,"1":9007199254740993}}`
 	t.Run("request", func(t *testing.T) {
 		call, werr := a.DecodeRequest(b, []byte(in))
 		if werr != nil || string(call.Body) != want {
@@ -170,6 +180,47 @@ func TestJSONPreservesProtobufScalarMapping(t *testing.T) {
 			t.Fatalf("error body = %s, error = %v, want %s", body, werr, want)
 		}
 	})
+}
+
+func TestJSONInt64ExtensionWritesNumber(t *testing.T) {
+	const message = "acme.ext.Extendable"
+	file := &descriptorpb.FileDescriptorProto{
+		Name:    proto.String("acme/ext/types.proto"),
+		Package: proto.String("acme.ext"),
+		Syntax:  proto.String("proto2"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("Extendable"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name: proto.String("text"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			}},
+			ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{{Start: proto.Int32(100), End: proto.Int32(101)}},
+		}},
+		Extension: []*descriptorpb.FieldDescriptorProto{{
+			Name: proto.String("total"), Number: proto.Int32(100), Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+			Extendee: proto.String("." + message),
+		}},
+	}
+	files, err := protodesc.NewFiles(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{file}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewJSONJSON(testResolver{files})
+	a.jsonUnmarshal.Resolver = dynamicpb.NewTypes(files)
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const quoted = `{"[acme.ext.total]":"9007199254740993"}`
+	const want = `{"[acme.ext.total]":9007199254740993}`
+	call, werr := a.DecodeRequest(b, []byte(quoted))
+	if werr != nil || string(call.Body) != want {
+		t.Errorf("upstream body = %s, error = %v, want %s", call.Body, werr, want)
+	}
+	body, _, werr := a.EncodeResponse(b, []byte(quoted))
+	if werr != nil || string(body) != want {
+		t.Errorf("response body = %s, error = %v, want %s", body, werr, want)
+	}
+	body, _, werr = a.EncodeError(b, 409, []byte(quoted))
+	if werr != nil || string(body) != want {
+		t.Errorf("error body = %s, error = %v, want %s", body, werr, want)
+	}
 }
 
 func TestJSONAnyWritesUint64AsNumber(t *testing.T) {
@@ -806,6 +857,29 @@ func newDiscResolver(t *testing.T) discResolver {
 		}{
 			"acme.v1.Env.PetVariant": {prop: "petType", mapping: map[string]string{"cat": "cat", "dog": "dog"}},
 		},
+	}
+}
+
+func TestListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
+	var files protoregistry.Files
+	if err := files.RegisterFile(structpb.File_google_protobuf_struct_proto); err != nil {
+		t.Fatal(err)
+	}
+	resolver := discResolver{files: &files}
+	const message = "google.protobuf.ListValue"
+	b := tb{resp: message, errs: map[int]string{409: message}}
+	const in = `[{"n":1,"n":2}]`
+	for _, a := range []Adapter{NewJSONJSON(resolver), NewProtoJSON(resolver)} {
+		if _, _, werr := a.EncodeResponse(b, []byte(in)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeResponse error = %v, want upstream_error", a, werr)
+		}
+		if _, _, werr := a.EncodeError(b, 409, []byte(in)); werr == nil || werr.Code() != "upstream_error" {
+			t.Errorf("%T EncodeError error = %v, want upstream_error", a, werr)
+		}
+	}
+	const valid = `[{"n":9007199254740993}]`
+	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || string(out) != valid {
+		t.Errorf("ListValue response = %s, error = %v, want %s", out, werr, valid)
 	}
 }
 

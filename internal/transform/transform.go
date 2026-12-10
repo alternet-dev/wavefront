@@ -161,14 +161,8 @@ func coerce(v any, to string) (any, error) {
 		case string:
 			return x, nil
 		case json.Number:
-			if digits, ok := exactInteger(x.String()); ok {
-				return digits, nil
-			}
-			n, err := x.Float64()
-			if err != nil {
-				return x.String(), nil
-			}
-			return strconv.FormatFloat(n, 'f', -1, 64), nil
+			number, _ := exactDecimal(x.String()) // JSON decoding already validated the token.
+			return number, nil
 		case float64:
 			return strconv.FormatFloat(x, 'f', -1, 64), nil
 		case bool:
@@ -180,8 +174,8 @@ func coerce(v any, to string) (any, error) {
 		case json.Number, float64:
 			return x, nil
 		case string:
-			if digits, ok := exactInteger(x); ok {
-				return json.Number(digits), nil
+			if number, ok := exactDecimal(x); ok {
+				return json.Number(number), nil
 			}
 			n, err := strconv.ParseFloat(x, 64)
 			if err != nil {
@@ -208,9 +202,9 @@ func coerce(v any, to string) (any, error) {
 	return nil, errors.New("unknown coerce target " + to)
 }
 
-// exactInteger converts a decimal integer to an exact JSON number token.
-// Large exponents stay compact so the output remains bounded by the input.
-func exactInteger(s string) (string, bool) {
+// exactDecimal converts decimal notation to an exact JSON number token.
+// Fractions and large exponents keep their compact representation.
+func exactDecimal(s string) (string, bool) {
 	sign := ""
 	if strings.HasPrefix(s, "-") {
 		sign, s = "-", s[1:]
@@ -243,26 +237,27 @@ func exactInteger(s string) (string, bool) {
 	if digits == "" {
 		return sign + "0", true
 	}
-	if exponent < len(fraction)-len(digits) {
-		return "", false
-	}
-	shift := exponent - len(fraction)
-	if shift > 308 {
-		whole = strings.TrimLeft(whole, "0")
-		if whole == "" {
-			whole = "0"
+	if exponent >= len(fraction)-len(digits) {
+		shift := exponent - len(fraction)
+		if shift >= 0 && shift <= 308 {
+			return sign + digits + strings.Repeat("0", shift), true
 		}
-		if fraction != "" {
-			whole += "." + fraction
+		if shift < 0 {
+			end := len(digits) + shift
+			if end > 0 && strings.TrimRight(digits[end:], "0") == "" {
+				return sign + digits[:end], true
+			}
 		}
-		return sign + whole + "e" + exponentText, true
 	}
-	if shift >= 0 {
-		return sign + digits + strings.Repeat("0", shift), true
+	whole = strings.TrimLeft(whole, "0")
+	if whole == "" {
+		whole = "0"
 	}
-	end := len(digits) + shift
-	if end <= 0 || strings.TrimRight(digits[end:], "0") != "" {
-		return "", false
+	if fraction != "" {
+		whole += "." + fraction
 	}
-	return sign + digits[:end], true
+	if exponentText != "" {
+		whole += "e" + exponentText
+	}
+	return sign + whole, true
 }

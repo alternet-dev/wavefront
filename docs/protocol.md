@@ -167,7 +167,8 @@ Mechanical only — no expressions, no code. Unknown verbs are refused at load
 - `default { field, value }` — fill when absent or null
 - `optionalize { field }` — tolerate absence
 - `coerce { field, to }` — primitive type/representation change that preserves
-  integers when converting between strings and numbers and leaves null unchanged
+  exact decimal values when converting between strings and numbers and leaves
+  null unchanged
 - `route` — structural, not a body verb: the internal path a version binds to
   in its layer manifest, plus the named backend a `route` override in
   `resolution.yaml` selects.
@@ -263,7 +264,8 @@ fields, or values incompatible with the descriptor return `decode_failed` on
 requests.
 
 Wavefront writes 64-bit protobuf integers as JSON numbers in backend requests
-from either codec and in JSON responses, including list items and map values.
+from either codec and in JSON responses, including list items, map values, and
+resolved extensions.
 It accepts both numbers and quoted numbers when reading these fields. Use a
 request `coerce` transform with `to: string` when the backend needs the string
 representation.

@@ -167,6 +167,10 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 		{"large exponent to number", "number", `{"id":"1e309"}`, `{"id":1e309}`},
 		{"padded large exponent to number", "number", `{"id":"+.1E+310"}`, `{"id":0.1e+310}`},
 		{"exponent beyond machine range to number", "number", `{"id":"1e999999999999999999999"}`, `{"id":1e999999999999999999999}`},
+		{"small exponent to string", "string", `{"id":1e-400}`, `{"id":"1e-400"}`},
+		{"small exponent to number", "number", `{"id":"1e-400"}`, `{"id":1e-400}`},
+		{"padded fraction to number", "number", `{"id":"+.1234567890123456789"}`, `{"id":0.1234567890123456789}`},
+		{"exact fraction to string", "string", `{"id":9007199254740993.25}`, `{"id":"9007199254740993.25"}`},
 		{"null to string", "string", `{"id":null}`, `{"id":null}`},
 		{"null to number", "number", `{"id":null}`, `{"id":null}`},
 		{"null to bool", "bool", `{"id":null}`, `{"id":null}`},
@@ -176,6 +180,10 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 			out, err := ApplyResponse([]Op{coerce}, []byte(tc.in))
 			if err != nil || string(out) != tc.want {
 				t.Errorf("got %s, error %v, want %s", out, err, tc.want)
+			}
+			out, err = ApplyRequest([]Op{coerce}, []byte(tc.in))
+			if err != nil || string(out) != tc.want {
+				t.Errorf("request got %s, error %v, want %s", out, err, tc.want)
 			}
 			out, err = ApplyRequest([]Op{{Kind: KindOptionalize, Field: path}, coerce}, []byte(tc.in))
 			if err != nil || string(out) != tc.want {

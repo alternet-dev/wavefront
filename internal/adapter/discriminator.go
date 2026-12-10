@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -32,7 +33,7 @@ type discInfo struct {
 
 // transformWrappedToFlat writes validated JSON in the upstream shape and
 // flattens any mapped discriminator wrappers.
-func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageResolver, types messageURLResolver, in, canonical []byte) ([]byte, error) {
+func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageResolver, types jsonResolver, in, canonical []byte) ([]byte, error) {
 	disc, _ := resolver.(DiscriminatorResolver)
 	if types == nil {
 		types = protoregistry.GlobalTypes
@@ -42,11 +43,11 @@ func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageR
 
 // transformFlatToWrapped rewrites an upstream JSON body for md so each mapped
 // discriminator position is wrapped under the matched oneof member key, which
-// is what protojson will accept against the generated schema. It returns the
-// original bytes only when resolver does not implement DiscriminatorResolver.
+// is what protojson will accept against the generated schema.
 func transformFlatToWrapped(md protoreflect.MessageDescriptor, resolver MessageResolver, in []byte) ([]byte, error) {
 	disc, ok := resolver.(DiscriminatorResolver)
-	if !ok {
+	// Custom protobuf JSON shapes can go directly to protojson for validation.
+	if !ok || customMessageJSON(md.FullName()) {
 		return in, nil
 	}
 	return jsonWalk{dir: dirToWrapped, disc: disc}.rewrite(md, in, nil)
@@ -60,14 +61,15 @@ const (
 	dirCanonical                     // normalize validated JSON for a JSON client
 )
 
-type messageURLResolver interface {
-	FindMessageByURL(string) (protoreflect.MessageType, error)
+type jsonResolver interface {
+	protoregistry.MessageTypeResolver
+	protoregistry.ExtensionTypeResolver
 }
 
 type jsonWalk struct {
 	dir   transformDir
 	disc  DiscriminatorResolver
-	types messageURLResolver
+	types jsonResolver
 }
 
 // rewrite uses the original JSON for presence, nulls, and untyped values. The
@@ -156,6 +158,9 @@ func (w jsonWalk) fields(md protoreflect.MessageDescriptor, obj, canonical map[s
 	for k, v := range obj {
 		field := lookupField(md, k)
 		if field == nil {
+			field = w.extensionField(md, k)
+		}
+		if field == nil {
 			if normalized, ok := canonical[k]; ok {
 				v = normalized
 			}
@@ -176,6 +181,21 @@ func (w jsonWalk) fields(md protoreflect.MessageDescriptor, obj, canonical map[s
 		out[k] = transformed
 	}
 	return out, nil
+}
+
+func (w jsonWalk) extensionField(md protoreflect.MessageDescriptor, key string) protoreflect.FieldDescriptor {
+	if w.types == nil || !strings.HasPrefix(key, "[") || !strings.HasSuffix(key, "]") {
+		return nil
+	}
+	ext, err := w.types.FindExtensionByName(protoreflect.FullName(key[1 : len(key)-1]))
+	if err != nil {
+		return nil
+	}
+	field := ext.TypeDescriptor()
+	if field.ContainingMessage().FullName() == md.FullName() && md.ExtensionRanges().Has(field.Number()) {
+		return field
+	}
+	return nil
 }
 
 func (w jsonWalk) field(field protoreflect.FieldDescriptor, v, normalized any) (any, error) {
