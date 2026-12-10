@@ -110,15 +110,15 @@ func TestClientCodegenExamples(t *testing.T) {
 			}
 
 			t.Run("generate", func(t *testing.T) {
+				requireTool(t, "bash")
+				dir := t.TempDir()
+				runCommand(t, dir, exec.Command("bash", "-c", setup))
+
 				requireTool(t, "protoc")
 				if tc.generator != "python" {
 					requireTool(t, "protoc-gen-"+tc.generator)
 				}
-				dir := t.TempDir()
 				if err := os.CopyFS(filepath.Join(dir, "bundle"), os.DirFS(filepath.Join(fixture, "bundle"))); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(tc.outDir)), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				runCommand(t, dir, exec.Command("protoc", strings.Fields(generate)[1:]...))
