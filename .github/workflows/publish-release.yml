@@ -21,6 +21,7 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
+      tag_object: ${{ steps.verify.outputs.tag_object }}
       commit: ${{ steps.verify.outputs.commit }}
       image_tag: ${{ steps.verify.outputs.image_tag }}
     steps:
@@ -60,7 +61,8 @@ jobs:
             exit 1
           fi
           refresh_release_refs
-          if ! commit=$(release_tag_commit "$TAG" 2>/dev/null); then
+          if ! tag_object=$(release_tag_object "$TAG" 2>/dev/null) ||
+            ! commit=$(git rev-parse --verify "$tag_object^{commit}" 2>/dev/null); then
             echo "::error::Release tag $TAG must be an annotated tag pointing to a commit." >&2
             exit 1
           fi
@@ -68,7 +70,8 @@ jobs:
             echo "::error::Release tag $TAG cannot be published because its commit is not on trunk." >&2
             exit 1
           fi
-          printf 'tag=%s\ncommit=%s\nimage_tag=%s\n' "$TAG" "$commit" "$image_tag" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\ncommit=%s\ntag_object=%s\nimage_tag=%s\n' \
+            "$TAG" "$commit" "$tag_object" "$image_tag" >> "$GITHUB_OUTPUT"
 
   # Build the per-arch image on a native runner, push it by digest, and
   # publish the digest as an artifact. arm64 via QEMU is ~20x the native
@@ -131,7 +134,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Tag the image after the CLI assets have been verified and published.
+  # Tag the image after the release job compares any existing CLI assets
+  # with the rebuilt files and publishes any missing assets.
   manifest:
     name: manifest
     needs: [verify-tag, build, gh-release]
@@ -162,13 +166,13 @@ jobs:
         id: latest
         env:
           TAG: ${{ needs.verify-tag.outputs.tag }}
-          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+          TAG_OBJECT: ${{ needs.verify-tag.outputs.tag_object }}
         run: |
           set -euo pipefail
           source scripts/release/tag.sh
           # A rerun checks out the original dispatch revision.
           refresh_release_refs
-          check_tag_commit "$TAG" "$COMMIT"
+          check_tag_object "$TAG" "$TAG_OBJECT"
           latest=false
           version=$(stable_version "$TAG")
           if [[ -n "$version" ]]; then
@@ -197,11 +201,11 @@ jobs:
       - name: Create manifest list and push
         env:
           TAG: ${{ needs.verify-tag.outputs.tag }}
-          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+          TAG_OBJECT: ${{ needs.verify-tag.outputs.tag_object }}
         run: |
           set -euo pipefail
           source scripts/release/tag.sh
-          require_tag_commit "$TAG" "$COMMIT"
+          require_tag_object "$TAG" "$TAG_OBJECT"
           cd /tmp/digests
           tag_lines=$(jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           mapfile -t tags <<< "$tag_lines"
@@ -299,9 +303,9 @@ jobs:
 
   # Create the GitHub Release entry for this tag and attach the Linux
   # wavefront-bundle tarballs + .sha256 files. The notes begin with the tag's
-  # annotation. Pre-1.0 RC/beta tags (any tag containing `-`) are marked
-  # prerelease. A rerun checks the bytes of published assets before uploading
-  # any missing assets.
+  # annotation. Any tag containing `-` is marked as a prerelease, including
+  # tags with a hyphen in build metadata. A rerun checks the bytes of
+  # published assets before uploading any missing assets.
   gh-release:
     needs: [verify-tag, build, build-binaries]
     runs-on: ubuntu-latest
@@ -325,7 +329,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF_NAME: ${{ needs.verify-tag.outputs.tag }}
-          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+          TAG_OBJECT: ${{ needs.verify-tag.outputs.tag_object }}
         run: |
           set -euo pipefail
           source scripts/release/tag.sh
@@ -355,13 +359,13 @@ jobs:
                 missing+=("$asset")
               fi
             done
-            require_tag_commit "$REF_NAME" "$COMMIT"
+            require_tag_object "$REF_NAME" "$TAG_OBJECT"
             if [[ ${#missing[@]} -gt 0 ]]; then
               gh release upload "$REF_NAME" "${missing[@]}"
             fi
             exit 0
           fi
-          require_tag_commit "$REF_NAME" "$COMMIT"
+          require_tag_object "$REF_NAME" "$TAG_OBJECT"
           # Use the verified tag's annotation as the opening of the release notes.
           git tag -l --format='%(contents)' "$REF_NAME" > /tmp/release-notes.md
           printf '\nBuild the macOS CLI from the tagged source. See the [build instructions](%s/%s/blob/%s/docs/operations.md#build-the-cli-on-macos).\n' \

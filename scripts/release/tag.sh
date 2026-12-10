@@ -31,21 +31,20 @@ refresh_release_refs() {
     '+refs/heads/trunk:refs/remotes/origin/trunk' '+refs/tags/v*:refs/tags/v*'
 }
 
-release_tag_commit() {
-  git rev-parse --verify "refs/tags/$1^{tag}" >/dev/null &&
-    git rev-parse --verify "refs/tags/$1^{commit}"
+release_tag_object() {
+  git rev-parse --verify "refs/tags/$1^{tag}"
 }
 
-check_tag_commit() {
-  local tag=$1 expected=$2 commit
-  if ! commit=$(release_tag_commit "$tag" 2>/dev/null) || [[ "$commit" != "$expected" ]]; then
-    echo "::error::Release tag $tag no longer points to the verified commit as an annotated tag." >&2
+check_tag_object() {
+  local tag=$1 expected=$2 tag_object
+  if ! tag_object=$(release_tag_object "$tag" 2>/dev/null) || [[ "$tag_object" != "$expected" ]]; then
+    echo "::error::Release tag $tag no longer matches the verified tag object." >&2
     return 1
   fi
 }
 
-require_tag_commit() {
+require_tag_object() {
   local tag=$1
   git fetch --quiet --no-tags origin "+refs/tags/$tag:refs/tags/$tag" &&
-    check_tag_commit "$@"
+    check_tag_object "$@"
 }

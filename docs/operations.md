@@ -205,9 +205,11 @@ any queued or running legacy jobs have finished or been canceled. The new
 requires GitHub to report `disabled_manually` for the legacy workflow before
 either build starts.
 
-Push an annotated version tag pointing to a commit in `trunk` history. To
-start publishing, send a `publish-release` repository dispatch with the tag
-in `client_payload.tag`.
+Push an annotated version tag pointing to a commit in `trunk` history. The
+tag must start with `v` followed by a digit. Subsequent characters may be
+ASCII letters, digits, `.`, `_`, `+`, `@`, or `-`. The resulting image tag
+must fit within 128 characters. To start publishing, send a `publish-release`
+repository dispatch with the tag in `client_payload.tag`.
 
 ```bash
 tag=v0.8.0 # Replace with the tag you pushed.
@@ -217,28 +219,28 @@ gh api repos/alternet-dev/wavefront/dispatches \
 ```
 
 GitHub loads the workflow from `trunk`. The workflow fetches the current
-`trunk` and tags, checks for an annotation, and verifies ancestry before
-building the Linux CLI tarballs or the multi-architecture image. The verified
-commit supplies the source.
+`trunk` and tags, records the annotated tag object, and verifies its commit's
+ancestry before building the Linux CLI tarballs or the multi-architecture
+image. The verified commit supplies the source.
 The workflow's `trunk` revision supplies the pinned Dockerfile and the Go
 patch version used by CI and both release builds.
 
 The workflow queues GitHub Release updates for the same tag one at a time.
-It compares published tarballs and SHA-256 checksum files with the rebuilt
-files, rechecks the remote tag, and uploads missing files. A lookup failure,
-asset mismatch, or changed tag stops the workflow before it pushes any image
-tags.
+It compares existing tarballs and SHA-256 checksum files with the rebuilt
+files. Before creating the release or uploading missing assets, it checks
+that the remote tag still points to the verified tag object. This check also
+catches an annotation change on the same commit. A lookup failure, asset
+mismatch, or failed tag check prevents the workflow from pushing image tags.
 
 The image uses the Git version tag when it is Docker-compatible. For Git tags
 containing `+` or `@`, the image tag starts with `git-` and encodes `_` as
 `__`, `+` as `_plus_`, and `@` as `_at_`. For example, `v1.2.3+build.1`
-becomes `git-v1.2.3_plus_build.1`. The resulting tag must fit Docker's
-128-character limit.
+becomes `git-v1.2.3_plus_build.1`.
 
 The manifest job refreshes `trunk` and its tags while holding the image
 publication queue. Only the highest stable version with an annotated tag on
-`trunk` is eligible for `latest`. The job rechecks the remote tag before
-pushing the manifest.
+`trunk` is eligible for `latest`. The job checks the remote tag against the
+verified tag object again before pushing the manifest.
 
 After the image and GitHub Release are published, the workflow queues
 Homebrew formula updates one at a time. The image, GitHub Release, and tap

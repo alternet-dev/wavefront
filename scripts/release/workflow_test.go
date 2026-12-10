@@ -1258,6 +1258,9 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 			if got, want := step.Env["REF_NAME"], verifiedReleaseTag; got != want {
 				t.Fatalf("GitHub Release REF_NAME = %q, want %q", got, want)
 			}
+			if got, want := step.Env["TAG_OBJECT"], "${{ needs.verify-tag.outputs.tag_object }}"; got != want {
+				t.Fatalf("GitHub Release TAG_OBJECT = %q, want %q", got, want)
+			}
 			// Keep release notes in the test directory.
 			script = strings.ReplaceAll(step.Run, "/tmp/release-notes.md", `"$PWD/release-notes.md"`)
 			break
@@ -1279,12 +1282,7 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 			dir := taggedReleaseRepo(t)
 			runReleaseCommand(t, dir, "git", "tag", "-am", "Release annotation", tc.tag, "refs/remotes/origin/trunk")
 			runReleaseCommand(t, dir, "git", "push", "origin", "refs/tags/"+tc.tag)
-			commitCmd := exec.Command("git", "rev-parse", "refs/tags/"+tc.tag+"^{commit}")
-			commitCmd.Dir = dir
-			commit, err := commitCmd.Output()
-			if err != nil {
-				t.Fatal(err)
-			}
+			tagObject := releaseTagObject(t, dir, tc.tag)
 			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
 set -euo pipefail
 case "$1 $2" in
@@ -1296,7 +1294,7 @@ esac
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME="+tc.tag, "COMMIT="+strings.TrimSpace(string(commit)),
+				"REF_NAME="+tc.tag, "TAG_OBJECT="+tagObject,
 				"GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
