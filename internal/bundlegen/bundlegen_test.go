@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -800,8 +801,6 @@ func TestDiscriminatedUnionRoundTripsViaAdapter(t *testing.T) {
 // exposes the optional resolver capability, so neither path may decode JSON
 // integers through float64 before protojson sees them.
 func TestAdapterPreservesLargeInt64AcrossBundleDiscriminatorCapability(t *testing.T) {
-	const exact = "9007199254740993"
-	const rounded = "9007199254740992"
 	cases := []struct {
 		name, openapi, message, body string
 	}{
@@ -839,9 +838,19 @@ func TestAdapterPreservesLargeInt64AcrossBundleDiscriminatorCapability(t *testin
 			if werr != nil {
 				t.Fatalf("DecodeRequest: %v", werr)
 			}
-			got := string(call.Body)
-			if !strings.Contains(got, exact) || strings.Contains(got, rounded) {
-				t.Fatalf("round-trip body = %s, want exact integer %s", got, exact)
+			var got, want any
+			for _, pair := range []struct {
+				body string
+				out  *any
+			}{{string(call.Body), &got}, {tc.body, &want}} {
+				dec := json.NewDecoder(strings.NewReader(pair.body))
+				dec.UseNumber()
+				if err := dec.Decode(pair.out); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("round-trip body = %s, want %s", call.Body, tc.body)
 			}
 		})
 	}

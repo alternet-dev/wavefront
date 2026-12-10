@@ -81,7 +81,6 @@ func NewJSONJSON(r MessageResolver) *JSONJSON {
 	return &JSONJSON{descriptorAdapter{
 		resolver:      r,
 		mediaType:     MediaTypeJSON,
-		jsonMarshal:   protojson.MarshalOptions{Resolver: types},
 		jsonUnmarshal: protojson.UnmarshalOptions{Resolver: types},
 	}}
 }
@@ -91,7 +90,6 @@ func NewJSONJSON(r MessageResolver) *JSONJSON {
 type descriptorAdapter struct {
 	resolver      MessageResolver
 	mediaType     string
-	jsonMarshal   protojson.MarshalOptions
 	jsonUnmarshal protojson.UnmarshalOptions
 }
 
@@ -139,13 +137,17 @@ func (a *descriptorAdapter) DecodeRequest(b Binding, in []byte) (UpstreamCall, *
 	if empty {
 		return call, nil
 	}
-	wrapped, err := a.jsonMarshal.Marshal(msg)
-	if err != nil {
-		return UpstreamCall{}, wireerror.DecodeFailed("could not re-encode request as JSON")
+	wrapped := in
+	if a.mediaType == MediaTypeProtobuf {
+		wrapped, err = protojson.Marshal(msg)
+		if err != nil {
+			return UpstreamCall{}, wireerror.DecodeFailed("could not re-encode request as JSON")
+		}
 	}
-	call.Body, err = transformWrappedToFlat(md, a.resolver, wrapped)
+	// Keep the validated JSON document as the source of field presence and values.
+	call.Body, err = transformWrappedToFlat(md, a.resolver, a.jsonUnmarshal.Resolver, wrapped)
 	if err != nil {
-		return UpstreamCall{}, wireerror.DecodeFailed("could not flatten discriminated union: " + err.Error())
+		return UpstreamCall{}, wireerror.DecodeFailed("could not convert request to upstream JSON: " + err.Error())
 	}
 	call.ContentType = MediaTypeJSON
 	return call, nil
@@ -185,11 +187,12 @@ func (a *descriptorAdapter) encodeMessage(name string, upstreamJSON []byte) ([]b
 	if empty {
 		return nil, a.mediaType, nil
 	}
-	marshal := proto.Marshal
+	var out []byte
 	if a.mediaType == MediaTypeJSON {
-		marshal = a.jsonMarshal.Marshal
+		out, err = jsonWalk{dir: dirCanonical, types: a.jsonUnmarshal.Resolver}.rewrite(md, upstreamJSON)
+	} else {
+		out, err = proto.Marshal(msg)
 	}
-	out, err := marshal(msg)
 	if err != nil {
 		return nil, "", wireerror.UpstreamError("could not encode upstream response")
 	}

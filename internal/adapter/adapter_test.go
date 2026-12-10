@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
@@ -131,6 +132,44 @@ func TestAdaptersResolveAny(t *testing.T) {
 	})
 	t.Run("runtime-registered payload", func(t *testing.T) {
 		testAnyPayload(t, `{"payload":{"@type":"type.googleapis.com/google.protobuf.Timestamp","value":"2026-10-13T00:00:00Z"}}`, true)
+	})
+}
+
+func TestJSONAnyWritesUint64AsNumber(t *testing.T) {
+	files := testFiles(t)
+	resolver := testResolver{files}
+	const message = "acme.v1.Envelope"
+	b := tb{req: message, resp: message}
+	const quoted = `{"payload":{"@type":"type.googleapis.com/google.protobuf.UInt64Value","value":"18446744073709551615"}}`
+	const number = `{"payload":{"@type":"type.googleapis.com/google.protobuf.UInt64Value","value":18446744073709551615}}`
+	payload, err := anypb.New(wrapperspb.UInt64(18446744073709551615))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := dynamicpb.NewMessage(msgOf(t, files, message))
+	msg.Set(msg.Descriptor().Fields().ByName("payload"), protoreflect.ValueOfMessage(payload.ProtoReflect()))
+	binary, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewJSONJSON(resolver)
+	t.Run("JSON request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(quoted))
+		if werr != nil || string(call.Body) != number {
+			t.Fatalf("body = %s, error = %v, want %s", call.Body, werr, number)
+		}
+	})
+	t.Run("protobuf request", func(t *testing.T) {
+		call, werr := NewProtoJSON(resolver).DecodeRequest(b, binary)
+		if werr != nil || string(call.Body) != number {
+			t.Fatalf("body = %s, error = %v, want %s", call.Body, werr, number)
+		}
+	})
+	t.Run("response", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(quoted))
+		if werr != nil || string(body) != number {
+			t.Fatalf("body = %s, error = %v, want %s", body, werr, number)
+		}
 	})
 }
 
@@ -728,6 +767,32 @@ func newDiscResolver(t *testing.T) discResolver {
 	}
 }
 
+func TestJSONDiscriminatorKeepsExplicitFields(t *testing.T) {
+	a := NewJSONJSON(newDiscResolver(t))
+	const message = "acme.v1.Env"
+	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
+	const wrapped = `{"pet":{"cat":{"meow":"","petType":"cat"}},"pets":[{"dog":{"woof":null}}]}`
+	const flat = `{"pet":{"meow":"","petType":"cat"},"pets":[{"petType":"dog","woof":null}]}`
+	t.Run("request", func(t *testing.T) {
+		call, werr := a.DecodeRequest(b, []byte(wrapped))
+		if werr != nil || string(call.Body) != flat {
+			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, flat)
+		}
+	})
+	t.Run("success", func(t *testing.T) {
+		body, _, werr := a.EncodeResponse(b, []byte(flat))
+		if werr != nil || string(body) != wrapped {
+			t.Fatalf("response body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
+	t.Run("declared error", func(t *testing.T) {
+		body, _, werr := a.EncodeError(b, 409, []byte(flat))
+		if werr != nil || string(body) != wrapped {
+			t.Fatalf("error body = %s, error = %v, want %s", body, werr, wrapped)
+		}
+	})
+}
+
 func TestJSONDiscriminatorAtBackendBoundary(t *testing.T) {
 	a := NewJSONJSON(newDiscResolver(t))
 	const message = "acme.v1.Env.PetVariant"
@@ -865,7 +930,7 @@ func TestTransformFlatToWrappedOmitsUndeclaredDiscriminator(t *testing.T) {
 	if got, want := string(wrapped), `{"dog":{"woof":"bark"}}`; got != want {
 		t.Fatalf("wrapped = %s, want %s", got, want)
 	}
-	flat, err := transformWrappedToFlat(md, r, wrapped)
+	flat, err := transformWrappedToFlat(md, r, nil, wrapped)
 	if err != nil {
 		t.Fatalf("transformWrappedToFlat: %v", err)
 	}

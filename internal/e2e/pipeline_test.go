@@ -222,7 +222,7 @@ func TestPipelineProxiesEndToEnd(t *testing.T) {
 	}
 	reqMsg := dynamicpb.NewMessage(reqMD)
 	reqMsg.Set(reqMD.Fields().ByName("text"), protoreflect.ValueOfString("hi"))
-	reqMsg.Set(reqMD.Fields().ByName("count"), protoreflect.ValueOfInt64(42))
+	reqMsg.Set(reqMD.Fields().ByName("count"), protoreflect.ValueOfInt64(9007199254740993))
 	reqBytes, err := proto.Marshal(reqMsg)
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
@@ -257,16 +257,16 @@ func TestPipelineProxiesEndToEnd(t *testing.T) {
 		t.Errorf("traceparent not forwarded untouched: %q", got)
 	}
 	var body map[string]any
-	if err := json.Unmarshal(capt.Body, &body); err != nil {
+	dec := json.NewDecoder(strings.NewReader(string(capt.Body)))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
 		t.Errorf("upstream body not JSON: %v", err)
 	}
 	if got, _ := body["text"].(string); got != "hi" {
 		t.Errorf("upstream saw text = %q", got)
 	}
-	// proto3 JSON maps int64 to a string — an important nuance this pipeline
-	// test deliberately exercises end to end.
-	if got, _ := body["count"].(string); got != "42" {
-		t.Errorf("upstream saw count = %q (proto3 int64 JSON should be a string)", got)
+	if got := body["count"]; got != json.Number("9007199254740993") {
+		t.Errorf("upstream saw count = %v (%T), want exact JSON number 9007199254740993", got, got)
 	}
 
 	out, _ := io.ReadAll(resp.Body)

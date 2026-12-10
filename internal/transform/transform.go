@@ -1,16 +1,19 @@
 // Package transform is the mechanical transform runtime. It is a pure,
 // codec-agnostic unit: a closed set of four hardcoded verbs over the
 // top-level fields of a JSON object, applied in listed order, strict. It
-// imports only wireerror + encoding/json (never bundle/adapter — the server
-// passes ops + bytes), so it has no transport or codec knowledge and a
+// depends only on wireerror and the standard library. The server passes ops
+// and bytes, so the runtime has no transport or codec knowledge and a
 // future GraphQL/gRPC adapter reuses it untouched.
 package transform
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
+	"strings"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
@@ -82,7 +85,9 @@ func apply(ops []Op, body []byte, request bool) ([]byte, *wireerror.Error) {
 		return body, nil // byte-identical passthrough; no parse
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil || obj == nil || dec.Decode(new(any)) != io.EOF {
 		return nil, fail("transform target is not a JSON object")
 	}
 	opts := newOptionalizedSet()
@@ -145,14 +150,25 @@ func apply(ops []Op, body []byte, request bool) ([]byte, *wireerror.Error) {
 	return out, nil
 }
 
-// coerce converts a scalar JSON value (encoding/json: float64/string/bool)
-// to to ∈ {string, number, bool}. Mechanical only — never date/units/locale.
+// coerce converts a non-null JSON scalar to string, number, or bool.
 func coerce(v any, to string) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
 	switch to {
 	case "string":
 		switch x := v.(type) {
 		case string:
 			return x, nil
+		case json.Number:
+			if digits, ok := exactInteger(x.String()); ok {
+				return digits, nil
+			}
+			n, err := x.Float64()
+			if err != nil {
+				return x.String(), nil
+			}
+			return strconv.FormatFloat(n, 'f', -1, 64), nil
 		case float64:
 			return strconv.FormatFloat(x, 'f', -1, 64), nil
 		case bool:
@@ -161,9 +177,12 @@ func coerce(v any, to string) (any, error) {
 		return nil, errors.New("value is not a scalar")
 	case "number":
 		switch x := v.(type) {
-		case float64:
+		case json.Number, float64:
 			return x, nil
 		case string:
+			if digits, ok := exactInteger(x); ok {
+				return json.Number(digits), nil
+			}
 			n, err := strconv.ParseFloat(x, 64)
 			if err != nil {
 				return nil, errors.New("string is not numeric")
@@ -187,4 +206,47 @@ func coerce(v any, to string) (any, error) {
 		return nil, errors.New("value cannot become a bool")
 	}
 	return nil, errors.New("unknown coerce target " + to)
+}
+
+// exactInteger converts a decimal integer to a JSON integer lexeme. Moving the
+// decimal point by the exponent keeps every digit, including beyond int64.
+func exactInteger(s string) (string, bool) {
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	} else {
+		s = strings.TrimPrefix(s, "+")
+	}
+	var exponent int
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		var err error
+		exponent, err = strconv.Atoi(s[i+1:])
+		if err != nil {
+			return "", false
+		}
+		s = s[:i]
+	}
+	whole, fraction, _ := strings.Cut(s, ".")
+	digits := whole + fraction
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return "", false
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return sign + "0", true
+	}
+	// Bound the expansion of short inputs with large exponents. The existing
+	// floating-point conversion supports at most 309 decimal digits.
+	if exponent < -len(digits) || exponent-len(fraction) > 308 {
+		return "", false
+	}
+	shift := exponent - len(fraction)
+	if shift >= 0 {
+		return sign + digits + strings.Repeat("0", shift), true
+	}
+	end := len(digits) + shift
+	if end <= 0 || strings.TrimRight(digits[end:], "0") != "" {
+		return "", false
+	}
+	return sign + digits[:end], true
 }

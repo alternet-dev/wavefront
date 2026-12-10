@@ -133,6 +133,55 @@ func TestCoerce(t *testing.T) {
 	}
 }
 
+func TestTransformsKeepUntouchedNumberTokens(t *testing.T) {
+	ops := []Op{{Kind: KindRename, From: mustPath(t, "from"), To: mustPath(t, "to")}}
+	const in = `{"from":false,"data":[9007199254740993,-1.250e+02]}`
+	const want = `{"data":[9007199254740993,-1.250e+02],"to":false}`
+	t.Run("request", func(t *testing.T) {
+		out, err := ApplyRequest(ops, []byte(in))
+		if err != nil || string(out) != want {
+			t.Fatalf("got %s, error %v, want %s", out, err, want)
+		}
+	})
+	t.Run("response", func(t *testing.T) {
+		out, err := ApplyResponse(ops, []byte(in))
+		if err != nil || string(out) != want {
+			t.Fatalf("got %s, error %v, want %s", out, err, want)
+		}
+	})
+	for _, trailing := range []string{` {}`, ` invalid`} {
+		if _, err := ApplyRequest(ops, []byte(in+trailing)); err == nil {
+			t.Errorf("accepted trailing data %q", trailing)
+		}
+	}
+}
+
+func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
+	path := mustPath(t, "id")
+	for _, tc := range []struct{ name, target, in, want string }{
+		{"integer to string", "string", `{"id":-9007199254740993}`, `{"id":"-9007199254740993"}`},
+		{"string to integer", "number", `{"id":"18446744073709551615"}`, `{"id":18446744073709551615}`},
+		{"signed padded integer", "number", `{"id":"+0009007199254740993"}`, `{"id":9007199254740993}`},
+		{"integer exponent to string", "string", `{"id":9.007199254740993e15}`, `{"id":"9007199254740993"}`},
+		{"integer exponent to number", "number", `{"id":"9.007199254740993e15"}`, `{"id":9007199254740993}`},
+		{"null to string", "string", `{"id":null}`, `{"id":null}`},
+		{"null to number", "number", `{"id":null}`, `{"id":null}`},
+		{"null to bool", "bool", `{"id":null}`, `{"id":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coerce := Op{Kind: KindCoerce, Field: path, CoerceTo: tc.target}
+			out, err := ApplyResponse([]Op{coerce}, []byte(tc.in))
+			if err != nil || string(out) != tc.want {
+				t.Errorf("got %s, error %v, want %s", out, err, tc.want)
+			}
+			out, err = ApplyRequest([]Op{{Kind: KindOptionalize, Field: path}, coerce}, []byte(tc.in))
+			if err != nil || string(out) != tc.want {
+				t.Errorf("with optionalize got %s, error %v, want %s", out, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestApplyResponseSuccess(t *testing.T) {
 	out, e := ApplyResponse([]Op{{Kind: "rename", From: mustPath(t, "internalId"), To: mustPath(t, "id")}},
 		[]byte(`{"internalId":1}`))
