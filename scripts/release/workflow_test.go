@@ -518,8 +518,8 @@ jobs:
 	assertRunnerCheck(t, checkWorkflowRunners(file, []byte(fixture.String())), file, []string{"build"}, "")
 }
 
-func TestWorkflowRunnerLabelsAtMatrixSearchLimit(t *testing.T) {
-	const file = "matrix-search-limit.yml"
+func TestWorkflowRunnerLabelsWithLargeMatrix(t *testing.T) {
+	const file = "large-matrix-rules.yml"
 	for _, test := range []struct {
 		name, runsOn, runners, matrixTail string
 		wantJobs                          []string
@@ -536,17 +536,36 @@ func TestWorkflowRunnerLabelsAtMatrixSearchLimit(t *testing.T) {
 		{
 			name: "excluded macOS label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, macos-latest]",
 			matrixTail: "          - {runner: macos-latest}\n",
-			wantJobs:   []string{"build", "later"},
+			wantJobs:   []string{"later"},
 		},
 		{
 			name: "excluded wrong type", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, false]",
 			matrixTail: "          - {runner: false}\n",
+			wantJobs:   []string{"later"},
+		},
+		{
+			name: "excluded across both values of an axis", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, macos-latest]",
+			matrixTail: "          - {runner: macos-latest, pair27-b: a}\n          - {runner: macos-latest, pair27-b: b}\n",
+			wantJobs:   []string{"later"},
+		},
+		{
+			name: "conditionally excluded macOS label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, macos-latest]",
+			matrixTail: "          - {runner: macos-latest, pair27-b: a}\n",
+			wantJobs:   []string{"build", "later"},
+		},
+		{
+			name: "reachable wrong type", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, false]",
 			wantJobs:   []string{"later"}, wantField: "runs-on",
 		},
 		{
 			name: "included Windows label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest]",
 			matrixTail: "        include: [{runner: windows-latest}]\n",
 			wantJobs:   []string{"build", "later"},
+		},
+		{
+			name: "overwritten included label", runsOn: "${{ matrix.label }}", runners: "[ubuntu-latest]",
+			matrixTail: "        include: [{label: macos-latest}, {label: ubuntu-latest}]\n",
+			wantJobs:   []string{"later"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -559,7 +578,7 @@ jobs:
       matrix:
         runner: %s
 `, test.runsOn, test.runners)
-			const pairs = 13
+			const pairs = 28
 			for i := range pairs {
 				fmt.Fprintf(&fixture, "        pair%02d-a: [a, b]\n        pair%02d-b: [a, b]\n", i, i)
 			}
