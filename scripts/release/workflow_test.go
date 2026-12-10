@@ -555,7 +555,7 @@ func TestWorkflowRunnerLabelsWithLargeMatrix(t *testing.T) {
 		},
 		{
 			name: "reachable wrong type", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest, false]",
-			wantJobs:   []string{"later"}, wantField: "runs-on",
+			wantJobs: []string{"later"}, wantField: "runs-on",
 		},
 		{
 			name: "included Windows label", runsOn: "${{ matrix.runner }}", runners: "[ubuntu-latest]",
@@ -607,14 +607,10 @@ type runnerCheckResult struct {
 }
 
 type jobRunnerCheck struct {
-	report           func(field, detail string)
-	matrix           func() runnerMatrix
-	matrixVisitsLeft int
-	nonLinux         bool
+	report   func(field, detail string)
+	matrix   func() runnerMatrix
+	nonLinux bool
 }
-
-// Bound each job's search even when exclusions cannot prune early.
-const maxMatrixSearchVisits = 16_384
 
 func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 	// Decode jobs separately so a bad shape cannot stop the scan.
@@ -626,7 +622,6 @@ func checkWorkflowRunners(file string, data []byte) runnerCheckResult {
 	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
 		node := workflow.Jobs[name]
 		check := jobRunnerCheck{
-			matrixVisitsLeft: maxMatrixSearchVisits,
 			report: func(field, detail string) {
 				issue := runnerTypeError{file, name, field, detail}
 				if !slices.Contains(result.typeErrors, issue) {
@@ -715,7 +710,7 @@ func (check *jobRunnerCheck) runnerValue(value any, position runnerValuePosition
 	case string:
 		if resolveMatrix {
 			if path := matrixRunnerPath(value); len(path) > 0 {
-				check.matrix().eachValue(path[0].key, &check.matrixVisitsLeft, func(root any) {
+				check.matrix().eachValue(path[0].key, func(root any) {
 					if resolved, ok := check.matrixRunnerValue(root, path[1:], field); ok {
 						check.runnerValue(resolved, position, field, false)
 					}
@@ -860,10 +855,10 @@ func (check *jobRunnerCheck) readMatrix(strategyNode yaml.Node) runnerMatrix {
 	return result
 }
 
-func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield func(any)) {
+func (matrix runnerMatrix) eachValue(property string, yield func(any)) {
 	key := strings.ToLower(property)
 	var includes []matrixInclude
-	relevant := map[string]bool{key: true}
+	relevant := make(map[string]bool)
 	for _, include := range matrix.includes {
 		if _, ok := include.values[key]; ok {
 			includes = append(includes, include)
@@ -883,8 +878,8 @@ func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield fun
 		}
 	}
 
-	// Keep just the axes that can change the runner or match a rule. Walk
-	// them with a single row and prune excluded branches as soon as they match.
+	// The referenced axis is assigned separately. Other axes only matter when
+	// they can affect an exclusion or an include that sets this property.
 	var axes []string
 	hasOriginalRows := len(matrix.axes) > 0
 	for axis, values := range matrix.axes {
@@ -894,7 +889,7 @@ func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield fun
 		if len(values) == 0 {
 			hasOriginalRows = false
 		}
-		if relevant[axis] {
+		if axis != key && relevant[axis] {
 			axes = append(axes, axis)
 		}
 	}
@@ -906,51 +901,67 @@ func (matrix runnerMatrix) eachValue(property string, visitsLeft *int, yield fun
 		return strings.Compare(a, b)
 	})
 	matched := make([]bool, len(includes))
-	row := make(map[string]any, len(axes))
-	var visit func(int) bool
-	visit = func(depth int) bool {
-		if *visitsLeft == 0 {
-			return false
-		}
-		*visitsLeft--
-		for _, exclude := range matrix.excludes {
-			if matchesMatrix(row, exclude) {
-				return true
-			}
-		}
-		if depth < len(axes) {
-			axis := axes[depth]
-			for _, value := range matrix.axes[axis] {
-				row[axis] = value
-				if !visit(depth + 1) {
-					return false
+	row := make(map[string]any, len(axes)+1)
+	visitRows := func() {
+		seen := make([]map[string]bool, len(axes)+1)
+		var visit func(int)
+		visit = func(depth int) {
+			// With the same runner value and remaining rules, both partial rows
+			// produce the same runner values and match the same includes.
+			states := make([]byte, len(matrix.excludes)+len(includes))
+			includeStates := states[len(matrix.excludes):]
+			for i, exclude := range matrix.excludes {
+				states[i] = matrixRuleState(row, exclude)
+				if states[i] == matrixRuleMatched {
+					return
 				}
 			}
-			delete(row, axis)
-			return true
-		}
-		value, found := row[key]
-		for i, include := range includes {
-			if matchesMatrix(row, include.constraints) {
-				matched[i] = true
-				value, found = include.values[key], true
+			for i, include := range includes {
+				includeStates[i] = matrixRuleState(row, include.constraints)
+			}
+			state := string(states)
+			if seen[depth][state] {
+				return
+			}
+			if seen[depth] == nil {
+				seen[depth] = make(map[string]bool)
+			}
+			seen[depth][state] = true
+			if depth < len(axes) {
+				axis := axes[depth]
+				for _, value := range matrix.axes[axis] {
+					row[axis] = value
+					visit(depth + 1)
+				}
+				delete(row, axis)
+				return
+			}
+			value, found := row[key]
+			for i, include := range includes {
+				if includeStates[i] == matrixRuleMatched {
+					matched[i] = true
+					value, found = include.values[key], true
+				}
+			}
+			if found {
+				yield(value)
 			}
 		}
-		if found {
-			yield(value)
-		}
-		return true
+		visit(0)
 	}
-	complete := !hasOriginalRows || visit(0)
-	// When the search is incomplete, check every declared value for this key.
-	if !complete {
-		for _, value := range matrix.axes[key] {
-			yield(value)
+	if hasOriginalRows {
+		if values := matrix.axes[key]; values != nil {
+			for _, value := range values {
+				row[key] = value
+				visitRows()
+			}
+		} else {
+			visitRows()
 		}
 	}
 	// An include that did not match an original row is a standalone job.
 	for i, include := range includes {
-		if !complete || !matched[i] {
+		if !matched[i] {
 			yield(include.values[key])
 		}
 	}
@@ -991,13 +1002,22 @@ func isExpression(value any) bool {
 	return ok && strings.HasSuffix(body, "}}")
 }
 
-func matchesMatrix(row, filter map[string]any) bool {
+const (
+	matrixRuleMismatch byte = iota
+	matrixRulePending
+	matrixRuleMatched
+)
+
+func matrixRuleState(row, filter map[string]any) byte {
+	state := matrixRuleMatched
 	for key, value := range filter {
-		if axis, ok := row[key]; !ok || !reflect.DeepEqual(axis, value) {
-			return false
+		if axis, ok := row[key]; !ok {
+			state = matrixRulePending
+		} else if !reflect.DeepEqual(axis, value) {
+			return matrixRuleMismatch
 		}
 	}
-	return true
+	return state
 }
 
 func TestReleasePublishesOnLinux(t *testing.T) {
