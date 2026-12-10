@@ -1242,24 +1242,28 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 		t.Errorf("expected only the two Linux CLI release targets, got %v", targets)
 	}
 
-	release := workflow.Jobs["gh-release"]
-	var needs []string
-	if err := release.Needs.Decode(&needs); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(needs, []string{"build", "build-binaries"}) {
-		t.Errorf("GitHub Release must depend on the image and Linux CLI builds, got %v", needs)
-	}
-	manifest := workflow.Jobs["manifest"]
-	var manifestNeeds []string
-	if err := manifest.Needs.Decode(&manifestNeeds); err != nil {
-		t.Fatal(err)
-	}
-	// A job without a condition runs only when every job it needs succeeds.
+	// Compare published assets before moving image tags, and announce the release
+	// once its image can be pulled. A job without a condition runs only when every
+	// job it needs succeeds.
 	onSuccess := []string{"", "success()", "${{ success() }}"}
-	if !slices.Contains(manifestNeeds, "build") || !slices.Contains(manifestNeeds, "gh-release") || !slices.Contains(onSuccess, manifest.If) {
-		t.Errorf("image tags must wait for the image builds and successful GitHub Release asset checks, got needs %v with if %q", manifestNeeds, manifest.If)
+	for name, want := range map[string][]string{
+		"check-assets": {"build-binaries"},
+		"manifest":     {"build", "check-assets"},
+		"gh-release":   {"build-binaries", "manifest"},
+	} {
+		job := workflow.Jobs[name]
+		var needs []string
+		if job.Needs.Kind == yaml.ScalarNode {
+			needs = []string{job.Needs.Value}
+		} else if err := job.Needs.Decode(&needs); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(needs)
+		if !slices.Equal(needs, want) || !slices.Contains(onSuccess, job.If) {
+			t.Errorf("%s must run after %v succeed, got needs %v with if %q", name, want, needs, job.If)
+		}
 	}
+	release := workflow.Jobs["gh-release"]
 	for _, step := range release.Steps {
 		if step.Name == "Create or update release" {
 			if !strings.Contains(step.Run, "#build-the-cli-on-macos") {

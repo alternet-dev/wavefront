@@ -151,14 +151,56 @@ func TestReleaseActionsArePinned(t *testing.T) {
 	}
 }
 
+// instructions splits a Dockerfile into the fields of each instruction. It drops
+// comments and heredoc bodies and joins continued lines.
+func instructions(dockerfile string) [][]string {
+	type heredoc struct {
+		end  string
+		tabs bool
+	}
+	opening := regexp.MustCompile(`(?:^|[^<])<<(-?)["']?([A-Za-z_][A-Za-z0-9_]*)`)
+	var parsed [][]string
+	var bodies []heredoc
+	instruction := ""
+	for line := range strings.Lines(dockerfile) {
+		line = strings.TrimRight(line, "\r\n")
+		if len(bodies) > 0 {
+			if bodies[0].tabs {
+				line = strings.TrimLeft(line, "\t")
+			}
+			if line == bodies[0].end {
+				bodies = bodies[1:]
+			}
+			continue
+		}
+		text := strings.TrimSpace(line)
+		if text == "" || strings.HasPrefix(text, "#") {
+			continue
+		}
+		part, continued := strings.CutSuffix(text, "\\")
+		instruction += part + " "
+		if continued {
+			continue
+		}
+		fields := strings.Fields(instruction)
+		if slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(fields[0])) {
+			for _, match := range opening.FindAllStringSubmatch(instruction, -1) {
+				bodies = append(bodies, heredoc{end: match[2], tabs: match[1] != ""})
+			}
+		}
+		parsed = append(parsed, fields)
+		instruction = ""
+	}
+	return parsed
+}
+
 // baseImages lists the images that a Dockerfile's stages start from, leaving
 // out scratch and earlier stages. Keywords and stage names ignore case.
 func baseImages(dockerfile string) []string {
 	var images []string
 	stages := map[string]bool{"scratch": true}
-	for line := range strings.Lines(strings.ReplaceAll(dockerfile, "\\\n", " ")) {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || !strings.EqualFold(fields[0], "FROM") {
+	for _, fields := range instructions(dockerfile) {
+		if !strings.EqualFold(fields[0], "FROM") {
 			continue
 		}
 		fields = slices.DeleteFunc(fields[1:], func(field string) bool { return strings.HasPrefix(field, "--") })
@@ -182,11 +224,21 @@ RUN echo \
   from a command
 from build as test
   From \
+  # a comment inside an instruction
+
   certs:2 as certs
+# a comment ends at its newline \
+FROM tools:4
+RUN <<'PY' python3 - && cat <<-END
+from pathlib import Path
+PY
+from tabs
+	END
 FROM scratch
+RUN cat <<<"$VALUE"
 from runtime:3
 `
-	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "runtime:3"}; !slices.Equal(got, want) {
+	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3"}; !slices.Equal(got, want) {
 		t.Errorf("base images = %q, want %q", got, want)
 	}
 }
@@ -247,6 +299,10 @@ func TestBufSetupUsesJobToken(t *testing.T) {
 }
 
 func TestReleaseRerunPreservesPublishedAssets(t *testing.T) {
+	scriptsDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, archive string
 		checksum      bool
@@ -304,25 +360,36 @@ case "$1 $2" in
   *) exit 2 ;;
 esac
 `, 0o755)
-			script := strings.ReplaceAll(publishingStep(t, "gh-release", "Create or update release"), "/tmp/binaries", "$PWD")
-			cmd := exec.Command("bash", "-c", script)
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME=v1.0.0", "PUBLISHED="+published, "RUNNER_TEMP="+dir,
-				"GITHUB_REPOSITORY=alternet-dev/wavefront", "LOOKUP_ERROR="+tc.lookupError)
-			out, err := cmd.CombinedOutput()
-			if (err != nil) != (tc.wantError != "") {
-				t.Fatalf("release rerun: %v\n%s", err, out)
-			}
-			if !strings.Contains(string(out), tc.wantError) {
-				t.Errorf("expected %q, got %q", tc.wantError, out)
-			}
-			data, err := os.ReadFile(filepath.Join(published, "uploaded"))
-			if err != nil && !os.IsNotExist(err) {
+			if err := os.Symlink(scriptsDir, filepath.Join(dir, "scripts")); err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Fields(string(data)); !slices.Equal(got, tc.wantUpload) {
-				t.Errorf("uploaded %v, want %v", got, tc.wantUpload)
+			for _, step := range []struct {
+				job, name  string
+				wantUpload []string
+			}{
+				{job: "check-assets", name: "Compare published assets"},
+				{job: "gh-release", name: "Create or update release", wantUpload: tc.wantUpload},
+			} {
+				script := strings.ReplaceAll(publishingStep(t, step.job, step.name), "/tmp/binaries", "$PWD")
+				cmd := exec.Command("bash", "-c", script)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+					"REF_NAME=v1.0.0", "PUBLISHED="+published, "RUNNER_TEMP="+dir,
+					"GITHUB_REPOSITORY=alternet-dev/wavefront", "LOOKUP_ERROR="+tc.lookupError)
+				out, err := cmd.CombinedOutput()
+				if (err != nil) != (tc.wantError != "") {
+					t.Fatalf("%s: %v\n%s", step.job, err, out)
+				}
+				if !strings.Contains(string(out), tc.wantError) {
+					t.Errorf("%s: expected %q, got %q", step.job, tc.wantError, out)
+				}
+				data, err := os.ReadFile(filepath.Join(published, "uploaded"))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if got := strings.Fields(string(data)); !slices.Equal(got, step.wantUpload) {
+					t.Errorf("%s uploaded %v, want %v", step.job, got, step.wantUpload)
+				}
 			}
 		})
 	}

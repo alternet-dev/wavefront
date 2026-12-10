@@ -207,8 +207,8 @@ do not allow. For example, the image for `v1.2.3+build.1` is tagged
 `v1.2.3-build.1`. Only the highest stable version tagged on `trunk` is eligible
 for `latest`. Rerunning a release compares the published tarballs and SHA-256
 checksum files with the rebuilt files, uploads missing files, and fails on any
-difference. The workflow publishes the image tags only after the GitHub Release
-job succeeds.
+difference. That comparison runs before the image tags are published, and the
+GitHub Release is created after them.
 
 After the image and GitHub Release are published, the workflow queues
 Homebrew formula updates one at a time. The image, GitHub Release, and tap
