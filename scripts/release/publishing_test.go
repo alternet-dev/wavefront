@@ -189,18 +189,53 @@ func shellWords(instruction string) []string {
 	return words
 }
 
+// delimiter removes quotes and escaping backslashes from a heredoc word, as the
+// shell does. Inside single quotes every character is literal, so <<'END\DOC'
+// ends at END\DOC. Inside double quotes a backslash escapes only $, `, " and \,
+// so <<"A\B" ends at A\B. Outside quotes it escapes any character, so <<\EOF
+// ends at EOF.
+func delimiter(word string) string {
+	var out strings.Builder
+	var quote rune
+	escaped := false
+	for _, r := range word {
+		switch {
+		case escaped:
+			if quote == '"' && !strings.ContainsRune("$`\"\\", r) {
+				out.WriteRune('\\')
+			}
+			out.WriteRune(r)
+			escaped = false
+		case quote == '\'':
+			if r == '\'' {
+				quote = 0
+			} else {
+				out.WriteRune(r)
+			}
+		case r == '\\':
+			escaped = true
+		case quote == '"' && r == '"':
+			quote = 0
+		case quote == 0 && (r == '\'' || r == '"'):
+			quote = r
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
 // instructions splits a Dockerfile into the fields of each instruction. It drops
 // comments and heredoc bodies and joins continued lines. A heredoc opens at a
 // word of a RUN, COPY or ADD instruction that starts with <<, or with a file
-// descriptor number and <<, as in BuildKit. The shell removes quotes and
-// backslashes from the delimiter, so <<"EOF" and <<\EOF both end at EOF.
+// descriptor number and <<, as in BuildKit. Its delimiter is the rest of the
+// word after the shell's quote removal.
 func instructions(dockerfile string) [][]string {
 	type heredoc struct {
 		end  string
 		tabs bool
 	}
 	opening := regexp.MustCompile(`^[0-9]*<<(-?)([^<]+)$`)
-	unquote := strings.NewReplacer(`'`, "", `"`, "", `\`, "")
 	var parsed [][]string
 	var bodies []heredoc
 	instruction := ""
@@ -228,7 +263,7 @@ func instructions(dockerfile string) [][]string {
 		if slices.Contains([]string{"RUN", "COPY", "ADD"}, strings.ToUpper(fields[0])) {
 			for _, word := range shellWords(instruction) {
 				if match := opening.FindStringSubmatch(word); match != nil {
-					bodies = append(bodies, heredoc{end: unquote.Replace(match[2]), tabs: match[1] != ""})
+					bodies = append(bodies, heredoc{end: delimiter(match[2]), tabs: match[1] != ""})
 				}
 			}
 		}
@@ -293,8 +328,16 @@ EOF
 FROM descriptor:9
 FD
 FROM after:10
+RUN cat <<'END\DOC'
+FROM single:11
+END\DOC
+FROM kept:12
+RUN cat <<"A\B"
+FROM double:13
+A\B
+FROM last:14
 `
-	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3", "quoted:5", "dashed:7", "after:10"}; !slices.Equal(got, want) {
+	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3", "quoted:5", "dashed:7", "after:10", "kept:12", "last:14"}; !slices.Equal(got, want) {
 		t.Errorf("base images = %q, want %q", got, want)
 	}
 }
