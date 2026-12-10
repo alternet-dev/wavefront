@@ -203,9 +203,23 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 	}
 }
 
+func TestCoerceKeepsHexStringsADoubleHoldsExactly(t *testing.T) {
+	ops := []Op{{Kind: KindCoerce, Field: mustPath(t, "v"), CoerceTo: "number"}}
+	for in, want := range map[string]string{
+		"0x1p0": "1", "0X1P4": "16", "-0x1.8p1": "-3", "+0x_1_0p-5": "0.5", "-0x0p0": "-0",
+		"0x1p-1074": "5e-324", "0x1.fffffffffffffp1023": "1.7976931348623157e+308",
+	} {
+		out, err := ApplyRequest(ops, []byte(`{"v":"`+in+`"}`))
+		if err != nil || string(out) != `{"v":`+want+`}` {
+			t.Errorf("coercing %s returned %s, error %v, want %s", in, out, err, want)
+		}
+	}
+}
+
 func TestCoerceRejectsInvalidDecimalStrings(t *testing.T) {
 	ops := []Op{{Kind: KindCoerce, Field: mustPath(t, "v"), CoerceTo: "number"}}
-	for _, input := range []string{`"_12"`, `"12_"`, `"1__2"`, `"1_.2"`, `"1e_2"`, `"0x20000000000001p0"`} {
+	for _, input := range []string{`"_12"`, `"12_"`, `"1__2"`, `"1_.2"`, `"1e_2"`,
+		`"0x10"`, `"0x1__0p0"`, `"0x20000000000001p0"`, `"0x1p-1075"`, `"0x3p-1075"`, `"0x1p1024"`, `"NaN"`, `"Inf"`} {
 		if out, err := ApplyRequest(ops, []byte(`{"v":`+input+`}`)); err == nil {
 			t.Errorf("coercing %s returned %s, want an error", input, out)
 		}

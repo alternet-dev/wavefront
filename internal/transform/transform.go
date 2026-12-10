@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -176,6 +177,9 @@ func coerce(v any, to string) (any, error) {
 			if number, ok := exactDecimal(x); ok {
 				return json.Number(number), nil
 			}
+			if number, ok := exactHex(x); ok {
+				return number, nil
+			}
 			return nil, errors.New("string is not numeric")
 		}
 		return nil, errors.New("value cannot become a number")
@@ -252,6 +256,21 @@ func exactDecimal(s string) (string, bool) {
 		significant += strings.Repeat("0", point-len(significant))
 	}
 	return sign + plainDecimal(significant[:point], strings.TrimRight(significant[point:], "0")), true
+}
+
+// exactHex converts a hexadecimal floating-point string such as 0x1p4. It
+// rejects a value that a double would round.
+func exactHex(s string) (float64, bool) {
+	if !strings.ContainsAny(s, "xX") {
+		return 0, false
+	}
+	number, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	const doublePrecision = 53
+	exact, _, err := big.ParseFloat(s, 0, doublePrecision, big.ToNearestEven)
+	return number, err == nil && exact.Acc() == big.Exact && exact.Cmp(big.NewFloat(number)) == 0
 }
 
 // doubleRange reports whether 0.<significant> times ten to the power of

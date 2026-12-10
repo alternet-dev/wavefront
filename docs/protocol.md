@@ -175,7 +175,8 @@ Mechanical only — no expressions, no code. Unknown verbs are refused at load
   `1e309` or `1e-400`. If it rounds to a finite, nonzero double, Wavefront
   uses the original digits to produce the plain form. When converting from a
   string to a number, the transform accepts decimal notation with optional
-  underscore separators between digits.
+  underscore separators between digits. It also accepts a hexadecimal
+  floating-point string such as `0x1p4` if a double holds its value exactly.
 - `route` — structural, not a body verb: the internal path a version binds to
   in its layer manifest, plus the named backend a `route` override in
   `resolution.yaml` selects.

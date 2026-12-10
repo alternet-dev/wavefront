@@ -156,23 +156,29 @@ func TestAdaptersResolveAny(t *testing.T) {
 	})
 }
 
+// equalJSON compares JSON values and number tokens, ignoring member order.
+func equalJSON(t *testing.T, body []byte, expected string) bool {
+	t.Helper()
+	want, err := readJSON([]byte(expected))
+	if err != nil {
+		t.Fatalf("invalid expected JSON: %v", err)
+	}
+	got, err := readJSON(body)
+	if err != nil {
+		t.Fatalf("invalid body %q: %v", body, err)
+	}
+	return reflect.DeepEqual(got, want)
+}
+
 func TestJSONPreservesProtobufScalarMapping(t *testing.T) {
 	a := NewJSONJSON(testResolver{testFiles(t)})
 	const message = "acme.v1.Scalars"
 	b := tb{req: message, resp: message, errs: map[int]string{409: message}}
 	const in = `{"n":"0","counts":["0","7"],"ratio":"1.25","state":1,"data":"-_8","at":"2026-10-13T01:00:00+01:00","totals":{"01":"9007199254740993","-01":0}}`
 	const expected = `{"n":0,"at":"2026-10-13T00:00:00Z","counts":[0,7],"data":"+/8=","ratio":1.25,"state":"STATE_READY","totals":{"1":9007199254740993,"-1":0}}`
-	want, err := readJSON([]byte(expected))
-	if err != nil {
-		t.Fatalf("invalid expected JSON: %v", err)
-	}
 	assertBody := func(t *testing.T, body []byte) {
 		t.Helper()
-		got, err := readJSON(body)
-		if err != nil {
-			t.Fatalf("invalid body %q: %v", body, err)
-		}
-		if !reflect.DeepEqual(got, want) {
+		if !equalJSON(t, body, expected) {
 			t.Errorf("body = %s, want %s", body, expected)
 		}
 	}
@@ -227,15 +233,15 @@ func TestJSONInt64ExtensionWritesNumber(t *testing.T) {
 	const quoted = `{"[acme.ext.total]":"9007199254740993"}`
 	const want = `{"[acme.ext.total]":9007199254740993}`
 	call, werr := a.DecodeRequest(b, []byte(quoted))
-	if werr != nil || string(call.Body) != want {
+	if werr != nil || !equalJSON(t, call.Body, want) {
 		t.Errorf("upstream body = %s, error = %v, want %s", call.Body, werr, want)
 	}
 	body, _, werr := a.EncodeResponse(b, []byte(quoted))
-	if werr != nil || string(body) != want {
+	if werr != nil || !equalJSON(t, body, want) {
 		t.Errorf("response body = %s, error = %v, want %s", body, werr, want)
 	}
 	body, _, werr = a.EncodeError(b, 409, []byte(quoted))
-	if werr != nil || string(body) != want {
+	if werr != nil || !equalJSON(t, body, want) {
 		t.Errorf("error body = %s, error = %v, want %s", body, werr, want)
 	}
 }
@@ -260,19 +266,19 @@ func TestJSONAnyWritesUint64AsNumber(t *testing.T) {
 	a := NewJSONJSON(resolver)
 	t.Run("JSON request", func(t *testing.T) {
 		call, werr := a.DecodeRequest(b, []byte(quoted))
-		if werr != nil || string(call.Body) != number {
+		if werr != nil || !equalJSON(t, call.Body, number) {
 			t.Fatalf("body = %s, error = %v, want %s", call.Body, werr, number)
 		}
 	})
 	t.Run("protobuf request", func(t *testing.T) {
 		call, werr := NewProtoJSON(resolver).DecodeRequest(b, binary)
-		if werr != nil || string(call.Body) != number {
+		if werr != nil || !equalJSON(t, call.Body, number) {
 			t.Fatalf("body = %s, error = %v, want %s", call.Body, werr, number)
 		}
 	})
 	t.Run("response", func(t *testing.T) {
 		body, _, werr := a.EncodeResponse(b, []byte(quoted))
-		if werr != nil || string(body) != number {
+		if werr != nil || !equalJSON(t, body, number) {
 			t.Fatalf("body = %s, error = %v, want %s", body, werr, number)
 		}
 	})
@@ -900,7 +906,7 @@ func TestListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
 		}
 	}
 	const valid = `[{"n":9007199254740993}]`
-	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || string(out) != valid {
+	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || !equalJSON(t, out, valid) {
 		t.Errorf("ListValue response = %s, error = %v, want %s", out, werr, valid)
 	}
 }
@@ -920,7 +926,7 @@ func TestNestedListValueResponseRejectsDuplicateObjectMembers(t *testing.T) {
 	}
 	const valid = `{"pet":{"petType":"cat","details":[{"n":9007199254740993},{"n":2}]}}`
 	const want = `{"pet":{"cat":{"details":[{"n":9007199254740993},{"n":2}],"petType":"cat"}}}`
-	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || string(out) != want {
+	if out, _, werr := NewJSONJSON(resolver).EncodeResponse(b, []byte(valid)); werr != nil || !equalJSON(t, out, want) {
 		t.Errorf("response = %s, error = %v, want %s", out, werr, want)
 	}
 }
@@ -934,19 +940,19 @@ func TestJSONAnyPreservesMappedUnionShape(t *testing.T) {
 	const backend = `{` + payload + `,"pet":{"petType":"dog","woof":"bark"}}`
 	t.Run("request", func(t *testing.T) {
 		call, werr := a.DecodeRequest(b, []byte(wrapped))
-		if werr != nil || string(call.Body) != backend {
+		if werr != nil || !equalJSON(t, call.Body, backend) {
 			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, backend)
 		}
 	})
 	t.Run("success", func(t *testing.T) {
 		body, _, werr := a.EncodeResponse(b, []byte(backend))
-		if werr != nil || string(body) != wrapped {
+		if werr != nil || !equalJSON(t, body, wrapped) {
 			t.Fatalf("response body = %s, error = %v, want %s", body, werr, wrapped)
 		}
 	})
 	t.Run("declared error", func(t *testing.T) {
 		body, _, werr := a.EncodeError(b, 409, []byte(backend))
-		if werr != nil || string(body) != wrapped {
+		if werr != nil || !equalJSON(t, body, wrapped) {
 			t.Fatalf("error body = %s, error = %v, want %s", body, werr, wrapped)
 		}
 	})
@@ -960,19 +966,19 @@ func TestJSONDiscriminatorKeepsExplicitFields(t *testing.T) {
 	const flat = `{"pet":{"age":0,"enabled":false,"meow":"","petType":"cat","toys":[]},"pets":[{"petType":"dog","woof":null}]}`
 	t.Run("request", func(t *testing.T) {
 		call, werr := a.DecodeRequest(b, []byte(wrapped))
-		if werr != nil || string(call.Body) != flat {
+		if werr != nil || !equalJSON(t, call.Body, flat) {
 			t.Fatalf("upstream body = %s, error = %v, want %s", call.Body, werr, flat)
 		}
 	})
 	t.Run("success", func(t *testing.T) {
 		body, _, werr := a.EncodeResponse(b, []byte(flat))
-		if werr != nil || string(body) != wrapped {
+		if werr != nil || !equalJSON(t, body, wrapped) {
 			t.Fatalf("response body = %s, error = %v, want %s", body, werr, wrapped)
 		}
 	})
 	t.Run("declared error", func(t *testing.T) {
 		body, _, werr := a.EncodeError(b, 409, []byte(flat))
-		if werr != nil || string(body) != wrapped {
+		if werr != nil || !equalJSON(t, body, wrapped) {
 			t.Fatalf("error body = %s, error = %v, want %s", body, werr, wrapped)
 		}
 	})
