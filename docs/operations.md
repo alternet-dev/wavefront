@@ -200,8 +200,30 @@ request.
 Push the annotated `v*` tag from `trunk`. The hosted Release workflow builds
 and publishes the Linux CLI tarballs and their SHA-256 checksums, and it
 publishes the multi-architecture container image. After both are published,
-the workflow updates the Homebrew formula. The formula downloads a Linux
-archive on Linux and builds the tagged source on Apple Silicon Macs.
+the workflow queues Homebrew formula updates one at a time. The GitHub
+Release and the tap both classify any tag containing a hyphen as a
+prerelease, including `v0.11.0+build-2`. The tap skips incoming prerelease
+and malformed tags. It updates for a higher numeric version and for the
+stable release of an installed prerelease with the same numeric version.
+
+The Homebrew version check and shared queue apply to tags created from
+commits that include them. GitHub Actions reruns use the original tag's
+workflow and are available for up to 30 days after the initial run. The last
+release run before the guard, for `v0.7.4` on June 15, 2026, is outside that
+window. See the [GitHub Actions rerun rules](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+and the [last pre-guard release run](https://github.com/alternet-dev/wavefront/actions/runs/27580363595).
+
+The first publish requires an absent formula path. For later publishes,
+the workflow requires the URL and version declarations to match the
+renderer’s format, including indentation and double quotes. It reads the
+installed tag from the release archive URLs, including older macOS tarball
+URLs. The source URL and any explicit version must agree with that tag.
+Invalid Ruby syntax, unsupported URL or version declarations, disagreeing
+tags, a missing archive URL, and symlinks or unexpected path types stop the
+update before it requests tap write access. The syntax check and version
+read run without executing the formula.
+The formula downloads a Linux archive on Linux and builds the tagged source
+on Apple Silicon Macs.
 
 ### Build the CLI on macOS
 
