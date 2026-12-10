@@ -201,8 +201,11 @@ func coerce(v any, to string) (any, error) {
 	return nil, errors.New("unknown coerce target " + to)
 }
 
-// exactDecimal converts decimal notation to an exact JSON number token.
-// Nonzero values with exponents above 308 stay in exponent notation.
+// exactDecimal converts decimal notation to an exact JSON number token. The
+// token is in plain form without trailing fraction zeros, so a double written
+// with its shortest digits gets the text strconv.FormatFloat gives it. A
+// nonzero value written with an exponent keeps it when the value is outside
+// the range of a double, which also bounds the zeros that plain form adds.
 func exactDecimal(s string) (string, bool) {
 	sign := ""
 	if strings.HasPrefix(s, "-") {
@@ -210,42 +213,57 @@ func exactDecimal(s string) (string, bool) {
 	} else {
 		s = strings.TrimPrefix(s, "+")
 	}
-	var exponent int
-	var exponentText string
+	mantissa, exponent := s, ""
 	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		exponentText = s[i+1:]
-		digits := exponentText
+		mantissa, exponent = s[:i], s[i+1:]
+		digits := exponent
 		if strings.HasPrefix(digits, "+") || strings.HasPrefix(digits, "-") {
 			digits = digits[1:]
 		}
 		if digits == "" || strings.Trim(digits, "0123456789") != "" {
 			return "", false
 		}
-		// ParseInt saturates on overflow. Either bound is enough to decide
-		// whether the decimal point is past the end of the supplied digits.
-		parsed, _ := strconv.ParseInt(exponentText, 10, strconv.IntSize)
-		exponent = int(parsed)
-		s = s[:i]
 	}
-	whole, fraction, _ := strings.Cut(s, ".")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
 	digits := whole + fraction
 	if digits == "" || strings.Trim(digits, "0123456789") != "" {
 		return "", false
 	}
-	digits = strings.TrimLeft(digits, "0")
-	if digits == "" {
+	significant := strings.TrimLeft(digits, "0")
+	if significant == "" {
 		return sign + "0", true
 	}
-	if exponent <= 308 && exponent >= len(fraction)-len(digits) {
-		shift := exponent - len(fraction)
-		if shift >= 0 {
-			return sign + digits + strings.Repeat("0", shift), true
+	// The value is 0.<significant> times ten to the power of point.
+	point := len(whole) - (len(digits) - len(significant))
+	if exponent != "" {
+		shift, err := strconv.Atoi(exponent)
+		if err != nil || !doubleRange(significant, point, shift) {
+			return sign + plainDecimal(whole, fraction) + "e" + exponent, true
 		}
-		end := len(digits) + shift
-		if end > 0 && strings.TrimRight(digits[end:], "0") == "" {
-			return sign + digits[:end], true
-		}
+		point += shift
 	}
+	if point < 0 {
+		significant, point = strings.Repeat("0", -point)+significant, 0
+	} else if point > len(significant) {
+		significant += strings.Repeat("0", point-len(significant))
+	}
+	return sign + plainDecimal(significant[:point], strings.TrimRight(significant[point:], "0")), true
+}
+
+// doubleRange reports whether 0.<significant> times ten to the power of
+// point+shift is a finite, nonzero double. It bounds the power before it
+// calls ParseFloat, which does not read a long exponent to the end.
+func doubleRange(significant string, point, shift int) bool {
+	const limit = 400 // Doubles need powers from -323 to 309.
+	if shift < -limit-point || shift > limit-point {
+		return false
+	}
+	f, err := strconv.ParseFloat("0."+significant+"e"+strconv.Itoa(point+shift), 64)
+	return err == nil && f != 0
+}
+
+// plainDecimal joins the digits around a decimal point as a JSON number.
+func plainDecimal(whole, fraction string) string {
 	whole = strings.TrimLeft(whole, "0")
 	if whole == "" {
 		whole = "0"
@@ -253,8 +271,5 @@ func exactDecimal(s string) (string, bool) {
 	if fraction != "" {
 		whole += "." + fraction
 	}
-	if exponentText != "" {
-		whole += "e" + exponentText
-	}
-	return sign + whole, true
+	return whole
 }

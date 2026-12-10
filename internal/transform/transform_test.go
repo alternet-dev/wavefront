@@ -2,7 +2,13 @@ package transform
 
 import (
 	"bytes"
+	"math"
+	"math/rand/v2"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
 
 func mustDV(t *testing.T, v any) DefaultValue {
@@ -192,6 +198,82 @@ func TestCoerceKeepsExactIntegersAndNull(t *testing.T) {
 				t.Errorf("with optionalize got %s, error %v, want %s", out, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCoerceWritesDecimalsInPlainForm(t *testing.T) {
+	path := mustPath(t, "v")
+	for _, tc := range []struct{ name, target, in, want string }{
+		{"trailing zero to string", "string", `{"v":1.50}`, `{"v":"1.5"}`},
+		{"trailing zeros after an exponent to string", "string", `{"v":1.2500e1}`, `{"v":"12.5"}`},
+		{"exponent within the digits to string", "string", `{"v":1.25e1}`, `{"v":"12.5"}`},
+		{"negative exponent to string", "string", `{"v":1e-07}`, `{"v":"0.0000001"}`},
+		{"negative exponent within the digits to string", "string", `{"v":-1234.5e-2}`, `{"v":"-12.345"}`},
+		{"negative zero to string", "string", `{"v":-0.0}`, `{"v":"-0"}`},
+		{"unrounded fraction to string", "string", `{"v":0.1234567890123456789}`, `{"v":"0.1234567890123456789"}`},
+		{"unrounded exponent to string", "string", `{"v":1.234567890123456789e-3}`, `{"v":"0.001234567890123456789"}`},
+		{"value above the double range to string", "string", `{"v":1.9e308}`, `{"v":"1.9e308"}`},
+		{"trailing zero to number", "number", `{"v":"1.50"}`, `{"v":1.5}`},
+		{"negative exponent to number", "number", `{"v":"1e-07"}`, `{"v":0.0000001}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := []Op{{Kind: KindCoerce, Field: path, CoerceTo: tc.target}}
+			for side, apply := range map[string]func([]Op, []byte) ([]byte, *wireerror.Error){
+				"request": ApplyRequest, "response": ApplyResponse,
+			} {
+				out, err := apply(ops, []byte(tc.in))
+				if err != nil || string(out) != tc.want {
+					t.Errorf("%s got %s, error %v, want %s", side, out, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// strconv.ParseFloat stops reading an exponent after five digits, so leading
+// fraction zeros can make it read a huge value as an ordinary one.
+func TestCoerceDoesNotExpandHugeExponents(t *testing.T) {
+	zeros := strings.Repeat("0", 20000)
+	for _, token := range []string{
+		"0." + zeros + "1e2000001",
+		"1" + zeros + "e-2000001",
+		"1e9223372036854775807",
+		"1e-9223372036854775808",
+	} {
+		for target, body := range map[string]struct{ in, want string }{
+			"string": {`{"v":` + token + `}`, `{"v":"` + token + `"}`},
+			"number": {`{"v":"` + token + `"}`, `{"v":` + token + `}`},
+		} {
+			out, err := ApplyRequest([]Op{{Kind: KindCoerce, Field: mustPath(t, "v"), CoerceTo: target}}, []byte(body.in))
+			if err != nil || string(out) != body.want {
+				t.Errorf("to %s, exponent %s: got %d bytes, error %v, want the %d bytes it arrived as",
+					target, token[strings.Index(token, "e")+1:], len(out), err, len(body.want))
+			}
+		}
+	}
+}
+
+// A double that JSON can write in any notation becomes the text that
+// strconv.FormatFloat gives it without an exponent.
+func TestCoerceKeepsTheTextOfEveryDouble(t *testing.T) {
+	ops := []Op{{Kind: KindCoerce, Field: mustPath(t, "v"), CoerceTo: "string"}}
+	random := rand.New(rand.NewPCG(1, 2))
+	values := []float64{math.MaxFloat64, math.SmallestNonzeroFloat64, 0.1, 1e21, 1e-7, 123456.789}
+	for len(values) < 2000 {
+		v := math.Float64frombits(random.Uint64())
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			values = append(values, v)
+		}
+	}
+	for _, v := range values {
+		want := `{"v":"` + strconv.FormatFloat(v, 'f', -1, 64) + `"}`
+		for _, format := range []byte{'e', 'f', 'g'} {
+			in := `{"v":` + strconv.FormatFloat(v, format, -1, 64) + `}`
+			out, err := ApplyRequest(ops, []byte(in))
+			if err != nil || string(out) != want {
+				t.Fatalf("%s: got %s, error %v, want %s", in, out, err, want)
+			}
+		}
 	}
 }
 
