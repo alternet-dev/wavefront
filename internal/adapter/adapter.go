@@ -72,11 +72,18 @@ type ProtoJSON struct{ descriptorAdapter }
 type JSONJSON struct{ descriptorAdapter }
 
 func NewProtoJSON(r MessageResolver) *ProtoJSON {
-	return &ProtoJSON{newDescriptorAdapter(r, MediaTypeProtobuf)}
+	// The default protojson options resolve Any through the runtime registry.
+	return &ProtoJSON{descriptorAdapter{resolver: r, mediaType: MediaTypeProtobuf}}
 }
 
 func NewJSONJSON(r MessageResolver) *JSONJSON {
-	return &JSONJSON{newDescriptorAdapter(r, MediaTypeJSON)}
+	types := jsonTypeResolver{messages: r, Types: protoregistry.GlobalTypes}
+	return &JSONJSON{descriptorAdapter{
+		resolver:      r,
+		mediaType:     MediaTypeJSON,
+		jsonMarshal:   protojson.MarshalOptions{Resolver: types},
+		jsonUnmarshal: protojson.UnmarshalOptions{Resolver: types},
+	}}
 }
 
 // Both external representations use the same message descriptors and OpenAPI
@@ -86,16 +93,6 @@ type descriptorAdapter struct {
 	mediaType     string
 	jsonMarshal   protojson.MarshalOptions
 	jsonUnmarshal protojson.UnmarshalOptions
-}
-
-func newDescriptorAdapter(r MessageResolver, mediaType string) descriptorAdapter {
-	types := jsonTypeResolver{messages: r, Types: protoregistry.GlobalTypes}
-	return descriptorAdapter{
-		resolver:      r,
-		mediaType:     mediaType,
-		jsonMarshal:   protojson.MarshalOptions{Resolver: types},
-		jsonUnmarshal: protojson.UnmarshalOptions{Resolver: types},
-	}
 }
 
 // jsonTypeResolver resolves Any payloads against the binding's bundle snapshot
