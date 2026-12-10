@@ -21,20 +21,17 @@ import (
 )
 
 const workflowsDir = "../../.github/workflows"
-const releaseWorkflowFile = "publish-release.yml"
 
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		Needs       yaml.Node
-		If          string
-		Permissions map[string]string
-		Strategy    struct{ Matrix yaml.Node }
-		Steps       []struct {
+		Needs    yaml.Node
+		If       string
+		Strategy struct{ Matrix yaml.Node }
+		Steps    []struct {
 			Name, ID, Run, If, Uses string
 			Env                     map[string]string
 			With                    map[string]string
-			WorkingDirectory        string `yaml:"working-directory"`
 		}
 		Concurrency struct {
 			Group, Queue     string
@@ -1188,10 +1185,10 @@ func matrixNumericValue(value any) any {
 }
 
 func TestReleasePublishesOnLinux(t *testing.T) {
-	checkReleasePublishesOnLinux(t, readWorkflow(t, releaseWorkflowFile))
+	checkReleasePublishesOnLinux(t, readWorkflow(t, "release.yml"))
 
 	t.Run("wrong-typed runs-on", func(t *testing.T) {
-		data, err := os.ReadFile(filepath.Join(workflowsDir, releaseWorkflowFile))
+		data, err := os.ReadFile(filepath.Join(workflowsDir, "release.yml"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1213,6 +1210,19 @@ func TestReleasePublishesOnLinux(t *testing.T) {
 
 func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 	t.Helper()
+	var events map[string]yaml.Node
+	if err := workflow.On.Decode(&events); err != nil {
+		t.Fatal(err)
+	}
+	push, ok := events["push"]
+	var trigger struct{ Tags []string }
+	if !ok || push.Decode(&trigger) != nil || !slices.Equal(trigger.Tags, []string{"v*"}) {
+		t.Error("expected release workflow to run on v* tag pushes")
+	}
+	if len(events) != 1 {
+		t.Error("expected tag pushes to be the only release trigger")
+	}
+
 	matrixNode := workflow.Jobs["build-binaries"].Strategy.Matrix
 	var matrix struct {
 		Include []struct{ Goos, Target string }
@@ -1237,8 +1247,8 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 	if err := release.Needs.Decode(&needs); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(needs, []string{"verify-tag", "build", "build-binaries"}) {
-		t.Errorf("GitHub Release must depend on tag verification, image builds, and Linux CLI builds, got %v", needs)
+	if !slices.Equal(needs, []string{"manifest", "build-binaries"}) {
+		t.Errorf("GitHub Release must depend on the image and Linux CLI builds, got %v", needs)
 	}
 	for _, step := range release.Steps {
 		if step.Name == "Create or update release" {
@@ -1253,13 +1263,10 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 
 func TestGitHubReleaseClassifiesTags(t *testing.T) {
 	var script string
-	for _, step := range readWorkflow(t, releaseWorkflowFile).Jobs["gh-release"].Steps {
+	for _, step := range readWorkflow(t, "release.yml").Jobs["gh-release"].Steps {
 		if step.Name == "Create or update release" {
-			if got, want := step.Env["REF_NAME"], verifiedReleaseTag; got != want {
+			if got, want := step.Env["REF_NAME"], "${{ github.ref_name }}"; got != want {
 				t.Fatalf("GitHub Release REF_NAME = %q, want %q", got, want)
-			}
-			if got, want := step.Env["TAG_OBJECT"], "${{ needs.verify-tag.outputs.tag_object }}"; got != want {
-				t.Fatalf("GitHub Release TAG_OBJECT = %q, want %q", got, want)
 			}
 			// Keep release notes in the test directory.
 			script = strings.ReplaceAll(step.Run, "/tmp/release-notes.md", `"$PWD/release-notes.md"`)
@@ -1268,6 +1275,10 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 	}
 	if script == "" {
 		t.Fatal("expected the workflow to publish the GitHub Release")
+	}
+	scriptsDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		tag        string
@@ -1279,10 +1290,8 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 		{tag: "v0.11.0+build-2", prerelease: true},
 	} {
 		t.Run(tc.tag, func(t *testing.T) {
-			dir := taggedReleaseRepo(t)
-			runReleaseCommand(t, dir, "git", "tag", "-am", "Release annotation", tc.tag, "refs/remotes/origin/trunk")
-			runReleaseCommand(t, dir, "git", "push", "origin", "refs/tags/"+tc.tag)
-			tagObject := releaseTagObject(t, dir, tc.tag)
+			dir := t.TempDir()
+			writeReleaseFixture(t, filepath.Join(dir, "git"), "#!/bin/bash\nexit 0\n", 0o755)
 			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
 set -euo pipefail
 case "$1 $2" in
@@ -1291,11 +1300,13 @@ case "$1 $2" in
   *) exit 2 ;;
 esac
 `, 0o755)
+			if err := os.Symlink(scriptsDir, filepath.Join(dir, "scripts")); err != nil {
+				t.Fatal(err)
+			}
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME="+tc.tag, "TAG_OBJECT="+tagObject,
-				"GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
+				"REF_NAME="+tc.tag, "GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("create release: %v\n%s", err, out)
@@ -1305,30 +1316,23 @@ esac
 				!slices.Contains(args, "--verify-tag") || slices.Contains(args, "--prerelease") != tc.prerelease {
 				t.Errorf("expected release %s with prerelease=%t, got %q", tc.tag, tc.prerelease, args)
 			}
-			notes, err := os.ReadFile(filepath.Join(dir, "release-notes.md"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.HasPrefix(string(notes), "Release annotation\n") {
-				t.Errorf("release notes must start with the tag annotation, got %q", notes)
-			}
 		})
 	}
 }
 
 func TestTapPublicationRequiresHostedRelease(t *testing.T) {
-	tap := readWorkflow(t, releaseWorkflowFile).Jobs["update-tap"]
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	var needs []string
 	if err := tap.Needs.Decode(&needs); err != nil {
 		t.Fatal(err)
 	}
-	if tap.If != "" || !slices.Equal(needs, []string{"verify-tag", "manifest", "gh-release"}) {
-		t.Errorf("tap publication must follow tag verification, image, and GitHub release jobs, got needs %v with if %q", needs, tap.If)
+	if tap.If != "" || !slices.Equal(needs, []string{"manifest", "gh-release"}) {
+		t.Errorf("tap publication must follow successful image and GitHub release jobs, got needs %v with if %q", needs, tap.If)
 	}
 	for _, step := range tap.Steps {
 		if step.Name == "Render formula from release artifacts" {
-			if step.Env["COMMIT"] != verifiedReleaseCommit || !strings.Contains(step.Run, `"$COMMIT"`) {
-				t.Error("expected the tap job to render the formula with the verified tag commit")
+			if !strings.Contains(step.Run, "git rev-parse HEAD") {
+				t.Error("expected the tap job to render the formula with the checked-out tag commit")
 			}
 			return
 		}
@@ -1337,7 +1341,7 @@ func TestTapPublicationRequiresHostedRelease(t *testing.T) {
 }
 
 func TestTapPublicationIsSerializedAcrossTags(t *testing.T) {
-	tap := readWorkflow(t, releaseWorkflowFile).Jobs["update-tap"]
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	if tap.Concurrency.Group != "homebrew-wavefront-bundle" ||
 		tap.Concurrency.Queue != "max" || tap.Concurrency.CancelInProgress {
 		t.Errorf("expected one shared queue for all formula updates, got %+v", tap.Concurrency)
@@ -1345,10 +1349,10 @@ func TestTapPublicationIsSerializedAcrossTags(t *testing.T) {
 }
 
 func TestTapVersionUsesTagName(t *testing.T) {
-	tap := readWorkflow(t, releaseWorkflowFile).Jobs["update-tap"]
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	for _, step := range tap.Steps {
 		if step.ID == "tap-version" {
-			if got, want := step.Env["TAG"], verifiedReleaseTag; got != want {
+			if got, want := step.Env["TAG"], "${{ github.ref_name }}"; got != want {
 				t.Errorf("tap version check TAG = %q, want %q", got, want)
 			}
 			return
@@ -1358,7 +1362,7 @@ func TestTapVersionUsesTagName(t *testing.T) {
 }
 
 func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
-	tap := readWorkflow(t, releaseWorkflowFile).Jobs["update-tap"]
+	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	scriptsDir, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -1471,6 +1475,7 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 set -euo pipefail
 case " $* " in
   *" clone "*) mv checkout tap ;;
+  " rev-parse HEAD ") printf '%040d\n' 1 ;;
   " symbolic-ref --short HEAD ") echo main ;;
   " diff --staged --quiet ") exit 1 ;;
   " config "*|" add "*|" commit "*) ;;
@@ -1489,8 +1494,6 @@ echo 123
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("REF_NAME", tc.tag)
 			t.Setenv("TAG", tc.tag)
-			const commit = "0123456789abcdef0123456789abcdef01234567"
-			t.Setenv("COMMIT", commit)
 			t.Setenv("APP_SLUG", "test-app")
 			t.Setenv("BOT_USER_ID", "123")
 			t.Setenv("REPO", "alternet-dev/wavefront")
@@ -1589,9 +1592,6 @@ echo 123
 			if want := "  version \"" + strings.TrimPrefix(tc.tag, "v") + "\""; !strings.Contains(string(published), want) {
 				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
 			}
-			if want := `revision: "` + commit + `"`; !strings.Contains(string(published), want) {
-				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
-			}
 		})
 	}
 }
@@ -1609,12 +1609,9 @@ func TestPackageLinuxRelease(t *testing.T) {
 		}
 	}
 	var packageSteps []string
-	for _, step := range readWorkflow(t, releaseWorkflowFile).Jobs["build-binaries"].Steps {
+	for _, step := range readWorkflow(t, "release.yml").Jobs["build-binaries"].Steps {
 		switch step.Name {
 		case "Build release binary", "Package tarball":
-			if step.WorkingDirectory != "source" {
-				t.Errorf("%s must run in the verified source checkout", step.Name)
-			}
 			packageSteps = append(packageSteps, step.Run)
 		}
 	}
@@ -1654,6 +1651,7 @@ func TestPackageLinuxRelease(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Stage again from scratch so the new umask applies to every file.
 			if err := os.RemoveAll(filepath.Join(repo, "dist", stage)); err != nil {
 				t.Fatal(err)
 			}

@@ -197,57 +197,32 @@ request.
 
 ## Publishing a release
 
-Keep the legacy **Release** workflow (`.github/workflows/release.yml`)
-disabled in GitHub Actions. The repository-level setting applies to
-historical versions of the workflow. Before the first dispatch, confirm that
-any queued or running legacy jobs have finished or been canceled. The new
-**Publish release** workflow (`.github/workflows/publish-release.yml`)
-requires GitHub to report `disabled_manually` for the legacy workflow before
-either build starts.
+Push an annotated `v*` tag pointing to a commit in `trunk` history. The hosted
+Release workflow verifies that ancestry before building the Linux CLI
+tarballs or the multi-architecture container image. CI, the image build,
+and the CLI build use the Go patch version in `go.mod`.
 
-Push an annotated version tag pointing to a commit in `trunk` history. The
-tag must start with `v` followed by a digit. Subsequent characters may be
-ASCII letters, digits, `.`, `_`, `+`, `@`, or `-`. The resulting image tag
-must fit within 128 characters. To start publishing, send a `publish-release`
-repository dispatch with the tag in `client_payload.tag`.
-
-```bash
-tag=v0.8.0 # Replace with the tag you pushed.
-gh api repos/alternet-dev/wavefront/dispatches \
-  -f event_type=publish-release \
-  -f "client_payload[tag]=$tag"
-```
-
-GitHub loads the workflow from `trunk`. The workflow fetches the current
-`trunk` and tags, records the annotated tag object, and verifies its commit's
-ancestry before building the Linux CLI tarballs or the multi-architecture
-image. The verified commit supplies the source.
-The workflow's `trunk` revision supplies the pinned Dockerfile and the Go
-patch version used by CI and both release builds.
-
-The workflow queues GitHub Release updates for the same tag one at a time.
-It compares existing tarballs and SHA-256 checksum files with the rebuilt
-files. Before creating the release or uploading missing assets, it checks
-that the remote tag still points to the verified tag object. This check also
-catches an annotation change on the same commit. A lookup failure, asset
-mismatch, or failed tag check prevents the workflow from pushing image tags.
-
-The image uses the Git version tag when it is Docker-compatible. For Git tags
-containing `+` or `@`, the image tag starts with `git-` and encodes `_` as
-`__`, `+` as `_plus_`, and `@` as `_at_`. For example, `v1.2.3+build.1`
-becomes `git-v1.2.3_plus_build.1`.
-
-The manifest job refreshes `trunk` and its tags while holding the image
-publication queue. Only the highest stable version with an annotated tag on
-`trunk` is eligible for `latest`. The job checks the remote tag against the
-verified tag object again before pushing the manifest.
+The image gets a version tag. Only the highest stable version tagged on
+`trunk` is eligible for `latest`. Rerunning a release compares the published
+tarballs and SHA-256 checksum files with the rebuilt files, uploads missing
+files, and fails on any difference.
 
 After the image and GitHub Release are published, the workflow queues
 Homebrew formula updates one at a time. The image, GitHub Release, and tap
 all classify any tag containing a hyphen as a prerelease, including
-`v0.11.0+build-2`. The tap skips incoming prerelease
-and malformed tags. It updates for a higher numeric version and for the
-stable release of an installed prerelease with the same numeric version.
+`v0.11.0+build-2`. The tap skips incoming prerelease and malformed tags. It
+updates for a higher numeric version and for the stable release of an installed
+prerelease with the same numeric version.
+
+GitHub runs the Release workflow from the tagged commit. The `trunk` check,
+the `latest` rule, the Homebrew version check, and the shared queues apply only
+to tags on commits that include them. The `trunk` check catches a release
+tagged from the wrong commit by mistake. It is not an access control.
+
+GitHub Actions reruns use the original tag's workflow and are available for up
+to 30 days after the initial run. The last release run before these checks,
+for `v0.7.4` on June 15, 2026, is outside that window. See the [GitHub Actions rerun rules](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+and the [`v0.7.4` release run](https://github.com/alternet-dev/wavefront/actions/runs/27580363595).
 
 The first publish requires an absent formula path. For later publishes,
 the workflow requires the URL and version declarations to match the
