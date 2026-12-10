@@ -265,31 +265,34 @@ jobs:
           if [[ -e "$formula" ]]; then
             [[ -f "$formula" ]] || invalid_formula "expected a regular formula file"
 
-            # Check release declarations in the current and legacy renderer formats.
-            # Only archive URLs supply the installed version.
+            # Only archive URLs supply the installed version. Accept literal
+            # declarations with either quote style, whitespace, and line comments.
+            matches_literal() {
+              local pattern="^[[:blank:]]*$1([\"'])($2)([\"'])$3[[:blank:]]*(#.*)?$"
+              [[ "$line" =~ $pattern && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[3]}" ]]
+            }
             tag_text='v[0-9A-Za-z.+-]+'
             platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
-            archive="^      url \"https://github\.com/alternet-dev/wavefront/releases/download/($tag_text)/wavefront-bundle-($tag_text)-$platform\.tar\.gz\"$"
-            source_url='    url "https://github.com/alternet-dev/wavefront.git",'
-            source_tag="^        tag: \"($tag_text)\",$"
-            source_revision='^        revision: "[0-9a-f]{40}"$'
-            explicit_version='^  version "([0-9A-Za-z.+-]+)"$'
+            archive="^https://github\.com/alternet-dev/wavefront/releases/download/($tag_text)/wavefront-bundle-($tag_text)-$platform\.tar\.gz$"
+            url_text="https://[^\"'[:space:]]+"
             declaration='^[[:blank:]]*(url|version)([^[:alnum:]_]|$)'
             has_archive=false
             current_tag=
             declared_version=
             while IFS= read -r line || [[ -n "$line" ]]; do
-              if [[ "$line" =~ $archive ]]; then
+              if matches_literal 'url[[:blank:]]+' "$url_text" ''; then
+                url="${BASH_REMATCH[2]}"
+                [[ "$url" =~ $archive ]] || invalid_formula "unsupported archive URL"
                 line_tag="${BASH_REMATCH[1]}"
                 [[ "$line_tag" == "${BASH_REMATCH[2]}" ]] || invalid_formula "archive path and filename tags disagree"
                 has_archive=true
-              elif [[ "$line" == "$source_url" ]]; then
-                IFS= read -r line && [[ "$line" =~ $source_tag ]] || invalid_formula "invalid source tag"
-                line_tag="${BASH_REMATCH[1]}"
-                IFS= read -r line && [[ "$line" =~ $source_revision ]] || invalid_formula "invalid source revision"
-              elif [[ "$line" =~ $explicit_version ]]; then
+              elif matches_literal 'url[[:blank:]]+' 'https://github\.com/alternet-dev/wavefront\.git' '[[:blank:]]*,'; then
+                IFS= read -r line && matches_literal 'tag:[[:blank:]]*' "$tag_text" '[[:blank:]]*,' || invalid_formula "invalid source tag"
+                line_tag="${BASH_REMATCH[2]}"
+                IFS= read -r line && matches_literal 'revision:[[:blank:]]*' '[0-9a-f]{40}' '' || invalid_formula "invalid source revision"
+              elif matches_literal 'version[[:blank:]]+' '[0-9A-Za-z.+-]+' ''; then
                 [[ -z "$declared_version" ]] || invalid_formula "multiple version declarations"
-                declared_version="${BASH_REMATCH[1]}"
+                declared_version="${BASH_REMATCH[2]}"
                 continue
               elif [[ "$line" =~ $declaration ]]; then
                 invalid_formula "unsupported URL or version declaration"
