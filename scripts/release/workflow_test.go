@@ -1708,6 +1708,10 @@ func TestPackageLinuxRelease(t *testing.T) {
 				}
 				writeReleaseFixture(t, filepath.Join(download, name), string(data), 0o644)
 			}
+			// Make the downloaded archive the only copy available to shasum.
+			if err := os.Remove(archivePath); err != nil {
+				t.Fatal(err)
+			}
 			runReleaseCommand(t, download, "shasum", "-a", "256", "-c", archive+".sha256")
 			runReleaseCommand(t, download, "tar", "-xzf", archive)
 			for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE"} {
