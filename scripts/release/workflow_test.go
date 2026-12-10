@@ -662,12 +662,15 @@ func TestWorkflowRunnerLabelsAtSearchLimit(t *testing.T) {
 	}{
 		{"literal runner", "ubuntu-latest", "ubuntu-latest, macos-latest, false", "", []string{"later"}, ""},
 		{"static Linux label", "${{ matrix.runner }}", "ubuntu-latest", "", []string{"later"}, ""},
-		{"excluded macOS label and wrong type", "${{ matrix.runner }}", "ubuntu-latest, macos-latest, false", "", []string{"build", "later"}, "runs-on"},
+		{"excluded macOS label and wrong type", "${{ matrix.runner }}", "ubuntu-latest, macos-latest, false", "", []string{"later"}, ""},
 		{"include for an unrelated property", "${{ matrix.runner }}", "ubuntu-latest", "        include: [{label: windows-latest}, {label: ubuntu-latest}]\n", []string{"later"}, ""},
-		{"included label", "${{ matrix.label }}", "ubuntu-latest", "        include: [{label: windows-latest}, {label: ubuntu-latest}]\n", []string{"build", "later"}, ""},
+		{"overwritten included values", "${{ matrix.label }}", "ubuntu-latest", "        include: [{label: windows-latest}, {label: false}, {label: ubuntu-latest}]\n", []string{"later"}, ""},
+		{"late matching include is overwritten", "${{ matrix.label }}", "ubuntu-latest", "        include: [{target: c, label: windows-latest}, {label: ubuntu-latest}]\n", []string{"later"}, ""},
+		{"late matching values reach runs-on", "${{ matrix.label }}", "ubuntu-latest", "        include: [{target: c, label: windows-latest}, {target: d, label: false}, {target: a, label: ubuntu-latest}]\n", []string{"build", "later"}, "runs-on"},
+		{"unmatched include creates a standalone job", "${{ matrix.label }}", "ubuntu-latest", "        include: [{target: b, label: windows-latest}, {label: ubuntu-latest}]\n", []string{"build", "later"}, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// The target values require more visits than the search allows.
+			// Put the exceptional targets after thousands of equivalent choices.
 			data := fmt.Sprintf(`
 jobs:
   build:
@@ -675,7 +678,7 @@ jobs:
     strategy:
       matrix:
         runner: [%s]
-        target: [%sa]
+        target: [%sc, d]
         exclude:
           - {target: b}
           - {runner: macos-latest}
