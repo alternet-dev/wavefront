@@ -44,6 +44,8 @@ The bundle root reserves the `.wavefront-tmp-` prefix for staging entries.
 `add` rejects new versions with that prefix. Loading, editing, and packing
 skip those entries unless the entry is a directory with its own
 `versions.yaml` at the top level, which identifies an existing layer.
+Private CLI staging directories use the `.wavefront-tmp-stage-` name
+prefix and are skipped when the reader lacks access to inspect them.
 
 Per-version proto packages are version-namespaced (the `wavefront.gen.v<version>`
 convention) so layers are disjoint by construction. `bundle.Load` additionally

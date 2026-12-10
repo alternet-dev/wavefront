@@ -158,7 +158,9 @@ request.
   mechanics apply.
 - **Add a new contract version.** Generate a new layer with
   `wavefront-bundle add`, commit, redeploy. `add` never rewrites existing
-  layers — old versions keep working untouched.
+  layers by default. Replacing a draft layer with `add --force` requires
+  atomic directory exchange on the bundle filesystem, supported on Linux
+  and macOS.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
   transform override in `resolution.yaml` targeting the next newer version.
   It preserves existing overrides and comments. Fill the request and response
@@ -167,7 +169,14 @@ request.
   layer and its overrides from `resolution.yaml`. If a remaining override
   targets that version through `transform.target`, the command identifies
   the override so you can change it before retrying. Both commands validate
-  the proposed bundle before publishing their edits.
+  the proposed bundle before publishing their edits and preserve the mode,
+  owner, and group of an existing `resolution.yaml` on Unix. Save manual
+  routing edits before running either command. If the command detects a
+  newer save during validation, it asks you to retry with the current file.
+  Removal publishes the manifest first. If interrupted before the layer
+  moves, run `remove` again to finish. Until then the version being removed
+  uses the default backend. When cleanup fails after publication, the
+  error names the staging directory that still needs cleanup.
 - **Route a version to a legacy backend.** Add the legacy backend to
   `WAVEFRONT_TARGETS`, then put a `route` override for that version in
   `resolution.yaml` selecting the named target. Other versions are

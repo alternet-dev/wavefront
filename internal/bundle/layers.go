@@ -11,6 +11,9 @@ import (
 // TemporaryEntryPrefix is reserved for staging files and backing up layers.
 const TemporaryEntryPrefix = ".wavefront-tmp-"
 
+// StagingDirectoryPrefix identifies private work directories made by the CLI.
+const StagingDirectoryPrefix = TemporaryEntryPrefix + "stage-"
+
 // IsTemporaryEntry identifies a staging entry at the bundle root. A directory
 // with its own manifest is a layer even if it predates the reserved prefix.
 // lstat checks for that manifest relative to the directory.
@@ -22,7 +25,8 @@ func IsTemporaryEntry(entry fs.DirEntry, lstat func(string) error) (bool, error)
 		return true, nil
 	}
 	err := lstat(fileVersions)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) ||
+		(strings.HasPrefix(entry.Name(), StagingDirectoryPrefix) && errors.Is(err, fs.ErrPermission)) {
 		return true, nil
 	}
 	return false, err

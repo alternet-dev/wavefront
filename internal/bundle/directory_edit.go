@@ -1,10 +1,20 @@
 package bundle
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"slices"
 )
+
+// LockDirectoryForEdit serializes bundle mutations before they read live state.
+func LockDirectoryForEdit(dir string) (func(), error) {
+	unlock, err := lockDirectory(dir, true)
+	if err != nil {
+		return nil, fmt.Errorf("lock bundle directory for edit: %w", err)
+	}
+	return unlock, nil
+}
 
 // ValidateDirectoryEdit checks the effect of replacing resolution.yaml and
 // omitting a layer before those changes are published. A nil resolution or

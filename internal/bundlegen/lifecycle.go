@@ -21,6 +21,12 @@ const resolutionName = "resolution.yaml"
 
 // Retire appends a transform override targeting the immediate newer layer.
 func Retire(bundleDir, version string) error {
+	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	layers, err := bundle.DirectoryLayers(bundleDir)
 	if err != nil {
 		return err
@@ -65,6 +71,12 @@ func Retire(bundleDir, version string) error {
 // Remove deletes the oldest layer and its overrides, provided at least one
 // layer remains and no remaining transform targets the removed version.
 func Remove(bundleDir, version string) error {
+	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	layers, err := bundle.DirectoryLayers(bundleDir)
 	if err != nil {
 		return err
@@ -96,7 +108,43 @@ func Remove(bundleDir, version string) error {
 		kept = append(kept, entry)
 	}
 	resolution.overrides.Content = kept
-	return resolution.apply(bundleDir, version, len(kept) != len(entries))
+	changed := len(kept) != len(entries)
+	if changed {
+		for _, document := range resolution.documents {
+			restoreYAMLAnchors(document, make(map[string]*yaml.Node), false)
+		}
+	}
+	return resolution.apply(bundleDir, version, changed)
+}
+
+// restoreYAMLAnchors moves a missing definition to its first remaining alias.
+// Track the active definition by name to respect anchors that are redefined.
+func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bool) *yaml.Node {
+	original := node
+	if node.Kind == yaml.AliasNode {
+		if anchors[node.Value] == node.Alias {
+			return node
+		}
+		original = node.Alias
+		definition := *original
+		definition.HeadComment = node.HeadComment
+		definition.LineComment = node.LineComment
+		definition.FootComment = node.FootComment
+		node, clone = &definition, true
+	} else if clone {
+		cloned := *node
+		node = &cloned
+	}
+	if original.Anchor != "" {
+		anchors[original.Anchor] = original
+	}
+	if clone {
+		node.Content = slices.Clone(original.Content)
+	}
+	for i, child := range original.Content {
+		node.Content[i] = restoreYAMLAnchors(child, anchors, clone)
+	}
+	return node
 }
 
 type overrideReference struct {
@@ -118,26 +166,58 @@ func readOverrideReference(node *yaml.Node) (overrideReference, error) {
 type resolutionDocument struct {
 	documents []*yaml.Node
 	overrides *yaml.Node
-	fileMode  *fs.FileMode
+	original  resolutionFile
 }
 
-func readResolution(dir string) (resolutionDocument, error) {
-	var result resolutionDocument
-	file, err := os.Open(filepath.Join(dir, resolutionName))
+type resolutionFile struct {
+	data []byte
+	info fs.FileInfo
+}
+
+func snapshotResolution(path string) (resolutionFile, error) {
+	file, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return parseResolution(strings.NewReader("version: 1\n"))
+		return resolutionFile{}, nil
 	}
 	if err != nil {
-		return result, fmt.Errorf("read resolution.yaml: %w", err)
+		return resolutionFile{}, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return result, fmt.Errorf("stat resolution.yaml: %w", err)
+		return resolutionFile{}, err
 	}
-	result, err = parseResolution(file)
-	mode := info.Mode().Perm()
-	result.fileMode = &mode
+	data, err := io.ReadAll(file)
+	return resolutionFile{data, info}, err
+}
+
+func (r resolutionFile) checkCurrent(path string) error {
+	current, err := snapshotResolution(path)
+	if err != nil {
+		return fmt.Errorf("recheck resolution.yaml: %w", err)
+	}
+	if r.info == nil && current.info == nil {
+		return nil
+	}
+	if r.info != nil && current.info != nil && os.SameFile(r.info, current.info) &&
+		r.info.Mode() == current.info.Mode() && r.info.ModTime().Equal(current.info.ModTime()) &&
+		sameOwner(r.info, current.info) && bytes.Equal(r.data, current.data) {
+		return nil
+	}
+	return errors.New("resolution.yaml changed during the bundle edit; retry with the current file")
+}
+
+func readResolution(dir string) (resolutionDocument, error) {
+	original, err := snapshotResolution(filepath.Join(dir, resolutionName))
+	if err != nil {
+		return resolutionDocument{}, fmt.Errorf("read resolution.yaml: %w", err)
+	}
+	raw := original.data
+	if original.info == nil {
+		raw = []byte("version: 1\n")
+	}
+	result, err := parseResolution(bytes.NewReader(raw))
+	result.original = original
 	return result, err
 }
 
@@ -208,7 +288,7 @@ func yamlField(node *yaml.Node, key string, visited map[*yaml.Node]bool) *yaml.N
 	return nil
 }
 
-func (r resolutionDocument) apply(dir, removedLayer string, changed bool) error {
+func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err error) {
 	var raw []byte
 	if changed {
 		var out bytes.Buffer
@@ -227,68 +307,122 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) error 
 	if err := bundle.ValidateDirectoryEdit(dir, raw, removedLayer); err != nil {
 		return err
 	}
+	if changed && removedLayer != "" {
+		// The intermediate state must also load if the process stops
+		// after publishing resolution.yaml and before moving the layer.
+		if err := bundle.ValidateDirectoryEdit(dir, raw, ""); err != nil {
+			return fmt.Errorf("validate resolution before removing layer: %w", err)
+		}
+	}
 
-	var stagedFile string
+	stage, err := makeStagingDirectory(dir)
+	if err != nil {
+		return fmt.Errorf("stage bundle edit: %w", err)
+	}
+	keepStage := false
+	defer func() {
+		if !keepStage {
+			err = errors.Join(err, cleanStage(stage))
+		}
+	}()
+	var replacement resolutionFile
 	if changed {
-		stage, err := makeStagingDirectory(dir)
+		replacement, err = r.original.stage(filepath.Join(stage, resolutionName), raw)
 		if err != nil {
-			return fmt.Errorf("stage resolution.yaml: %w", err)
-		}
-		defer os.RemoveAll(stage)
-		stagedFile = filepath.Join(stage, resolutionName)
-		mode := fs.FileMode(0o644)
-		if r.fileMode != nil {
-			mode = *r.fileMode
-		}
-		if err := os.WriteFile(stagedFile, raw, mode); err != nil {
-			return fmt.Errorf("write staged resolution.yaml: %w", err)
-		}
-		if r.fileMode != nil {
-			if err := os.Chmod(stagedFile, mode); err != nil {
-				return fmt.Errorf("preserve resolution.yaml permissions: %w", err)
-			}
+			return err
 		}
 	}
+	keepStage, err = publishDirectoryEdit(dir, stage, removedLayer, r.original, replacement)
+	return err
+}
 
-	publish := func() error {
-		if stagedFile != "" {
-			if err := os.Rename(stagedFile, filepath.Join(dir, resolutionName)); err != nil {
-				return fmt.Errorf("publish resolution.yaml: %w", err)
-			}
+func (r resolutionFile) stage(path string, raw []byte) (resolutionFile, error) {
+	mode := fs.FileMode(0o644)
+	if r.info != nil {
+		mode = 0o600
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return resolutionFile{}, fmt.Errorf("create staged resolution.yaml: %w", err)
+	}
+	defer file.Close()
+	if _, err := file.Write(raw); err != nil {
+		return resolutionFile{}, fmt.Errorf("write staged resolution.yaml: %w", err)
+	}
+	if r.info != nil {
+		if err := preserveOwner(file, r.info); err != nil {
+			return resolutionFile{}, fmt.Errorf("preserve resolution.yaml owner and group: %w", err)
 		}
-		return nil
+		if err := file.Chmod(r.info.Mode()); err != nil {
+			return resolutionFile{}, fmt.Errorf("preserve resolution.yaml permissions: %w", err)
+		}
 	}
-	if removedLayer != "" {
-		return withLayerBackup(filepath.Join(dir, removedLayer), publish)
+	info, err := file.Stat()
+	if err != nil {
+		return resolutionFile{}, fmt.Errorf("stat staged resolution.yaml: %w", err)
 	}
-	return publish()
+	if err := file.Close(); err != nil {
+		return resolutionFile{}, fmt.Errorf("close staged resolution.yaml: %w", err)
+	}
+	return resolutionFile{raw, info}, nil
+}
+
+// publishDirectoryEdit keeps the backup on disk if restoring resolution fails.
+func publishDirectoryEdit(dir, stage, removedLayer string, original, replacement resolutionFile) (bool, error) {
+	path := filepath.Join(dir, resolutionName)
+	previous := filepath.Join(stage, "previous-resolution.yaml")
+	if removedLayer != "" && replacement.info != nil && original.info != nil {
+		if err := os.Link(path, previous); err != nil {
+			return false, fmt.Errorf("back up resolution.yaml: %w", err)
+		}
+	}
+	if err := original.checkCurrent(path); err != nil {
+		return false, err
+	}
+	if replacement.info != nil {
+		if err := os.Rename(filepath.Join(stage, resolutionName), path); err != nil {
+			return false, fmt.Errorf("publish resolution.yaml: %w", err)
+		}
+	}
+	if removedLayer == "" {
+		return false, nil
+	}
+	if replacement.info != nil {
+		// An editor may have saved a new override since the manifest rename.
+		if err := replacement.checkCurrent(path); err != nil {
+			return false, err
+		}
+	}
+	err := os.Rename(filepath.Join(dir, removedLayer), filepath.Join(stage, "layer"))
+	if err == nil {
+		return false, nil
+	}
+	err = fmt.Errorf("move removed layer %q into staging: %w", removedLayer, err)
+	if replacement.info == nil {
+		return false, err
+	}
+	restoreErr := replacement.checkCurrent(path)
+	if restoreErr == nil {
+		if original.info == nil {
+			restoreErr = os.Remove(path)
+		} else {
+			restoreErr = os.Rename(previous, path)
+		}
+	}
+	if restoreErr != nil {
+		return true, errors.Join(err, fmt.Errorf("restore resolution.yaml (staging directory %s): %w", stage, restoreErr))
+	}
+	return false, err
 }
 
 func makeStagingDirectory(bundleDir string) (string, error) {
-	dir := filepath.Join(bundleDir, bundle.TemporaryEntryPrefix+rand.Text())
-	// Readers of the bundle must be able to check the directory for a manifest.
-	return dir, os.Mkdir(dir, 0o755)
+	dir := filepath.Join(bundleDir, bundle.StagingDirectoryPrefix+rand.Text())
+	return dir, os.Mkdir(dir, 0o700)
 }
 
-// withLayerBackup makes the old layer recoverable until the new state is
-// published. Leave the backup available if restoration itself fails.
-func withLayerBackup(layer string, publish func() error) error {
-	dir, err := makeStagingDirectory(filepath.Dir(layer))
-	if err != nil {
-		return fmt.Errorf("stage layer backup: %w", err)
+func cleanStage(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clean up bundle staging directory %s: %w", dir, err)
 	}
-	backup := filepath.Join(dir, "layer")
-	if err := os.Rename(layer, backup); err != nil {
-		_ = os.RemoveAll(dir)
-		return fmt.Errorf("back up layer: %w", err)
-	}
-	if err := publish(); err != nil {
-		if restoreErr := os.Rename(backup, layer); restoreErr != nil {
-			return errors.Join(err, fmt.Errorf("restore layer from %s: %w", backup, restoreErr))
-		}
-		_ = os.RemoveAll(dir)
-		return err
-	}
-	_ = os.RemoveAll(dir)
 	return nil
 }

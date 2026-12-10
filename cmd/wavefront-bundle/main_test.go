@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -112,12 +113,23 @@ func TestRunAddForceOverwritesExistingLayer(t *testing.T) {
 		t.Fatalf("pre-condition violated: first add already contains /v3/ping:\n%s", pre)
 	}
 
-	if code := run([]string{"add", "--force", "--openapi", in2, "--bundle", bundleDir}, io.Discard); code != 0 {
-		t.Fatalf("add --force: exit %d, want 0", code)
-	}
+	var stderr bytes.Buffer
+	code := run([]string{"add", "--force", "--openapi", in2, "--bundle", bundleDir}, &stderr)
 	post, err := os.ReadFile(versionsPath)
 	if err != nil {
 		t.Fatalf("read versions.yaml after force re-add: %v", err)
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		if code == 0 || !strings.Contains(stderr.String(), "atomic directory exchange is unsupported") {
+			t.Errorf("add --force: exit %d, output %s", code, stderr.String())
+		}
+		if !bytes.Equal(post, pre) {
+			t.Error("failed replacement changed the layer")
+		}
+		return
+	}
+	if code != 0 {
+		t.Fatalf("add --force: exit %d, output %s", code, stderr.String())
 	}
 	if !strings.Contains(string(post), "/v3/ping") {
 		t.Errorf("force re-add did not replace the layer; /v3/ping missing from versions.yaml:\n%s", post)

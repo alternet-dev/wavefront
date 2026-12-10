@@ -1,11 +1,13 @@
 package bundlegen_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1338,9 +1340,8 @@ const sampleOpenAPIExtraRoute = `{
 }`
 
 // TestAddForceOverwritesExistingVersion is the inverse of
-// TestAddRefusesToOverwriteAnExistingVersion: with force=true, a second
-// Add against the same info.version replaces the existing layer dir,
-// and the new content is what's on disk.
+// TestAddForceOverwritesExistingVersion checks that replacement publishes
+// the new layer or preserves the original when atomic exchange is unavailable.
 func TestAddForceOverwritesExistingVersion(t *testing.T) {
 	in1 := writeOpenAPI(t, sampleOpenAPI)
 	in2 := writeOpenAPI(t, sampleOpenAPIExtraRoute)
@@ -1358,13 +1359,22 @@ func TestAddForceOverwritesExistingVersion(t *testing.T) {
 		t.Fatalf("pre-condition violated: first add already contains /v3/ping:\n%s", pre)
 	}
 
-	// Force-overwrite with the two-route OpenAPI.
-	if err := bundlegen.Add(in2, bundleDir, true); err != nil {
-		t.Fatalf("second Add with force=true: %v", err)
-	}
+	replaceErr := bundlegen.Add(in2, bundleDir, true)
 	post, err := os.ReadFile(versionsPath)
 	if err != nil {
 		t.Fatalf("read versions.yaml after force re-add: %v", err)
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		if replaceErr == nil || !strings.Contains(replaceErr.Error(), "atomic directory exchange is unsupported") {
+			t.Errorf("replacement error = %v, want unsupported atomic exchange", replaceErr)
+		}
+		if !bytes.Equal(post, pre) {
+			t.Error("failed replacement changed the layer")
+		}
+		return
+	}
+	if replaceErr != nil {
+		t.Fatalf("second Add with force=true: %v", replaceErr)
 	}
 	if !strings.Contains(string(post), "/v3/ping") {
 		t.Errorf("force re-add did not replace the layer; /v3/ping missing from versions.yaml:\n%s", post)

@@ -425,7 +425,16 @@ func renderVersionsYAML(version string, entries []contractEntry) (string, error)
 }
 
 // writeLayer stages a complete layer before publishing it to the bundle.
-func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, versions, discriminators string, force bool) error {
+func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, versions, discriminators string, force bool) (err error) {
+	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
+		return fmt.Errorf("create bundle directory: %w", err)
+	}
+	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	layerDir := filepath.Join(bundleDir, version)
 	info, err := os.Lstat(layerDir)
 	exists := err == nil
@@ -439,14 +448,11 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("stat %s: %w", layerDir, err)
 	}
-	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
-		return fmt.Errorf("create bundle directory: %w", err)
-	}
 	stage, err := makeStagingDirectory(bundleDir)
 	if err != nil {
 		return fmt.Errorf("stage layer: %w", err)
 	}
-	defer os.RemoveAll(stage)
+	defer func() { err = errors.Join(err, cleanStage(stage)) }()
 	stagedLayer := filepath.Join(stage, "layer")
 	if err := os.Mkdir(stagedLayer, 0o755); err != nil {
 		return fmt.Errorf("create staged layer: %w", err)
@@ -469,16 +475,17 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 			return fmt.Errorf("write staged %s: %w", file.name, err)
 		}
 	}
-	publish := func() error {
-		if err := os.Rename(stagedLayer, layerDir); err != nil {
-			return fmt.Errorf("publish layer %q: %w", version, err)
+	if exists {
+		if err := exchangeLayers(stagedLayer, layerDir); err != nil {
+			return fmt.Errorf("replace layer %q atomically: %w", version, err)
 		}
+		// The old layer is now inside stage and can be removed safely.
 		return nil
 	}
-	if exists {
-		return withLayerBackup(layerDir, publish)
+	if err := os.Rename(stagedLayer, layerDir); err != nil {
+		return fmt.Errorf("publish layer %q: %w", version, err)
 	}
-	return publish()
+	return nil
 }
 
 // safeLayerName reports whether name is usable as a single path segment: a

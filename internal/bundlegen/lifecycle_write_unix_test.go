@@ -10,7 +10,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -108,5 +110,215 @@ func TestLifecycleWriteLimitHelper(t *testing.T) {
 	}
 	if !errors.Is(err, unix.EFBIG) {
 		t.Fatalf("%s error = %v, want file size limit error", operation, err)
+	}
+}
+
+func TestLifecycleRetirePreservesOperatorEdit(t *testing.T) {
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	openapi := filepath.Join(dir, "1.0.0", "openapi.json")
+	raw := readLifecycleFile(t, openapi)
+	if err := os.Remove(openapi); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(openapi, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, dir, "version: 1\n")
+	result := make(chan error, 1)
+	go func() { result <- bundlegen.Retire(dir, "1.0.0") }()
+	var fd int
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		fd, err = unix.Open(openapi, unix.O_WRONLY|unix.O_NONBLOCK, 0)
+		if err == nil {
+			break
+		}
+		select {
+		case retireErr := <-result:
+			t.Fatalf("Retire stopped before validation: %v", retireErr)
+		default:
+		}
+		if !errors.Is(err, unix.ENXIO) || time.Now().After(deadline) {
+			t.Fatalf("wait for validation to open layer: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	file := os.NewFile(uintptr(fd), openapi)
+	defer file.Close()
+	const saved = "# operator edit\nversion: 1\n"
+	bundletest.WriteResolution(t, dir, saved)
+	if _, err := file.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "resolution.yaml changed") {
+			t.Errorf("Retire returned %v, want a resolution conflict", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Retire did not return")
+	}
+	if got := string(readLifecycleFile(t, filepath.Join(dir, "resolution.yaml"))); got != saved {
+		t.Errorf("operator edit was overwritten: %q", got)
+	}
+}
+
+func TestLifecyclePreservesResolutionOwnership(t *testing.T) {
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	bundletest.WriteResolution(t, dir, "version: 1\n")
+	path := filepath.Join(dir, "resolution.yaml")
+	var original unix.Stat_t
+	if err := unix.Stat(path, &original); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := 65534, 65534
+	if os.Geteuid() != 0 {
+		groups, err := os.Getgroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		group := slices.IndexFunc(groups, func(group int) bool { return group != int(original.Gid) })
+		if group < 0 {
+			t.Skip("test requires a supplementary group or root")
+		}
+		uid, gid = -1, groups[group]
+	}
+	if err := os.Chown(path, uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(path, &original); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Retire(dir, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	var got unix.Stat_t
+	if err := unix.Stat(path, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Uid != original.Uid || got.Gid != original.Gid || got.Mode != original.Mode {
+		t.Errorf("resolution owner, group or mode changed: before %d:%d %o, after %d:%d %o",
+			original.Uid, original.Gid, original.Mode, got.Uid, got.Gid, got.Mode)
+	}
+}
+
+func TestLifecycleReportsBackupCleanupFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions must prevent cleanup")
+	}
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	protected := filepath.Join(dir, "1.0.0", "read-only")
+	if err := os.Mkdir(protected, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(protected, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(protected, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stages, err := filepath.Glob(filepath.Join(dir, bundle.TemporaryEntryPrefix+"*", "layer", "read-only"))
+		if err != nil {
+			t.Error(err)
+		}
+		for _, path := range append(stages, protected) {
+			if err := os.Chmod(path, 0o755); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Error(err)
+			}
+		}
+	})
+	if err := bundlegen.Remove(dir, "1.0.0"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Remove returned %v, want backup cleanup permission error", err)
+	}
+	if _, err := bundle.Load(dir); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestLifecycleIgnoresInaccessibleStagingDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions must prevent traversal")
+	}
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"leftover")
+	if err := os.Mkdir(stage, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(stage, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := bundle.Load(dir); err != nil {
+		t.Errorf("Load: %v", err)
+	}
+	if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "bundle.tar.gz")); err != nil {
+		t.Errorf("Pack: %v", err)
+	}
+}
+
+func TestLifecycleLoadsWhileLayersChange(t *testing.T) {
+	dir := t.TempDir()
+	const first, second = "/v3/echo", "/v3/updated"
+	addLifecycleLayer(t, dir, "1.0.0", first)
+	addLifecycleLayer(t, dir, "2.0.0", first)
+	bundletest.WriteResolution(t, dir, "version: 1\noverrides: [{contract_version: 1.0.0, route: {target: partner-backend}}]\n")
+	inputs := []string{lifecycleOpenAPI(t, "2.0.0", first), lifecycleOpenAPI(t, "2.0.0", second)}
+
+	stop, started := make(chan struct{}), make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		close(started)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			b, err := bundle.Load(dir)
+			if err != nil {
+				t.Errorf("load during lifecycle changes: %v", err)
+				return
+			}
+			if c, ok := b.Lookup(first, "POST", "1.0.0"); ok && c.Target() != "partner-backend" {
+				t.Error("the oldest layer lost its route before removal")
+				return
+			}
+			_, foundFirst := b.Lookup(first, "POST", "2.0.0")
+			_, foundSecond := b.Lookup(second, "POST", "2.0.0")
+			if foundFirst == foundSecond {
+				t.Error("expected one complete replacement generation")
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-finished
+	}()
+	<-started
+	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		if err := bundlegen.Add(inputs[i%2], dir, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

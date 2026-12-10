@@ -353,3 +353,69 @@ func TestLifecycleLoadsLegacyRouteWithLeadingSpace(t *testing.T) {
 		t.Error("bundle did not bind the legacy route after trimming leading space")
 	}
 }
+
+func TestLifecycleRemovePreservesSharedAnchors(t *testing.T) {
+	dir := t.TempDir()
+	for _, version := range []string{"1.0.0", "2.0.0", "3.0.0"} {
+		addLifecycleLayer(t, dir, version, "/v3/echo")
+	}
+	bundletest.WriteResolution(t, dir, `version: 1
+overrides:
+  - contract_version: "1.0.0"
+    route: &shared {target: partner-backend}
+  - contract_version: "2.0.0"
+    tenant: partner
+    route: *shared # shared route
+  - contract_version: "3.0.0"
+    route: *shared
+`)
+	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := bundle.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"2.0.0", "3.0.0"} {
+		c, ok := b.Lookup("/v3/echo", "POST", version, bundle.Selectors{Tenant: "partner"})
+		if !ok || c.Target() != "partner-backend" {
+			t.Errorf("version %s lost the shared route", version)
+		}
+	}
+	if c, ok := b.Lookup("/v3/echo", "POST", "2.0.0"); !ok || c.Target() != "" {
+		t.Error("the shared route escaped its tenant selector")
+	}
+	raw := readLifecycleFile(t, filepath.Join(dir, "resolution.yaml"))
+	for _, want := range []string{"&shared", "*shared", "# shared route"} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("resolution lost %q", want)
+		}
+	}
+}
+
+func TestLifecycleConcurrentRetire(t *testing.T) {
+	dir := t.TempDir()
+	versions := []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.0.0", "6.0.0"}
+	for _, version := range versions {
+		addLifecycleLayer(t, dir, version, "/v3/echo")
+	}
+	start := make(chan struct{})
+	results := make(chan error, len(versions)-1)
+	for _, version := range versions[:len(versions)-1] {
+		go func() {
+			<-start
+			results <- bundlegen.Retire(dir, version)
+		}()
+	}
+	close(start)
+	for range len(versions) - 1 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	for i, version := range versions[:len(versions)-1] {
+		if got := resolutionTransformFor(t, dir, version).Target; got != versions[i+1] {
+			t.Errorf("retirement of %s targets %s, want %s", version, got, versions[i+1])
+		}
+	}
+}

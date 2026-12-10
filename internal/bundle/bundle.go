@@ -470,7 +470,22 @@ func Load(bundlePath string) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	return load(source, bundlePath)
+	if _, directory := source.(directorySource); !directory {
+		return load(source, bundlePath)
+	}
+	unlock, err := lockDirectory(bundlePath, false)
+	if err != nil {
+		return nil, &ReadError{File: bundlePath, Err: err}
+	}
+	defer unlock()
+
+	b, err := load(source, bundlePath)
+	// On Windows a removal can finish between discovering a layer and
+	// opening its files. Discover the live layers again if that happens.
+	if errors.Is(err, fs.ErrNotExist) {
+		return load(source, bundlePath)
+	}
+	return b, err
 }
 
 func load(source bundleSource, bundlePath string) (*Bundle, error) {
