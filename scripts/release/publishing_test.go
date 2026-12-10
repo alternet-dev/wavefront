@@ -191,14 +191,16 @@ func shellWords(instruction string) []string {
 
 // instructions splits a Dockerfile into the fields of each instruction. It drops
 // comments and heredoc bodies and joins continued lines. A heredoc opens at a
-// word of a RUN, COPY or ADD instruction that starts with <<, as in BuildKit.
+// word of a RUN, COPY or ADD instruction that starts with <<, or with a file
+// descriptor number and <<, as in BuildKit. The shell removes quotes and
+// backslashes from the delimiter, so <<"EOF" and <<\EOF both end at EOF.
 func instructions(dockerfile string) [][]string {
 	type heredoc struct {
 		end  string
 		tabs bool
 	}
 	opening := regexp.MustCompile(`^[0-9]*<<(-?)([^<]+)$`)
-	unquote := strings.NewReplacer(`'`, "", `"`, "")
+	unquote := strings.NewReplacer(`'`, "", `"`, "", `\`, "")
 	var parsed [][]string
 	var bodies []heredoc
 	instruction := ""
@@ -285,8 +287,14 @@ RUN cat <<END-SCRIPT
 FROM hidden:6
 END-SCRIPT
 FROM dashed:7
+RUN cat <<\EOF 3<<FD
+FROM escaped:8
+EOF
+FROM descriptor:9
+FD
+FROM after:10
 `
-	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3", "quoted:5", "dashed:7"}; !slices.Equal(got, want) {
+	if got, want := baseImages(dockerfile), []string{"golang:1", "certs:2", "tools:4", "runtime:3", "quoted:5", "dashed:7", "after:10"}; !slices.Equal(got, want) {
 		t.Errorf("base images = %q, want %q", got, want)
 	}
 }
