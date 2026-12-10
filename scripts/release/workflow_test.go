@@ -1247,8 +1247,13 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 	if err := release.Needs.Decode(&needs); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(needs, []string{"manifest", "build-binaries"}) {
+	if !slices.Equal(needs, []string{"build", "build-binaries"}) {
 		t.Errorf("GitHub Release must depend on the image and Linux CLI builds, got %v", needs)
+	}
+	manifest := workflow.Jobs["manifest"]
+	var manifestNeeds []string
+	if err := manifest.Needs.Decode(&manifestNeeds); err != nil || !slices.Equal(manifestNeeds, []string{"build", "gh-release"}) || manifest.If != "" {
+		t.Errorf("image tags must wait for the image builds and successful GitHub Release asset checks, got needs %v with if %q (%v)", manifestNeeds, manifest.If, err)
 	}
 	for _, step := range release.Steps {
 		if step.Name == "Create or update release" {
@@ -1269,7 +1274,7 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 				t.Fatalf("GitHub Release REF_NAME = %q, want %q", got, want)
 			}
 			// Keep release notes in the test directory.
-			script = strings.ReplaceAll(step.Run, "/tmp/release-notes.md", `"$PWD/release-notes.md"`)
+			script = strings.ReplaceAll(step.Run, "/tmp/release-notes.md", `"$RELEASE_NOTES_FILE"`)
 			break
 		}
 	}
@@ -1290,8 +1295,10 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 		{tag: "v0.11.0+build-2", prerelease: true},
 	} {
 		t.Run(tc.tag, func(t *testing.T) {
-			dir := t.TempDir()
-			writeReleaseFixture(t, filepath.Join(dir, "git"), "#!/bin/bash\nexit 0\n", 0o755)
+			const annotation = "Release annotation\n\nChanges in this version"
+			dir := taggedReleaseRepo(t)
+			runReleaseCommand(t, dir, "git", "remote", "add", "origin", ".")
+			runReleaseCommand(t, dir, "git", "tag", "-am", annotation, tc.tag, "refs/remotes/origin/trunk")
 			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
 set -euo pipefail
 case "$1 $2" in
@@ -1303,18 +1310,33 @@ esac
 			if err := os.Symlink(scriptsDir, filepath.Join(dir, "scripts")); err != nil {
 				t.Fatal(err)
 			}
+			notesPath := filepath.Join(dir, "release-notes.md")
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME="+tc.tag, "GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
-			out, err := cmd.CombinedOutput()
+				"REF_NAME="+tc.tag, "RELEASE_NOTES_FILE="+notesPath,
+				"GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
 			if err != nil {
-				t.Fatalf("create release: %v\n%s", err, out)
+				t.Fatalf("create release: %v\n%s%s", err, out, stderr.String())
 			}
 			args := strings.Split(string(out), "\n")
 			if len(args) < 3 || !slices.Equal(args[:3], []string{"release", "create", tc.tag}) ||
 				!slices.Contains(args, "--verify-tag") || slices.Contains(args, "--prerelease") != tc.prerelease {
 				t.Errorf("expected release %s with prerelease=%t, got %q", tc.tag, tc.prerelease, args)
+			}
+			notesFlag := slices.Index(args, "--notes-file")
+			if notesFlag == -1 || notesFlag+1 >= len(args) || args[notesFlag+1] != notesPath {
+				t.Fatalf("expected release to use the generated notes file, got %q", args)
+			}
+			notes, err := os.ReadFile(notesPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(string(notes), annotation+"\n") {
+				t.Errorf("release notes must start with the tag annotation, got %q", notes)
 			}
 		})
 	}
@@ -1362,6 +1384,7 @@ func TestTapVersionUsesTagName(t *testing.T) {
 }
 
 func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
+	const tagCommit = "0123456789abcdef0123456789abcdef01234567"
 	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	scriptsDir, err := filepath.Abs("..")
 	if err != nil {
@@ -1475,7 +1498,7 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 set -euo pipefail
 case " $* " in
   *" clone "*) mv checkout tap ;;
-  " rev-parse HEAD ") printf '%040d\n' 1 ;;
+  " rev-parse HEAD ") echo "$TAG_COMMIT" ;;
   " symbolic-ref --short HEAD ") echo main ;;
   " diff --staged --quiet ") exit 1 ;;
   " config "*|" add "*|" commit "*) ;;
@@ -1494,6 +1517,7 @@ echo 123
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("REF_NAME", tc.tag)
 			t.Setenv("TAG", tc.tag)
+			t.Setenv("TAG_COMMIT", tagCommit)
 			t.Setenv("APP_SLUG", "test-app")
 			t.Setenv("BOT_USER_ID", "123")
 			t.Setenv("REPO", "alternet-dev/wavefront")
@@ -1590,6 +1614,9 @@ echo 123
 				t.Fatal(err)
 			}
 			if want := "  version \"" + strings.TrimPrefix(tc.tag, "v") + "\""; !strings.Contains(string(published), want) {
+				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
+			}
+			if want := `revision: "` + tagCommit + `"`; !strings.Contains(string(published), want) {
 				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
 			}
 		})

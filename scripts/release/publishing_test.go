@@ -63,6 +63,9 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 			if step.With["flavor"] != "latest=false" {
 				t.Error("metadata must disable automatic latest tagging")
 			}
+			if !slices.Contains(strings.Split(step.With["tags"], "\n"), "type=ref,event=tag") {
+				t.Error("metadata must publish the versioned image tag")
+			}
 			if !strings.Contains(step.With["tags"], "type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}") {
 				t.Error("latest image tag must use the stable version decision")
 			}

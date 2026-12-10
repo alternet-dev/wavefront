@@ -205,7 +205,8 @@ and the CLI build use the Go patch version in `go.mod`.
 The image gets a version tag. Only the highest stable version tagged on
 `trunk` is eligible for `latest`. Rerunning a release compares the published
 tarballs and SHA-256 checksum files with the rebuilt files, uploads missing
-files, and fails on any difference.
+files, and fails on any difference. The workflow publishes the image tags
+only after the GitHub Release job succeeds.
 
 After the image and GitHub Release are published, the workflow queues
 Homebrew formula updates one at a time. The image, GitHub Release, and tap
@@ -214,10 +215,11 @@ all classify any tag containing a hyphen as a prerelease, including
 updates for a higher numeric version and for the stable release of an installed
 prerelease with the same numeric version.
 
-GitHub runs the Release workflow from the tagged commit. The `trunk` check,
-the `latest` rule, the Homebrew version check, and the shared queues apply only
-to tags on commits that include them. The `trunk` check catches a release
-tagged from the wrong commit by mistake. It is not an access control.
+Only maintainers can push a release tag. GitHub runs the Release workflow
+from the tagged commit. The `trunk` check, the `latest` rule, the Homebrew
+version check, and the shared queues apply only to tags on commits that include
+them. The `trunk` check catches a release tagged from the wrong commit by
+mistake.
 
 GitHub Actions reruns use the original tag's workflow and are available for up
 to 30 days after the initial run. The last release run before these checks,

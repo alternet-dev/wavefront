@@ -89,10 +89,10 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Stitch the per-arch digests into a single manifest list and tag it.
+  # Publish image tags after the GitHub Release job checks the CLI assets.
   manifest:
     name: manifest
-    needs: build
+    needs: [build, gh-release]
     runs-on: ubuntu-latest
     concurrency:
       group: wavefront-image-manifest
@@ -236,7 +236,7 @@ jobs:
   # annotation. Any tag containing `-` is marked as a prerelease. A rerun checks
   # the bytes of published assets before uploading any missing assets.
   gh-release:
-    needs: [manifest, build-binaries]
+    needs: [build, build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
