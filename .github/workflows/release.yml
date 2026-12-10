@@ -13,12 +13,33 @@ env:
   REGISTRY_IMAGE: ghcr.io/alternet-dev/wavefront
 
 jobs:
+  # Catch a release tagged from the wrong commit. This is not an access control:
+  # GitHub runs the copy of this workflow in the tagged commit, so a tag on a
+  # commit from before this check does not run it.
+  verify-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+      - name: Verify trunk ancestry
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/trunk; then
+            echo "::error::Release tag $TAG cannot be published because its commit is not on trunk." >&2
+            exit 1
+          fi
+
   # Build the per-arch image on a native runner, push it by digest, and
   # publish the digest as an artifact. arm64 via QEMU is ~20x the native
   # build time; with `ubuntu-24.04-arm` available on public repos, both
   # arches build natively in parallel.
   build:
     name: build (${{ matrix.arch }})
+    needs: verify-tag
     strategy:
       fail-fast: true
       matrix:
@@ -31,18 +52,18 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -61,40 +82,69 @@ jobs:
           mkdir -p /tmp/digests
           touch "/tmp/digests/${DIGEST#sha256:}"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
           retention-days: 1
           if-no-files-found: error
 
-  # Stitch the per-arch digests into a single manifest list and tag it.
+  # Publish image tags. A rerun whose CLI assets differ from the published ones
+  # stops before this job.
   manifest:
     name: manifest
-    needs: build
+    needs: [build, check-assets]
     runs-on: ubuntu-latest
+    concurrency:
+      group: wavefront-image-manifest
+      queue: max
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Check latest image tag
+        id: latest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          source scripts/release/tag.sh
+          latest=false
+          version=$(stable_version "$TAG")
+          if [[ -n "$version" ]]; then
+            tags=$(git tag --merged refs/remotes/origin/trunk --list 'v*')
+            newest=$(while IFS= read -r candidate; do
+              stable_version "$candidate"
+            done <<< "$tags" | LC_ALL=C sort -V | tail -n 1)
+            if [[ "$version" == "$newest" ]]; then
+              latest=true
+            fi
+          fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY_IMAGE }}
+          flavor: latest=false
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable=${{ !contains(github.ref, '-') }}
+            type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
@@ -111,6 +161,7 @@ jobs:
   # container image built above (see issue #73).
   build-binaries:
     name: build-binary (${{ matrix.target }})
+    needs: verify-tag
     strategy:
       fail-fast: true
       matrix:
@@ -125,9 +176,9 @@ jobs:
             goarch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
 
@@ -151,10 +202,28 @@ jobs:
           mkdir -p "dist/${STAGE}"
           cp wavefront-bundle "dist/${STAGE}/"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          # Normalize archive metadata so a rebuild can be compared byte for byte.
+          python3 - "$STAGE" <<'PY'
+          import gzip
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          stage = Path("dist") / sys.argv[1]
+
+          def normalize(member):
+              member.uid = member.gid = member.mtime = 0
+              member.uname = member.gname = ""
+              member.mode = 0o755 if member.isdir() or member.name == f"{stage.name}/wavefront-bundle" else 0o644
+              return member
+
+          with gzip.GzipFile(f"{stage}.tar.gz", "wb", mtime=0) as compressed:
+              with tarfile.open(fileobj=compressed, mode="w") as archive:
+                  archive.add(stage, arcname=stage.name, filter=normalize)
+          PY
           shasum -a 256 "dist/${STAGE}.tar.gz" | tee "dist/${STAGE}.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
           path: |
@@ -163,23 +232,47 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # On a rerun, stop before any image tag moves if a published CLI asset differs
+  # from the rebuilt file.
+  check-assets:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/binaries
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Compare published assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          source scripts/release/assets.sh
+          compare_published_assets /tmp/binaries/*.tar.gz /tmp/binaries/*.sha256
+
   # Create the GitHub Release entry for this tag and attach the Linux
   # wavefront-bundle tarballs + .sha256 files. The notes begin with the tag's
-  # annotation. Pre-1.0 RC/beta tags (any tag containing `-`) are marked
-  # prerelease. Idempotent: a re-run after a partial release uploads any
-  # missing/changed binaries to the existing release entry (--clobber)
-  # rather than duplicating or failing.
+  # annotation, or with the commit message for a lightweight tag. Any tag
+  # containing `-` is marked as a prerelease. A rerun checks the bytes of
+  # published assets before uploading any missing assets.
   gh-release:
     needs: [manifest, build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/binaries
           pattern: binary-*
@@ -191,11 +284,13 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$REF_NAME" >/dev/null 2>&1; then
-            echo "release $REF_NAME already exists; uploading binaries (--clobber)"
-            gh release upload "$REF_NAME" \
-              /tmp/binaries/*.tar.gz /tmp/binaries/*.sha256 \
-              --clobber
+          assets=(/tmp/binaries/*.tar.gz /tmp/binaries/*.sha256)
+          source scripts/release/assets.sh
+          compare_published_assets "${assets[@]}"
+          if [[ -n "$release_id" ]]; then
+            if [[ ${#missing[@]} -gt 0 ]]; then
+              gh release upload "$REF_NAME" "${missing[@]}"
+            fi
             exit 0
           fi
           # Use the tag annotation as the opening of the release notes.
@@ -215,8 +310,7 @@ jobs:
             --title "$REF_NAME" \
             --notes-file /tmp/release-notes.md \
             "${flags[@]}" \
-            /tmp/binaries/*.tar.gz \
-            /tmp/binaries/*.sha256
+            "${assets[@]}"
 
   # Publish the wavefront-bundle CLI formula to the alternet-dev Homebrew tap.
   # The formula is rendered at tag-time by render-homebrew-formula.sh, which
@@ -229,7 +323,7 @@ jobs:
       group: homebrew-wavefront-bundle
       queue: max
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Check whether the tag advances the tap
         id: tap-version
@@ -288,7 +382,7 @@ jobs:
       - name: Mint tap-write token
         id: app-token
         if: steps.tap-version.outputs.update == 'true'
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.HOMEBREW_TAP_APP_ID }}
           private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
