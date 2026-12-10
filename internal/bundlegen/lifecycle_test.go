@@ -150,11 +150,9 @@ overrides:
 	if err := os.Mkdir(stage, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	record := fmt.Sprintf(`{"version":%q,"resolution_sha256":"%x"}`, old, sha256.Sum256([]byte(original)))
-	for name, contents := range map[string]string{"remove.json": record, "resolution.yaml": revised} {
-		if err := os.WriteFile(filepath.Join(stage, name), []byte(contents), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	bundletest.WriteResolution(t, stage, revised)
+	if err := bundle.StageRemoval(stage, old, []byte(original), []byte(revised)); err != nil {
+		t.Fatal(err)
 	}
 	b, err := bundle.Load(dir)
 	if err != nil {
@@ -188,12 +186,70 @@ overrides:
 	} else {
 		assertRemoved(archive)
 	}
+	stagedManifest := filepath.Join(stage, "resolution.yaml")
+	if err := os.WriteFile(stagedManifest, []byte("version: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); err == nil {
+		t.Error("Load accepted a staged manifest that lost a surviving override")
+	}
+	if _, err := bundle.ReadFile(dir, "resolution.yaml"); err == nil {
+		t.Error("ReadFile accepted a staged manifest that lost a surviving override")
+	}
+	if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "modified.tar.gz")); err == nil {
+		t.Error("Pack accepted a staged manifest that lost a surviving override")
+	}
+	if err := os.WriteFile(stagedManifest, []byte(revised), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := bundlegen.Remove(dir, old); err != nil {
 		t.Errorf("retry Remove after interruption: %v", err)
 	} else {
 		assertRemoved(dir)
 		if _, err := os.Stat(stage); !os.IsNotExist(err) {
 			t.Errorf("retry left the interrupted staging directory: %v", err)
+		}
+		if matches, err := filepath.Glob(filepath.Join(dir, bundle.StagingDirectoryPrefix+"*.remove.json")); err != nil || len(matches) != 0 {
+			t.Errorf("retry left removal records: %v, %v", matches, err)
+		}
+	}
+}
+
+func TestLifecycleIgnoresUnrecordedRemoval(t *testing.T) {
+	dir := t.TempDir()
+	const current, route = "2.0.0", "/v3/echo"
+	addLifecycleLayer(t, dir, current, route)
+	const original = `version: 1
+overrides:
+  - contract_version: 2.0.0
+    tenant: partner
+    route: {target: current}
+`
+	bundletest.WriteResolution(t, dir, original)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"leftover")
+	if err := os.MkdirAll(filepath.Join(stage, "layer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const staged = "version: 1\n"
+	record := fmt.Sprintf(`{"version":"1.0.0","resolution_sha256":"%x","original_sha256":"%x","replacement_sha256":"%x"}`,
+		sha256.Sum256([]byte(original)), sha256.Sum256([]byte(original)), sha256.Sum256([]byte(staged)))
+	if err := os.WriteFile(filepath.Join(stage, "remove.json"), []byte(record), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, staged)
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Fatalf("Pack with an unrecorded removal: %v", err)
+	}
+	for _, source := range []string{dir, archive} {
+		b, err := bundle.Load(source)
+		if err != nil {
+			t.Errorf("Load %s: %v", source, err)
+			continue
+		}
+		c, ok := b.Lookup(route, "POST", current, bundle.Selectors{Tenant: "partner"})
+		if !ok || c.Target() != "current" {
+			t.Errorf("Load %s lost the current version's selector-scoped route", source)
 		}
 	}
 }
@@ -384,11 +440,19 @@ func TestLifecycleIgnoresTemporaryEntries(t *testing.T) {
 }
 
 func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
+	for _, prefix := range []string{lifecycleTempPrefix, bundle.StagingDirectoryPrefix} {
+		t.Run(prefix, func(t *testing.T) {
+			testLifecyclePreservesLegacyPrefixedLayer(t, prefix+"legacy")
+		})
+	}
+}
+
+func testLifecyclePreservesLegacyPrefixedLayer(t *testing.T, legacy string) {
+	t.Helper()
 	dir := t.TempDir()
 	const replacedRoute = "/v3/replaced"
 	addLifecycleLayer(t, dir, "1.0.0", replacedRoute)
 	addLifecycleLayer(t, dir, "legacy", "/v3/echo")
-	legacy := lifecycleTempPrefix + "legacy"
 	manifest := filepath.Join(dir, "legacy", "versions.yaml")
 	raw := readLifecycleFile(t, manifest)
 	raw = bytes.Replace(raw, []byte(`contract_version: "legacy"`), []byte(`contract_version: "`+legacy+`"`), 1)

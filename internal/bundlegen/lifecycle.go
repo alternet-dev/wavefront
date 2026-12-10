@@ -313,9 +313,13 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err e
 		return fmt.Errorf("stage bundle edit: %w", err)
 	}
 	keepStage := false
+	recordedRemoval := false
 	defer func() {
 		if !keepStage {
 			err = errors.Join(err, cleanStage(stage))
+			if recordedRemoval {
+				err = errors.Join(err, bundle.ClearRemovalRecord(stage))
+			}
 		}
 	}()
 	var replacement resolutionFile
@@ -325,9 +329,10 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err e
 			return err
 		}
 		if removedLayer != "" {
-			if err := bundle.StageRemoval(stage, removedLayer, r.original.data); err != nil {
+			if err := bundle.StageRemoval(stage, removedLayer, r.original.data, replacement.data); err != nil {
 				return fmt.Errorf("record staged removal: %w", err)
 			}
+			recordedRemoval = true
 			// A read-only runtime may run under a different user. The staged
 			// manifest keeps the permissions of the original manifest.
 			if err := os.Chmod(stage, 0o755); err != nil {
@@ -415,7 +420,7 @@ func lockBundleForEdit(dir string) (func(), error) {
 	if err == nil && pending != nil {
 		stage := filepath.Join(dir, pending.Stage)
 		if err = os.Rename(filepath.Join(stage, "layer"), filepath.Join(dir, pending.Version)); err == nil {
-			err = cleanStage(stage)
+			err = errors.Join(cleanStage(stage), bundle.ClearRemovalRecord(stage))
 		}
 	}
 	if err != nil {
