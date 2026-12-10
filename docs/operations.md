@@ -175,12 +175,14 @@ request.
   routing edits before running either command. If the command detects a
   newer save during validation, it asks you to retry with the current file.
   Removal stages the new manifest before moving the layer. Once the layer
-  moves, directory loads and packing use the staged manifest only if both
-  manifests match the removal record beside `resolution.yaml`. If publication
-  fails, the command restores the layer. After an interruption, retry the
-  command to finish. If recovery reports a manifest mismatch, restore the
-  layer from the named staging directory before retrying. When cleanup fails
-  after publication, the error identifies what still needs cleanup.
+  moves, directory loads and packing verify that both manifests match the
+  removal record beside `resolution.yaml` and that the staged manifest
+  matches the edit derived by removing that version's overrides from the
+  live manifest. If publication fails, the command restores the layer.
+  After an interruption, retry the command to finish. If recovery reports
+  a manifest mismatch, restore the layer from the named staging directory
+  before retrying. When cleanup fails after publication, the error
+  identifies what still needs cleanup.
 - **Recover an interrupted edit on a filesystem without advisory locks.**
   The CLI coordinates writers there with an empty `.wavefront-tmp-edit-lock`
   directory. If it remains after an interruption, confirm that no editor

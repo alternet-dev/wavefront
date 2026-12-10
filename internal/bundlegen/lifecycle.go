@@ -10,9 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
-
-	"gopkg.in/yaml.v3"
 
 	"github.com/alternet-dev/wavefront/internal/bundle"
 )
@@ -43,29 +40,11 @@ func Retire(bundleDir, version string) error {
 	if err != nil {
 		return err
 	}
-	for _, entry := range resolution.overrides.Content {
-		ref, err := readOverrideReference(entry)
-		if err != nil {
-			return err
-		}
-		if ref.ContractVersion == version {
-			return fmt.Errorf("version %q already has an override in resolution.yaml; retire only scaffolds a fresh override", version)
-		}
+	raw, err := bundle.ResolutionForRetirement(resolution.data, version, layers[index+1])
+	if err != nil {
+		return err
 	}
-	type shim struct {
-		Target   string      `yaml:"target"`
-		Request  []yaml.Node `yaml:"request"`
-		Response []yaml.Node `yaml:"response"`
-	}
-	var entry yaml.Node
-	if err := entry.Encode(struct {
-		ContractVersion string `yaml:"contract_version"`
-		Transform       shim   `yaml:"transform"`
-	}{version, shim{Target: layers[index+1]}}); err != nil {
-		return fmt.Errorf("encode retirement override: %w", err)
-	}
-	resolution.overrides.Content = append(resolution.overrides.Content, &entry)
-	return resolution.apply(bundleDir, "", true)
+	return resolution.apply(bundleDir, "", raw)
 }
 
 // Remove deletes the oldest layer and its overrides, provided at least one
@@ -92,81 +71,11 @@ func Remove(bundleDir, version string) error {
 	if err != nil {
 		return err
 	}
-	entries := resolution.overrides.Content
-	kept := make([]*yaml.Node, 0, len(entries))
-	for i, entry := range entries {
-		ref, err := readOverrideReference(entry)
-		if err != nil {
-			return err
-		}
-		if ref.ContractVersion == version {
-			continue
-		}
-		if ref.Transform != nil && strings.TrimSpace(ref.Transform.Target) == version {
-			return fmt.Errorf("refusing to remove %q: resolution.yaml overrides[%d] for version %q names it in transform.target", version, i, ref.ContractVersion)
-		}
-		kept = append(kept, entry)
+	raw, err := bundle.ResolutionWithoutVersion(resolution.data, version)
+	if err != nil {
+		return err
 	}
-	resolution.overrides.Content = kept
-	changed := len(kept) != len(entries)
-	if changed {
-		for _, document := range resolution.documents {
-			restoreYAMLAnchors(document, make(map[string]*yaml.Node), false)
-		}
-	}
-	return resolution.apply(bundleDir, version, changed)
-}
-
-// restoreYAMLAnchors moves a missing definition to its first remaining alias.
-// Track the active definition by name to respect anchors that are redefined.
-func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bool) *yaml.Node {
-	original := node
-	if node.Kind == yaml.AliasNode {
-		if anchors[node.Value] == node.Alias {
-			return node
-		}
-		original = node.Alias
-		definition := *original
-		definition.HeadComment = node.HeadComment
-		definition.LineComment = node.LineComment
-		definition.FootComment = node.FootComment
-		node, clone = &definition, true
-	} else if clone {
-		cloned := *node
-		node = &cloned
-	}
-	if original.Anchor != "" {
-		anchors[original.Anchor] = original
-	}
-	if clone {
-		node.Content = slices.Clone(original.Content)
-	}
-	for i, child := range original.Content {
-		node.Content[i] = restoreYAMLAnchors(child, anchors, clone)
-	}
-	return node
-}
-
-type overrideReference struct {
-	ContractVersion string `yaml:"contract_version"`
-	Transform       *struct {
-		Target string `yaml:"target"`
-	} `yaml:"transform"`
-}
-
-func readOverrideReference(node *yaml.Node) (overrideReference, error) {
-	var ref overrideReference
-	if err := node.Decode(&ref); err != nil {
-		return ref, fmt.Errorf("parse resolution override at line %d: %w", node.Line, err)
-	}
-	ref.ContractVersion = strings.TrimSpace(ref.ContractVersion)
-	return ref, nil
-}
-
-type resolutionDocument struct {
-	documents []*yaml.Node
-	overrides *yaml.Node
-	original  resolutionFile
+	return resolution.apply(bundleDir, version, raw)
 }
 
 type resolutionFile struct {
@@ -207,103 +116,15 @@ func (r resolutionFile) checkCurrent(path string) error {
 	return errors.New("resolution.yaml changed during the bundle edit; retry with the current file")
 }
 
-func readResolution(dir string) (resolutionDocument, error) {
+func readResolution(dir string) (resolutionFile, error) {
 	original, err := snapshotResolution(filepath.Join(dir, resolutionName))
 	if err != nil {
-		return resolutionDocument{}, fmt.Errorf("read resolution.yaml: %w", err)
+		return resolutionFile{}, fmt.Errorf("read resolution.yaml: %w", err)
 	}
-	raw := original.data
-	if original.info == nil {
-		raw = []byte("version: 1\n")
-	}
-	result, err := parseResolution(bytes.NewReader(raw))
-	result.original = original
-	return result, err
+	return original, nil
 }
 
-func parseResolution(reader io.Reader) (resolutionDocument, error) {
-	var result resolutionDocument
-	decoder := yaml.NewDecoder(reader)
-	for {
-		var document yaml.Node
-		if err := decoder.Decode(&document); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return result, fmt.Errorf("parse resolution.yaml: %w", err)
-		}
-		result.documents = append(result.documents, &document)
-	}
-	if len(result.documents) == 0 || result.documents[0].Content[0].Kind != yaml.MappingNode {
-		return result, fmt.Errorf("parse resolution.yaml: expected a mapping")
-	}
-	root := result.documents[0].Content[0]
-	result.overrides = yamlField(root, "overrides", make(map[*yaml.Node]bool))
-	if result.overrides == nil {
-		result.overrides = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "overrides"}, result.overrides)
-	} else {
-		if result.overrides.Kind == yaml.AliasNode {
-			result.overrides = result.overrides.Alias
-		}
-		if result.overrides.ShortTag() == "!!null" {
-			result.overrides.Kind, result.overrides.Tag, result.overrides.Value = yaml.SequenceNode, "!!seq", ""
-		}
-		if result.overrides.Kind != yaml.SequenceNode {
-			return result, fmt.Errorf("parse resolution.yaml: expected overrides to be a sequence")
-		}
-	}
-	return result, nil
-}
-
-// yamlField follows YAML merge keys in the same order as the decoder, so a
-// sequence inherited through a merge can be edited at its original node.
-func yamlField(node *yaml.Node, key string, visited map[*yaml.Node]bool) *yaml.Node {
-	if visited[node] {
-		return nil
-	}
-	visited[node] = true
-	switch node.Kind {
-	case yaml.AliasNode:
-		return yamlField(node.Alias, key, visited)
-	case yaml.SequenceNode:
-		for _, child := range node.Content {
-			if field := yamlField(child, key, visited); field != nil {
-				return field
-			}
-		}
-	case yaml.MappingNode:
-		var merge *yaml.Node
-		for i := 0; i < len(node.Content); i += 2 {
-			name, value := node.Content[i], node.Content[i+1]
-			if name.ShortTag() == "!!merge" {
-				merge = value
-			} else if name.Value == key {
-				return value
-			}
-		}
-		if merge != nil {
-			return yamlField(merge, key, visited)
-		}
-	}
-	return nil
-}
-
-func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err error) {
-	var raw []byte
-	if changed {
-		var out bytes.Buffer
-		encoder := yaml.NewEncoder(&out)
-		encoder.SetIndent(2)
-		for _, document := range r.documents {
-			if err := encoder.Encode(document); err != nil {
-				return fmt.Errorf("encode resolution.yaml: %w", err)
-			}
-		}
-		if err := encoder.Close(); err != nil {
-			return fmt.Errorf("finish resolution.yaml: %w", err)
-		}
-		raw = out.Bytes()
-	}
+func (r resolutionFile) apply(dir, removedLayer string, raw []byte) (err error) {
 	if err := bundle.ValidateDirectoryEdit(dir, raw, removedLayer); err != nil {
 		return err
 	}
@@ -323,13 +144,13 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err e
 		}
 	}()
 	var replacement resolutionFile
-	if changed {
-		replacement, err = r.original.stage(filepath.Join(stage, resolutionName), raw)
+	if raw != nil {
+		replacement, err = r.stage(filepath.Join(stage, resolutionName), raw)
 		if err != nil {
 			return err
 		}
 		if removedLayer != "" {
-			if err := bundle.StageRemoval(stage, removedLayer, r.original.data, replacement.data); err != nil {
+			if err := bundle.StageRemoval(stage, removedLayer, r.data, replacement.data); err != nil {
 				return fmt.Errorf("record staged removal: %w", err)
 			}
 			recordedRemoval = true
@@ -340,7 +161,7 @@ func (r resolutionDocument) apply(dir, removedLayer string, changed bool) (err e
 			}
 		}
 	}
-	keepStage, err = publishDirectoryEdit(dir, stage, removedLayer, r.original, replacement)
+	keepStage, err = publishDirectoryEdit(dir, stage, removedLayer, r, replacement)
 	return err
 }
 

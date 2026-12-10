@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -160,7 +161,14 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 	if resolutionHash(replacement) != record.ReplacementHash {
 		return nil, fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
-	return &PendingRemoval{Stage: stage, Version: version, Resolution: replacement}, nil
+	expected, err := ResolutionWithoutVersion(original, version)
+	if err != nil {
+		return nil, fmt.Errorf("check bundle removal in %q: %w", stage, err)
+	}
+	if expected == nil || !bytes.Equal(replacement, expected) {
+		return nil, fmt.Errorf("staged resolution.yaml in %q differs from the removal derived from the live manifest; restore the staged layer before retrying", stage)
+	}
+	return &PendingRemoval{Stage: stage, Version: version, Resolution: expected}, nil
 }
 
 func resolutionHash(raw []byte) string {
