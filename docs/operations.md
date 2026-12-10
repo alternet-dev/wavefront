@@ -207,12 +207,13 @@ and malformed tags. It updates for a higher numeric version and for the
 stable release of an installed prerelease with the same numeric version.
 
 The first publish requires an absent formula path. For later publishes,
-the workflow reads the installed tag from the rendered release archive
-URLs, including older macOS tarball URLs. Release declarations can use
-single or double quotes, flexible indentation, and trailing line comments.
-All URLs must name the same tag, and any explicit version must agree with
-it. A malformed declaration, a missing archive URL, a symlink, or an
-unexpected path type stops the update before it requests tap write access.
+the workflow requires the URL and version declarations to match the
+renderer’s format, including indentation and double quotes. It reads the
+installed tag from the release archive URLs, including older macOS tarball
+URLs. The source URL and any explicit version must agree with that tag.
+Unexpected formula lines, disagreeing tags, a missing archive URL, and
+symlinks or unexpected path types stop the update before it requests tap
+write access.
 The formula downloads a Linux archive on Linux and builds the tagged source
 on Apple Silicon Macs.
 

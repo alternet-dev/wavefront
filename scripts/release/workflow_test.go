@@ -263,12 +263,6 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 	}
 	const linuxURL = `      url "https://github.com/alternet-dev/wavefront/releases/download/v0.10.0/wavefront-bundle-v0.10.0-x86_64-unknown-linux-gnu.tar.gz"`
 	const decisionError = "Cannot determine the current version"
-	singleQuotedSource := strings.NewReplacer(
-		`version "0.10.0"`, `version '0.10.0' # pinned`,
-		`url "https://github.com/alternet-dev/wavefront.git",`, `url 'https://github.com/alternet-dev/wavefront.git',`,
-		`tag: "v0.10.0",`, `tag: 'v0.10.0',`,
-		`revision: "`+strings.Repeat("b", 40)+`"`, `revision: '`+strings.Repeat("b", 40)+`'`,
-	).Replace(formula)
 	for _, tc := range []struct {
 		name, tag, formula, skipLog, errorLog, tapLayout string
 		skipBeforeClone, failSort                        bool
@@ -295,18 +289,19 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 		{name: "formula path is a symlink to a regular file", tag: "v0.11.0", tapLayout: "symlink", errorLog: decisionError},
 		{name: "formula path is a dangling symlink", tag: "v0.11.0", tapLayout: "dangling symlink", errorLog: decisionError},
 		{name: "no archive URL", tag: "v0.11.0", formula: "  version \"0.10.0\"\n", errorLog: decisionError},
+		{name: "formula inside a Ruby block comment", tag: "v0.11.0", formula: "=begin\n" + formula + "=end\n", errorLog: decisionError},
+		{name: "formula inside a heredoc", tag: "v0.11.0", formula: "ignored = <<~FORMULA\n" + formula + "FORMULA\n", errorLog: decisionError},
+		{name: "archive URL in the install method", tag: "v0.11.0", formula: "class WavefrontBundle < Formula\n  def install\n" + linuxURL + "\n  end\nend\n", errorLog: decisionError},
 		{name: "only a macOS source URL", tag: "v0.11.0", formula: "    url \"https://github.com/alternet-dev/wavefront.git\",\n        tag: \"v0.10.0\",\n        revision: \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n", errorLog: decisionError},
 		{name: "parenthesized version declaration", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version("0.10.0")`, 1), errorLog: decisionError},
 		{name: "conflicting version declaration", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version "0.12.0"`, 1), errorLog: decisionError},
 		{name: "malformed numeric prerelease", tag: "v0.10.0", formula: formulaAt("0.10.0-rc.01"), errorLog: decisionError},
 		{name: "conflicting archive URLs", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.ReplaceAll(linuxURL, "0.10.0", "0.12.0"), 1), errorLog: decisionError},
 		{name: "conflicting source tag", tag: "v0.11.0", formula: strings.Replace(formula, `tag: "v0.10.0"`, `tag: "v0.12.0"`, 1), errorLog: decisionError},
-		{name: "single quoted archive URL", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.ReplaceAll(linuxURL, `"`, "'"), 1)},
-		{name: "single quoted source and version", tag: "v0.11.0", formula: singleQuotedSource},
-		{name: "archive URL with whitespace and a comment", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, "\turl\t"+strings.TrimPrefix(linuxURL, "      url ")+" # Linux archive", 1)},
-		{name: "conflicting single quoted archive URL", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.NewReplacer(`"`, "'", "0.10.0", "0.12.0").Replace(linuxURL)+" # pinned", 1), errorLog: "conflicting URL tags"},
-		{name: "conflicting commented version declaration", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version '0.12.0' # pinned`, 1), errorLog: "version declaration disagrees"},
-		{name: "mismatched archive quotes", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.Replace(linuxURL, `"`, "'", 1), 1), errorLog: decisionError},
+		{name: "single quoted archive URL", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.ReplaceAll(linuxURL, `"`, "'"), 1), errorLog: decisionError},
+		{name: "single quoted source URL", tag: "v0.11.0", formula: strings.Replace(formula, `url "https://github.com/alternet-dev/wavefront.git",`, `url 'https://github.com/alternet-dev/wavefront.git',`, 1), errorLog: decisionError},
+		{name: "single quoted version", tag: "v0.11.0", formula: strings.Replace(formula, `version "0.10.0"`, `version '0.10.0'`, 1), errorLog: decisionError},
+		{name: "archive URL with a trailing comment", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, linuxURL+" # Linux archive", 1), errorLog: decisionError},
 		{name: "archive filename tag disagrees", tag: "v0.11.0", formula: strings.Replace(formula, linuxURL, strings.Replace(linuxURL, "bundle-v0.10.0", "bundle-v0.12.0", 1), 1), errorLog: decisionError},
 		{name: "unrecognized URL declaration", tag: "v0.11.0", formula: formula + "  url linux_archive", errorLog: decisionError},
 		{name: "comparison error", tag: "v0.9.9", formula: formula, failSort: true, errorLog: "Cannot compare"},

@@ -265,46 +265,44 @@ jobs:
           if [[ -e "$formula" ]]; then
             [[ -f "$formula" ]] || invalid_formula "expected a regular formula file"
 
-            # Only archive URLs supply the installed version. Accept literal
-            # declarations with either quote style, whitespace, and line comments.
-            matches_literal() {
-              local pattern="^[[:blank:]]*$1([\"'])($2)([\"'])$3[[:blank:]]*(#.*)?$"
-              [[ "$line" =~ $pattern && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[3]}" ]]
-            }
-            tag_text='v[0-9A-Za-z.+-]+'
+            # Accept only line forms emitted by the current and historical
+            # renderers. Other Ruby may hide a release URL in inactive text.
+            repo_url='https://github\.com/alternet-dev/wavefront'
+            tag_text='(v[0-9A-Za-z.+-]+)'
             platform='(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)'
-            archive="^https://github\.com/alternet-dev/wavefront/releases/download/($tag_text)/wavefront-bundle-($tag_text)-$platform\.tar\.gz$"
-            url_text="https://[^\"'[:space:]]+"
-            declaration='^[[:blank:]]*(url|version)([^[:alnum:]_]|$)'
-            has_archive=false
-            current_tag=
-            declared_version=
-            while IFS= read -r line || [[ -n "$line" ]]; do
-              if matches_literal 'url[[:blank:]]+' "$url_text" ''; then
-                url="${BASH_REMATCH[2]}"
-                [[ "$url" =~ $archive ]] || invalid_formula "unsupported archive URL"
-                line_tag="${BASH_REMATCH[1]}"
-                [[ "$line_tag" == "${BASH_REMATCH[2]}" ]] || invalid_formula "archive path and filename tags disagree"
-                has_archive=true
-              elif matches_literal 'url[[:blank:]]+' 'https://github\.com/alternet-dev/wavefront\.git' '[[:blank:]]*,'; then
-                IFS= read -r line && matches_literal 'tag:[[:blank:]]*' "$tag_text" '[[:blank:]]*,' || invalid_formula "invalid source tag"
-                line_tag="${BASH_REMATCH[2]}"
-                IFS= read -r line && matches_literal 'revision:[[:blank:]]*' '[0-9a-f]{40}' '' || invalid_formula "invalid source revision"
-              elif matches_literal 'version[[:blank:]]+' '[0-9A-Za-z.+-]+' ''; then
-                [[ -z "$declared_version" ]] || invalid_formula "multiple version declarations"
-                declared_version="${BASH_REMATCH[2]}"
-                continue
-              elif [[ "$line" =~ $declaration ]]; then
-                invalid_formula "unsupported URL or version declaration"
-              else
-                continue
-              fi
-              [[ -z "$current_tag" || "$current_tag" == "$line_tag" ]] || invalid_formula "conflicting URL tags"
-              current_tag="$line_tag"
-            done < "$formula"
-            [[ "$has_archive" == true && "$current_tag" =~ $release_tag ]] || invalid_formula "missing or invalid archive tag"
+            archive="^      url \"${repo_url}/releases/download/${tag_text}/wavefront-bundle-${tag_text}-${platform}\.tar\.gz\"$"
+            revision='^        revision: "[0-9a-f]{40}"$'
+            metadata='^(  desc "[^"\\#[:cntrl:]]*"|      sha256 "[0-9a-f]{64}"| *#[^[:cntrl:]]*)$'
+            if IFS= read -r -d '' formula_text < "$formula"; then
+              invalid_formula "unexpected NUL byte"
+            fi
+            archive_tags=$(sed -nE "s@${archive}@\\1 \\2@p" <<< "$formula_text" | uniq)
+            current_tag="${archive_tags%% *}"
+            [[ "$archive_tags" == "$current_tag $current_tag" && "$current_tag" =~ $release_tag ]] ||
+              invalid_formula "missing, conflicting, or invalid archive tags"
             current_version="${BASH_REMATCH[1]}"
-            [[ -z "$declared_version" || "$declared_version" == "${current_tag#v}" ]] || invalid_formula "version declaration disagrees with the archive tag"
+
+            body_started=false
+            while IFS= read -r line; do
+              case "$line" in
+                '    url "https://github.com/alternet-dev/wavefront.git",')
+                  [[ "$body_started" == false ]] &&
+                    IFS= read -r line && [[ "$line" == "        tag: \"$current_tag\"," ]] &&
+                    IFS= read -r line && [[ "$line" =~ $revision ]] || invalid_formula "unsupported source URL declaration" ;;
+                ''|'class WavefrontBundle < Formula'|'  homepage "https://github.com/alternet-dev/wavefront"'|\
+                '  license any_of: ["MIT", "Apache-2.0"]'|'    depends_on arch: :arm64'|'    depends_on "go" => :build'|\
+                '  on_macos do'|'  on_linux do'|'    on_intel do'|'    on_arm do'|'    end'|'  end'|'end') ;;
+                '  def install'|'  test do'|'    if OS.mac?'|'    else'|'      ENV["CGO_ENABLED"] = "0"'|\
+                '      system "go", "build", *std_go_args(output: bin/"wavefront-bundle"), "./cmd/wavefront-bundle"'|\
+                '    bin.install "wavefront-bundle"'|'      bin.install "wavefront-bundle"'|\
+                '    doc.install "README.md", "LICENSE-MIT", "LICENSE-APACHE"'|\
+                '    output = shell_output("#{bin}/wavefront-bundle 2>&1", 2)'|\
+                '    assert_match(/usage: wavefront-bundle/, output)') body_started=true ;;
+                *) [[ "$line" =~ $metadata ]] ||
+                     [[ "$body_started" == false && ( "$line" =~ $archive || "$line" == "  version \"${current_tag#v}\"" ) ]] ||
+                     invalid_formula "unsupported formula line" ;;
+              esac
+            done <<< "$formula_text"
 
             if sort -VC <<< "$version"$'\n'"$current_version"; then
               if [[ "$version" != "$current_version" ]] || ! is_prerelease "$current_tag"; then
