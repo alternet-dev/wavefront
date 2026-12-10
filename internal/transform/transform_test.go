@@ -2,7 +2,9 @@ package transform
 
 import (
 	"bytes"
+	"encoding/json"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -207,11 +209,27 @@ func TestCoerceKeepsHexStringsADoubleHoldsExactly(t *testing.T) {
 	ops := []Op{{Kind: KindCoerce, Field: mustPath(t, "v"), CoerceTo: "number"}}
 	for in, want := range map[string]string{
 		"0x1p0": "1", "0X1P4": "16", "-0x1.8p1": "-3", "+0x_1_0p-5": "0.5", "-0x0p0": "-0",
-		"0x1p-1074": "5e-324", "0x1.fffffffffffffp1023": "1.7976931348623157e+308",
+		"0x1p60": "1152921504606846976", "0x1.0000000000001p-1": "0.50000000000000011102230246251565404236316680908203125",
 	} {
 		out, err := ApplyRequest(ops, []byte(`{"v":"`+in+`"}`))
 		if err != nil || string(out) != `{"v":`+want+`}` {
 			t.Errorf("coercing %s returned %s, error %v, want %s", in, out, err, want)
+		}
+	}
+	for in, want := range map[string]float64{
+		"0x1p-1074": math.SmallestNonzeroFloat64, "0x1.fffffffffffffp1023": math.MaxFloat64,
+	} {
+		out, err := ApplyRequest(ops, []byte(`{"v":"`+in+`"}`))
+		if err != nil {
+			t.Fatalf("coercing %s: %v", in, err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(out, &obj); err != nil {
+			t.Fatalf("coercing %s returned invalid JSON: %v", in, err)
+		}
+		got, ok := new(big.Rat).SetString(string(obj["v"]))
+		if !ok || got.Cmp(new(big.Rat).SetFloat64(want)) != 0 {
+			t.Errorf("coercing %s returned %s, want an exact JSON number", in, out)
 		}
 	}
 }

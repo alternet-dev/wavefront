@@ -258,19 +258,27 @@ func exactDecimal(s string) (string, bool) {
 	return sign + plainDecimal(significant[:point], strings.TrimRight(significant[point:], "0")), true
 }
 
-// exactHex converts a hexadecimal floating-point string such as 0x1p4. It
-// rejects a value that a double would round.
-func exactHex(s string) (float64, bool) {
+// exactHex converts a hexadecimal floating-point string to an exact JSON
+// number token. It rejects a value that a double would round.
+func exactHex(s string) (json.Number, bool) {
 	if !strings.ContainsAny(s, "xX") {
-		return 0, false
+		return "", false
 	}
 	number, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return 0, false
+		return "", false
 	}
 	const doublePrecision = 53
 	exact, _, err := big.ParseFloat(s, 0, doublePrecision, big.ToNearestEven)
-	return number, err == nil && exact.Acc() == big.Exact && exact.Cmp(big.NewFloat(number)) == 0
+	if err != nil || exact.Acc() != big.Exact || exact.Cmp(big.NewFloat(number)) != 0 {
+		return "", false
+	}
+	if exact.Sign() == 0 && exact.Signbit() {
+		return "-0", true
+	}
+	// A reduced denominator of 2^n needs exactly n decimal places.
+	rational, _ := exact.Rat(nil)
+	return json.Number(rational.FloatString(rational.Denom().BitLen() - 1)), true
 }
 
 // doubleRange reports whether 0.<significant> times ten to the power of
