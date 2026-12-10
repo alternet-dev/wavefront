@@ -41,9 +41,9 @@ func transformWrappedToFlat(md protoreflect.MessageDescriptor, resolver MessageR
 	return jsonWalk{dir: dirToFlat, disc: disc, types: types}.rewrite(md, in, canonical)
 }
 
-// transformFlatToWrapped rewrites an upstream JSON body for md so each mapped
-// discriminator position is wrapped under the matched oneof member key, which
-// is what protojson will accept against the generated schema.
+// transformFlatToWrapped wraps mapped unions outside google.protobuf.Any under
+// the matched oneof member key for protojson validation. Upstream unions inside
+// google.protobuf.Any must already use the wrapped protobuf JSON shape.
 func transformFlatToWrapped(md protoreflect.MessageDescriptor, resolver MessageResolver, in []byte) ([]byte, error) {
 	disc, ok := resolver.(DiscriminatorResolver)
 	// Custom protobuf JSON shapes can go directly to protojson for validation.
@@ -390,8 +390,8 @@ func customMessageJSON(name protoreflect.FullName) bool {
 
 // flattenWrapper lowers one wrapper object from the protojson wrapped shape
 // ({"<member_field>": {...}}) to the flattened OpenAPI shape (member fields
-// at the top level, discriminator property restored). An unset oneof is
-// forwarded as an empty JSON object.
+// at the top level, discriminator property restored). Null member values count
+// as unset. A wrapper with no active member becomes an empty JSON object.
 func (w jsonWalk) flattenWrapper(md protoreflect.MessageDescriptor, obj, canonical map[string]any, info discInfo) (map[string]any, error) {
 	// field-name -> discriminator value, built once from info.mapping.
 	fieldToValue := make(map[string]string, len(info.mapping))
@@ -435,10 +435,8 @@ func (w jsonWalk) flattenWrapper(md protoreflect.MessageDescriptor, obj, canonic
 	for k, v := range member {
 		out[k] = v
 	}
-	// Restore the discriminator property. The member's own schema includes it
-	// (FastAPI emits it on every variant), but the user may have omitted it in
-	// a hand-authored message; writing it unconditionally keeps the upstream
-	// contract honored.
+	// The mapping supplies the backend discriminator even when the selected
+	// member's schema omits the property.
 	out[info.propertyName] = discValue
 	return out, nil
 }

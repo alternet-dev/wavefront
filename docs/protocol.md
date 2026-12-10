@@ -169,11 +169,13 @@ Mechanical only — no expressions, no code. Unknown verbs are refused at load
 - `coerce { field, to }` — primitive type/representation change that preserves
   exact decimal values when converting between strings and numbers and leaves
   null unchanged. A converted number is written in plain form without trailing
-  fraction zeros: `1.50` becomes `1.5` and `1e-07` becomes `0.0000001`. A
-  nonzero value written with an exponent keeps it when the value is outside the
-  range of a double, such as `1e309` or `1e-400`. When converting from a string
-  to a number, the transform accepts decimal notation with optional underscore
-  separators between digits.
+  fraction zeros. For example, `1.50` becomes `1.5` and `1e-07` becomes
+  `0.0000001`. A nonzero value written with an exponent keeps exponent notation
+  if converting it to a double would overflow or round to zero, as with
+  `1e309` or `1e-400`. If it rounds to a finite, nonzero double, Wavefront
+  uses the original digits to produce the plain form. When converting from a
+  string to a number, the transform accepts decimal notation with optional
+  underscore separators between digits.
 - `route` — structural, not a body verb: the internal path a version binds to
   in its layer manifest, plus the named backend a `route` override in
   `resolution.yaml` selects.
@@ -266,10 +268,12 @@ supplied values in JSON requests, success responses, and declared error
 bodies. Explicit values include zero, false, empty strings, empty arrays,
 empty objects, and null. When flattening a mapped discriminated union for the
 backend, Wavefront adds or replaces the discriminator property with the active
-member's tag. Other omitted fields stay omitted. When wrapping a backend
-response, Wavefront keeps the discriminator property only if the selected member
-declares it. Mapped unions inside `google.protobuf.Any` keep their protobuf JSON
-shape.
+member's tag. Explicit nulls on the union's member keys count as unset when
+flattening. A wrapper with no active member becomes an empty object. Other
+omitted fields stay omitted. When wrapping a backend response, Wavefront keeps
+the discriminator property only if the selected member declares it. Mapped
+unions inside `google.protobuf.Any` use the wrapped protobuf JSON shape in both
+directions. The backend must supply that shape in its responses.
 
 Malformed JSON, unknown fields, or values incompatible with the descriptor
 return `decode_failed` on requests.

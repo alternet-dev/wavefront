@@ -200,8 +200,8 @@ func coerce(v any, to string) (any, error) {
 // exactDecimal converts decimal notation to an exact JSON number token. The
 // token is in plain form without trailing fraction zeros, so a double written
 // with its shortest digits gets the text strconv.FormatFloat gives it. A
-// nonzero value written with an exponent keeps it when the value is outside
-// the range of a double, which also bounds the zeros that plain form adds.
+// nonzero value written with an exponent keeps it if rounding to a double
+// overflows or yields zero, which also bounds the zeros that plain form adds.
 func exactDecimal(s string) (string, bool) {
 	if strings.ContainsRune(s, '_') {
 		// Check separator placement with the legacy parser. The conversion
@@ -255,7 +255,7 @@ func exactDecimal(s string) (string, bool) {
 }
 
 // doubleRange reports whether 0.<significant> times ten to the power of
-// point+shift is a finite, nonzero double. It bounds the power before it
+// point+shift rounds to a finite, nonzero double. It bounds the power before it
 // calls ParseFloat, which does not read a long exponent to the end.
 func doubleRange(significant string, point, shift int) bool {
 	const limit = 400 // Doubles need powers from -323 to 309.
