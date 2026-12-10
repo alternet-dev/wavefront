@@ -125,12 +125,22 @@ func TestAdapterMediaTypesAreDistinct(t *testing.T) {
 	}
 }
 
-func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
+func TestAdaptersResolveAny(t *testing.T) {
+	t.Run("bundle-local payload", func(t *testing.T) {
+		testAnyPayload(t, `{"payload":{"@type":"https://example.test/types/acme.v1.Ping","text":"ping","n":7}}`, false)
+	})
+	t.Run("runtime-registered payload", func(t *testing.T) {
+		testAnyPayload(t, `{"payload":{"@type":"type.googleapis.com/google.protobuf.Timestamp","value":"2026-10-13T00:00:00Z"}}`, true)
+	})
+}
+
+func testAnyPayload(t *testing.T, payload string, protobufAllowed bool) {
+	t.Helper()
 	files := testFiles(t)
 	resolver := testResolver{files}
 	const envelope = "acme.v1.Envelope"
 	b := tb{method: "POST", route: "/x", req: envelope, resp: envelope, errs: map[int]string{409: envelope}}
-	input := []byte(`{"payload":{"@type":"https://example.test/types/acme.v1.Ping","text":"ping","n":7}}`)
+	input := []byte(payload)
 	md := msgOf(t, files, envelope)
 	jsonOptions := protojson.UnmarshalOptions{Resolver: dynamicpb.NewTypes(files)}
 	want := dynamicpb.NewMessage(md)
@@ -151,6 +161,7 @@ func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
 		{MediaTypeProtobuf, NewProtoJSON(resolver), binary, proto.Unmarshal},
 	} {
 		t.Run(tc.mediaType, func(t *testing.T) {
+			wantFailure := tc.mediaType == MediaTypeProtobuf && !protobufAllowed
 			checkPayload := func(t *testing.T, body []byte, unmarshal func([]byte, proto.Message) error) {
 				t.Helper()
 				msg := dynamicpb.NewMessage(md)
@@ -163,6 +174,12 @@ func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
 			}
 			t.Run("request", func(t *testing.T) {
 				call, werr := tc.adapter.DecodeRequest(b, tc.request)
+				if wantFailure {
+					if werr == nil || werr.Code() != "decode_failed" {
+						t.Fatalf("DecodeRequest error = %v, want decode_failed", werr)
+					}
+					return
+				}
 				if werr != nil {
 					t.Fatal(werr)
 				}
@@ -170,6 +187,12 @@ func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
 			})
 			t.Run("response", func(t *testing.T) {
 				out, ct, werr := tc.adapter.EncodeResponse(b, input)
+				if wantFailure {
+					if werr == nil || werr.Code() != "upstream_error" {
+						t.Fatalf("EncodeResponse error = %v, want upstream_error", werr)
+					}
+					return
+				}
 				if werr != nil || ct != tc.mediaType {
 					t.Fatalf("EncodeResponse content type = %q, error = %v", ct, werr)
 				}
@@ -177,6 +200,12 @@ func TestAdaptersResolveAnyFromDescriptorSet(t *testing.T) {
 			})
 			t.Run("declared error", func(t *testing.T) {
 				out, ct, werr := tc.adapter.EncodeError(b, 409, input)
+				if wantFailure {
+					if werr == nil || werr.Code() != "upstream_error" {
+						t.Fatalf("EncodeError error = %v, want upstream_error", werr)
+					}
+					return
+				}
 				if werr != nil || ct != tc.mediaType {
 					t.Fatalf("EncodeError content type = %q, error = %v", ct, werr)
 				}

@@ -19,7 +19,7 @@ import (
 // loadBundleWithErrors loads the fixture bundle with a 409 bound to a typed
 // error message (acme.v1.Item stands in for a domain error type), exercising
 // the declared-typed path.
-func loadBundleWithErrors(t *testing.T) *bundle.Bundle {
+func loadBundleWithErrors(t *testing.T, method string) *bundle.Bundle {
 	t.Helper()
 	versions := `version: 1
 contracts:
@@ -31,7 +31,7 @@ contracts:
     error_messages:
       "409": acme.v1.Item
 `
-	b, err := bundle.Load(bundletest.Dir(t, versions))
+	b, err := bundle.Load(bundletest.Dir(t, strings.Replace(versions, "method: POST", "method: "+method, 1)))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -43,7 +43,7 @@ contracts:
 // body = the bound message encoded from the upstream JSON, and NO
 // X-Wavefront-Error (it is a contract response, not a wavefront error).
 func TestDeclaredErrorStatusIsTyped(t *testing.T) {
-	b := loadBundleWithErrors(t)
+	b := loadBundleWithErrors(t, http.MethodPost)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
@@ -88,8 +88,36 @@ func TestDeclaredErrorStatusIsTyped(t *testing.T) {
 	}
 }
 
+func TestDeclaredErrorCacheControlForGET(t *testing.T) {
+	b := loadBundleWithErrors(t, http.MethodGet)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"id":7,"text":"already exists"}`)
+	}))
+	defer upstream.Close()
+	s := server.New(baseCfg(upstream.URL))
+	s.SetBundle(b)
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/echo", nil)
+	req.Header.Set("Content-Type", "application/protobuf")
+	req.Header.Set("Content-Length", "0")
+	req.Header.Set("X-Api-Contract-Version", "2024-11")
+	recorder := httptest.NewRecorder()
+	s.DataHandler().ServeHTTP(recorder, req)
+	resp := recorder.Result()
+	defer resp.Body.Close()
+
+	if got := resp.Header.Get("X-Wavefront-Error"); resp.StatusCode != http.StatusConflict || got != "" {
+		t.Fatalf("status = %d, X-Wavefront-Error = %q, want 409 and no proxy error", resp.StatusCode, got)
+	}
+	if got := strings.Join(resp.Header.Values("Cache-Control"), ", "); got != "max-age=60, no-cache" {
+		t.Errorf("Cache-Control = %q, want max-age=60, no-cache", got)
+	}
+}
+
 func TestDeclaredErrorUsesNegotiatedJSONCodec(t *testing.T) {
-	b := loadBundleWithErrors(t)
+	b := loadBundleWithErrors(t, http.MethodPost)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
@@ -136,7 +164,7 @@ func TestDeclaredErrorUsesNegotiatedJSONCodec(t *testing.T) {
 // upstream sends a 409 (declared acme.v1.Item) but `id` arrives as an array,
 // which cannot decode into the int32 field.
 func TestDeclaredErrorBodyMismatchIs502(t *testing.T) {
-	b := loadBundleWithErrors(t)
+	b := loadBundleWithErrors(t, http.MethodPost)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
