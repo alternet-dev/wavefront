@@ -69,6 +69,9 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 		if !validStagedVersion(version) {
 			return nil, fmt.Errorf("invalid layer name in bundle replacement stage %q", stage)
 		}
+		if IsTemporaryEntry(version) {
+			continue
+		}
 		live, err := fs.Lstat(source.FS, version)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err

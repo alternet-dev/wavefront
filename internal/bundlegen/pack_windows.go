@@ -125,20 +125,11 @@ func writePackedBundle(dst *os.File, bundleDir string, view packView) error {
 			if err != nil {
 				return err
 			}
-			if prefix == "" && name != root && filepath.Dir(name) == filepath.Clean(root) {
-				temporary, err := bundle.IsTemporaryEntry(entry, func(rel string) error {
-					_, err := os.Lstat(filepath.Join(bundleDir, rel))
-					return err
-				})
-				if err != nil {
-					return err
+			if prefix == "" && name != root && filepath.Dir(name) == filepath.Clean(root) && bundle.IsTemporaryEntry(entry.Name()) {
+				if entry.IsDir() {
+					return filepath.SkipDir
 				}
-				if temporary {
-					if entry.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
-				}
+				return nil
 			}
 			entryCount++
 			if entryCount > maxPackEntries {

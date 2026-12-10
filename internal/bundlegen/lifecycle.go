@@ -2,7 +2,6 @@ package bundlegen
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -56,7 +55,7 @@ func Remove(bundleDir, version string) error {
 	}
 	defer unlock()
 
-	if completedRemoval == version {
+	if completedRemoval != "" && completedRemoval == version {
 		return nil
 	}
 
@@ -331,27 +330,12 @@ func replaceLayer(staged, live string, exchange func(string, string) error) (boo
 }
 
 func makeStagingDirectory(bundleDir string) (string, error) {
-	dir := filepath.Join(bundleDir, bundle.StagingDirectoryPrefix+rand.Text())
-	marker := dir + bundle.StageMarkerSuffix
-	file, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", err
-	}
-	if err := file.Close(); err != nil {
-		return "", errors.Join(err, os.Remove(marker))
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return "", errors.Join(err, os.Remove(marker))
-	}
-	return dir, nil
+	return os.MkdirTemp(bundleDir, bundle.StagingDirectoryPrefix)
 }
 
 func cleanStage(dir string) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("clean up bundle staging directory %s: %w", dir, err)
-	}
-	if err := os.Remove(dir + bundle.StageMarkerSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("clean up bundle staging marker for %s: %w", dir, err)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -40,17 +41,8 @@ func TestDirectoryLockFallsBackWithoutFlock(t *testing.T) {
 	}
 }
 
-func TestDirectoryEditLockHandlesReadOnlyFlockAndLegacyNames(t *testing.T) {
+func TestDirectoryEditLockHandlesReadOnlyFlock(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{TemporaryEntryPrefix + "edit-lock", TemporaryEntryPrefix + "lock"} {
-		layer := filepath.Join(dir, name)
-		if err := os.Mkdir(layer, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(layer, fileVersions), []byte("legacy"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for _, flockErr := range []error{unix.EBADF, unix.EOPNOTSUPP} {
 		t.Run(flockErr.Error(), func(t *testing.T) {
 			unlock, err := lockUnixDirectory(dir, true, func(int, int) error { return flockErr })
@@ -87,5 +79,74 @@ func TestDirectoryReadRejectsOverlappingPortableEdit(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "retry") {
 			t.Errorf("read overlapping portable edit (released = %t): %v", release, err)
 		}
+	}
+}
+
+func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
+	dir := t.TempDir()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range groups {
+		if group != os.Getegid() && os.Chown(dir, -1, group) == nil {
+			break
+		}
+	}
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockDirectoryWithMkdir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	info, err := os.Stat(filepath.Join(dir, directoryEditLock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o770 {
+		t.Errorf("lock directory mode = %o, want 770", got)
+	}
+	if got, want := info.Sys().(*syscall.Stat_t).Gid, root.Sys().(*syscall.Stat_t).Gid; got != want {
+		t.Errorf("lock directory group = %d, want bundle group %d", got, want)
+	}
+}
+
+func TestDirectoryReadAllowsUninitializedPortableHold(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockDirectoryWithMkdir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := os.Mkdir(filepath.Join(dir, directoryEditLock, "held"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReadDirectory(dir, func() error { return nil }); err != nil {
+		t.Errorf("read with a hold that never began editing: %v", err)
+	}
+}
+
+func TestDirectoryReadRejectsOversizedGeneration(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, directoryEditLock)
+	if err := os.Mkdir(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	generation := filepath.Join(state, "generation")
+	if err := os.WriteFile(generation, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := ReadDirectory(dir, func() error {
+		t.Error("started a read with an invalid generation")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "generation") {
+		t.Errorf("oversized generation: %v", err)
 	}
 }

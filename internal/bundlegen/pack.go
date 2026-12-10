@@ -125,13 +125,15 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState, view pac
 	if err != nil {
 		return fmt.Errorf("read bundle directory: %w", err)
 	}
-	byName := make(map[string]os.DirEntry, len(entries))
+	var hasLiveReplacement bool
 	names := make([]string, 0, len(entries)+1)
 	for _, entry := range entries {
-		byName[entry.Name()] = entry
+		if view.replacement != nil && entry.Name() == view.replacement.Version {
+			hasLiveReplacement = true
+		}
 		names = append(names, entry.Name())
 	}
-	if view.replacement != nil && byName[view.replacement.Version] == nil {
+	if view.replacement != nil && !hasLiveReplacement {
 		names = append(names, view.replacement.Version)
 	}
 	sort.Strings(names)
@@ -142,17 +144,8 @@ func writeDir(tw *tar.Writer, dir int, prefix string, state *packState, view pac
 			}
 			continue
 		}
-		if prefix == "" {
-			temporary, err := bundle.IsTemporaryEntry(byName[base], func(name string) error {
-				var info unix.Stat_t
-				return unix.Fstatat(dir, name, &info, unix.AT_SYMLINK_NOFOLLOW)
-			})
-			if err != nil {
-				return fmt.Errorf("check bundle entry %s: %w", base, err)
-			}
-			if temporary {
-				continue
-			}
+		if prefix == "" && bundle.IsTemporaryEntry(base) {
+			continue
 		}
 		// O_NONBLOCK prevents blocking when the entry is a FIFO that has no
 		// writer; fstat below then rejects it as a non-regular file.

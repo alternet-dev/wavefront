@@ -265,33 +265,6 @@ func TestLifecycleReportsBackupCleanupFailure(t *testing.T) {
 	}
 }
 
-func TestLifecycleRefusesInaccessiblePrefixedLayer(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("directory permissions must prevent traversal")
-	}
-	dir := t.TempDir()
-	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
-	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
-	layer := filepath.Join(dir, bundle.StagingDirectoryPrefix+"legacy")
-	if err := os.Rename(filepath.Join(dir, "1.0.0"), layer); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(layer, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chmod(layer, 0o755); err != nil {
-			t.Error(err)
-		}
-	})
-	if _, err := bundle.Load(dir); !errors.Is(err, os.ErrPermission) {
-		t.Errorf("Load error = %v, want a layer access error", err)
-	}
-	if err := bundlegen.Pack(dir, filepath.Join(t.TempDir(), "bundle.tar.gz")); !errors.Is(err, os.ErrPermission) {
-		t.Errorf("Pack error = %v, want a layer access error", err)
-	}
-}
-
 func TestLifecycleIgnoresInaccessibleStagingDirectory(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("directory permissions must prevent traversal")
@@ -299,9 +272,6 @@ func TestLifecycleIgnoresInaccessibleStagingDirectory(t *testing.T) {
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
 	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"leftover")
-	if err := os.WriteFile(stage+bundle.StageMarkerSuffix, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Mkdir(stage, 0o000); err != nil {
 		t.Fatal(err)
 	}

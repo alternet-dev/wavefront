@@ -16,6 +16,18 @@ func TestPackViewHoldsReadLockThroughArchiveWalk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(writer)
+	if err := unix.Flock(writer, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		switch {
+		case errors.Is(err, unix.EBADF), errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EOPNOTSUPP),
+			errors.Is(err, unix.ENOTSUP), errors.Is(err, unix.EINVAL):
+			t.Skipf("filesystem does not support exclusive flock on the directory: %v", err)
+		default:
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Flock(writer, unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
 	if err := readPackView(dir, func(packView) error {
 		err := unix.Flock(writer, unix.LOCK_EX|unix.LOCK_NB)
 		if !errors.Is(err, unix.EWOULDBLOCK) {

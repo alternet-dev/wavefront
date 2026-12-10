@@ -10,14 +10,12 @@ import (
 )
 
 func lockDirectory(dir string, edit bool) (func(), error) {
-	state, exists, err := portableLockPath(dir)
-	if err != nil {
-		return nil, err
-	}
+	state := filepath.Join(dir, directoryEditLock)
 	var flags uint32
 	var f *os.File
+	var err error
 	if edit {
-		if err := createLockState(state, exists); err != nil {
+		if err := createLockState(dir, state); err != nil {
 			return nil, err
 		}
 		f, err = os.OpenFile(filepath.Join(state, "lock"), os.O_CREATE|os.O_RDWR, 0o644)

@@ -158,11 +158,14 @@ request.
   mechanics apply.
 - **Add a new contract version.** Generate a new layer with
   `wavefront-bundle add`, commit, redeploy. `add` never rewrites existing
-  layers by default. `add --force` stages the replacement before publishing
-  it. It uses atomic directory exchange where available. With ordinary
-  renames it keeps the old layer in staging and restores it if the new
-  layer cannot be installed. If the command exits while the old layer is
-  staged, loads and packing use that layer until the next edit restores it.
+  layers by default. The `.wavefront-tmp-` prefix and its case variants are
+  reserved for temporary edit entries. Loading, packing, retirement, and
+  removal exclude those names from the set of versions. `add --force`
+  stages the replacement before publishing it. It uses atomic directory
+  exchange where available. With ordinary renames it keeps the old layer
+  in staging and restores it if the new layer cannot be installed. If the
+  command exits while the old layer is staged, loads and packing use that
+  layer until the next edit restores it.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
   transform override in `resolution.yaml` targeting the next newer version.
   It preserves existing overrides and comments. Fill the request and response
@@ -186,9 +189,10 @@ request.
   restore the layer from the named staging directory before retrying.
   When cleanup fails after publication, the error identifies the backup.
 - **Recover an interrupted edit on a filesystem without advisory locks.**
-  The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock` or a
-  numbered variant if a legacy layer occupies that name. Overlapping
-  commands can ask you to retry. If `held` remains after an interruption,
+  The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock`.
+  Overlapping edits can ask you to retry. Loads and packing can read the
+  bundle if an interrupted editor left a hold before publishing its edit
+  generation. If `held` remains after an interruption,
   confirm that no editor is running, delete only that subdirectory, and
   retry the command.
 - **Route a version to a legacy backend.** Add the legacy backend to

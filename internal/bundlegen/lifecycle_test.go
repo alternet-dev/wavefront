@@ -555,78 +555,97 @@ func TestLifecycleIgnoresTemporaryEntries(t *testing.T) {
 	}
 }
 
-func TestLifecyclePreservesLegacyPrefixedLayer(t *testing.T) {
-	for _, prefix := range []string{lifecycleTempPrefix, bundle.StagingDirectoryPrefix} {
-		t.Run(prefix, func(t *testing.T) {
-			testLifecyclePreservesLegacyPrefixedLayer(t, prefix+"legacy")
+func TestLifecycleIgnoresReservedLayers(t *testing.T) {
+	for _, version := range []string{lifecycleTempPrefix + "leftover", bundle.StagingDirectoryPrefix + "leftover", ".WAVEFRONT-TMP-leftover"} {
+		t.Run(version, func(t *testing.T) {
+			dir := t.TempDir()
+			const route = "/v3/echo"
+			addLifecycleLayer(t, dir, "1.0.0", route)
+			addLifecycleLayer(t, dir, "2.0.0", route)
+			archiveDir := t.TempDir()
+			before := filepath.Join(archiveDir, "before.tar.gz")
+			if err := bundlegen.Pack(dir, before); err != nil {
+				t.Fatal(err)
+			}
+
+			addLifecycleLayer(t, dir, "draft", route)
+			manifest := filepath.Join(dir, "draft", "versions.yaml")
+			raw := bytes.ReplaceAll(readLifecycleFile(t, manifest), []byte("draft"), []byte(version))
+			if err := os.WriteFile(manifest, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			reserved := filepath.Join(dir, version)
+			if err := os.Rename(filepath.Join(dir, "draft"), reserved); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, force := range []bool{false, true} {
+				source := lifecycleOpenAPI(t, version, "/v3/replacement")
+				if err := bundlegen.Add(source, dir, force); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
+					t.Errorf("Add (force = %t) error = %v, want reserved prefix error", force, err)
+				}
+			}
+			missing := filepath.Join(t.TempDir(), "missing")
+			if err := bundlegen.Add(lifecycleOpenAPI(t, version, route), missing, true); err == nil {
+				t.Error("Add accepted a reserved version in a missing bundle")
+			}
+			if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+				t.Errorf("rejected Add created the bundle directory: %v", err)
+			}
+
+			b, err := bundle.Load(dir)
+			if err != nil {
+				t.Error(err)
+			} else if got := b.Versions(); !slices.Equal(got, []string{"1.0.0", "2.0.0"}) {
+				t.Errorf("Versions = %v, want the two ordinary versions", got)
+			}
+			after := filepath.Join(archiveDir, "after.tar.gz")
+			if err := bundlegen.Pack(dir, after); err != nil {
+				t.Error(err)
+			} else if !bytes.Equal(readLifecycleFile(t, before), readLifecycleFile(t, after)) {
+				t.Error("reserved entry changed the packed archive")
+			}
+
+			if err := bundlegen.Retire(dir, "1.0.0"); err != nil {
+				t.Errorf("retire with reserved entry: %v", err)
+			}
+			if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+				t.Errorf("remove with reserved entry: %v", err)
+			}
+			if got := readLifecycleFile(t, filepath.Join(reserved, "versions.yaml")); !bytes.Equal(got, raw) {
+				t.Error("bundle edits changed the reserved entry")
+			}
 		})
 	}
 }
 
-func testLifecyclePreservesLegacyPrefixedLayer(t *testing.T, legacy string) {
-	t.Helper()
+func TestLifecycleIgnoresInterruptedReservedReplacement(t *testing.T) {
 	dir := t.TempDir()
-	const replacedRoute = "/v3/replaced"
-	source := lifecycleOpenAPI(t, legacy, replacedRoute)
-	missingBundle := filepath.Join(t.TempDir(), "missing-bundle")
-	if err := bundlegen.Add(source, missingBundle, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
-		t.Fatalf("Add --force must reject a prefixed layer in a missing bundle: %v", err)
-	}
-	if _, err := os.Lstat(missingBundle); !os.IsNotExist(err) {
-		t.Errorf("rejected Add --force changed the missing bundle directory: %v", err)
-	}
-	if err := bundlegen.Add(source, dir, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
-		t.Fatalf("Add --force must reject a new prefixed layer: %v", err)
-	}
-	if err := os.Mkdir(filepath.Join(dir, legacy), 0o755); err != nil {
+	const version = lifecycleTempPrefix + "edit-lock"
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"replacement")
+	backup := filepath.Join(stage, bundle.PreviousLayerDirectory)
+	if err := os.MkdirAll(backup, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundlegen.Add(source, dir, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
-		t.Fatalf("Add --force must reject a prefixed staging directory: %v", err)
-	}
-	if err := os.Remove(filepath.Join(dir, legacy)); err != nil {
+	if err := os.WriteFile(stage+".replace", []byte(version), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	addLifecycleLayer(t, dir, "1.0.0", replacedRoute)
-	addLifecycleLayer(t, dir, "legacy", "/v3/echo")
-	manifest := filepath.Join(dir, "legacy", "versions.yaml")
-	raw := readLifecycleFile(t, manifest)
-	raw = bytes.Replace(raw, []byte(`contract_version: "legacy"`), []byte(`contract_version: "`+legacy+`"`), 1)
-	if err := os.WriteFile(manifest, raw, 0o644); err != nil {
-		t.Fatal(err)
+	if pending, err := bundle.PendingDirectoryReplacement(dir); err != nil || pending != nil {
+		t.Errorf("reserved replacement returned %+v, %v", pending, err)
 	}
-	if err := os.Rename(filepath.Join(dir, "legacy"), filepath.Join(dir, legacy)); err != nil {
-		t.Fatal(err)
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	if _, err := os.Stat(backup); err != nil {
+		t.Errorf("editing an ordinary version moved or deleted the reserved stage: %v", err)
 	}
-	if err := bundlegen.Add(source, dir, false); err == nil || !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("Add must protect an existing prefixed layer: %v", err)
-	}
-	if err := bundlegen.Add(source, dir, true); err != nil {
-		t.Errorf("Add --force on existing prefixed layer: %v", err)
-	}
+}
 
-	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
-	if err := bundlegen.Pack(dir, archive); err != nil {
-		t.Errorf("Pack: %v", err)
-	}
-	for _, source := range []string{dir, archive} {
-		b, err := bundle.Load(source)
-		if err != nil {
-			t.Errorf("Load %s: %v", source, err)
-			continue
-		}
-		if _, ok := b.Lookup(replacedRoute, "POST", legacy); !ok {
-			t.Errorf("Load %s lost the binding for %q", source, legacy)
-		}
-	}
-	if err := bundlegen.Retire(dir, legacy); err != nil {
-		t.Fatalf("Retire: %v", err)
-	}
-	if got := resolutionTransformFor(t, dir, legacy).Target; got != "1.0.0" {
-		t.Errorf("Retire targets %q, want 1.0.0", got)
-	}
-	if err := bundlegen.Remove(dir, legacy); err != nil {
-		t.Fatalf("Remove: %v", err)
+func TestLifecycleRemoveRejectsEmptyVersion(t *testing.T) {
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	if err := bundlegen.Remove(dir, ""); err == nil {
+		t.Error("Remove accepted an empty version")
 	}
 }
 

@@ -128,6 +128,9 @@ func readPendingRemoval(source directorySource, stage string) (*PendingRemoval, 
 	if !validStagedVersion(version) {
 		return nil, fmt.Errorf("invalid layer name in bundle removal stage %q", stage)
 	}
+	if IsTemporaryEntry(version) {
+		return nil, nil
+	}
 	if err := source.lstat(version); !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}

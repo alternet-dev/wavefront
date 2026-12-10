@@ -41,15 +41,10 @@ sorted lists, comparing the full names at the head of each list. When
 this order cannot satisfy every comparison, `retire` and `remove` refuse
 the edit because there is no consistent version order.
 
-The bundle root reserves the `.wavefront-tmp-` prefix for staging entries.
-`add` rejects new versions with that prefix. Loading, editing, and packing
-skip those entries unless the entry is a directory with its own
-`versions.yaml` at the top level, which identifies an existing layer.
-`add --force` can replace an existing layer with that prefix.
-Private CLI staging directories have a companion marker at the bundle
-root. Readers can skip an inaccessible staging directory when this marker
-identifies it. An inaccessible unmarked directory with the reserved
-prefix produces a read error.
+The bundle root reserves the `.wavefront-tmp-` prefix for temporary edit
+entries, including case variants. Names with that prefix are excluded from
+layer discovery and packing. Both `add` and `add --force` reject those
+version names.
 
 Per-version proto packages are version-namespaced (the `wavefront.gen.v<version>`
 convention) so layers are disjoint by construction. `bundle.Load` additionally

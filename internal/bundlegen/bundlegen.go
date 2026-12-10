@@ -426,13 +426,10 @@ func renderVersionsYAML(version string, entries []contractEntry) (string, error)
 
 // writeLayer stages a complete layer before publishing it to the bundle.
 func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, versions, discriminators string, force bool) (err error) {
-	reserved := strings.HasPrefix(version, bundle.TemporaryEntryPrefix)
-	if reserved {
-		// A reserved name can only replace a legacy layer in an existing bundle.
-		if _, err := os.Stat(bundleDir); errors.Is(err, fs.ErrNotExist) {
-			return reservedVersionError(version)
-		}
-	} else if err := os.MkdirAll(bundleDir, 0o755); err != nil {
+	if bundle.IsTemporaryEntry(version) {
+		return reservedVersionError(version)
+	}
+	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory: %w", err)
 	}
 	unlock, _, err := lockBundleForEdit(bundleDir)
@@ -448,27 +445,12 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 		return fmt.Errorf("stat %s: %w", layerDir, err)
 	}
 	if exists {
-		if reserved {
-			// A prefixed directory with a manifest is an existing layer.
-			temporary, err := bundle.IsTemporaryEntry(fs.FileInfoToDirEntry(info), func(name string) error {
-				_, err := os.Lstat(filepath.Join(bundleDir, name))
-				return err
-			})
-			if err != nil {
-				return fmt.Errorf("check existing layer %q: %w", version, err)
-			}
-			if temporary {
-				return reservedVersionError(version)
-			}
-		}
 		if !force {
 			return fmt.Errorf("version %q already exists in the bundle; frozen versions are immutable", version)
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("refusing to overwrite %s: not a directory", layerDir)
 		}
-	} else if reserved {
-		return reservedVersionError(version)
 	}
 	stage, err := makeStagingDirectory(bundleDir)
 	if err != nil {
