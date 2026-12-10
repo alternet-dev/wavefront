@@ -70,7 +70,7 @@ func TestGETCacheControlForCodecNegotiation(t *testing.T) {
 		},
 		{
 			name: "protobuf with unknown-length body", contentType: "Application/Protobuf; charset=binary", accept: "application/protobuf",
-			wantType: "application/protobuf", wantCache: "no-store",
+			wantType: "application/protobuf", wantCache: "max-age=60, no-cache",
 			body: io.NopCloser(bytes.NewReader(pingBytes(t, b, "ping", 1))),
 		},
 		{
@@ -159,8 +159,8 @@ func TestGETCacheControlForFramingAndEncoding(t *testing.T) {
 		wantStatus                                                    int
 	}{
 		{"explicit zero length", "/v3/echo", "application/protobuf", "", "max-age=60", "", "", http.StatusOK},
-		{"protobuf body ping", "/v3/echo", "application/protobuf", ping, "no-store", "", "ping", http.StatusOK},
-		{"protobuf body pang", "/v3/echo", "application/protobuf", pang, "no-store", "", "pang", http.StatusOK},
+		{"protobuf body ping", "/v3/echo", "application/protobuf", ping, "max-age=60, no-cache", "", "ping", http.StatusOK},
+		{"protobuf body pang", "/v3/echo", "application/protobuf", pang, "max-age=60, no-cache", "", "pang", http.StatusOK},
 		{"positive length and different decoder", "/v3/echo", "application/json", `{}`, "no-store", "", "", http.StatusOK},
 		{"encoding failure", "/v3/echo?unencodable", "application/protobuf", "", "no-store", "upstream_error", "", http.StatusBadGateway},
 		{"malformed request", "/v3/echo", "application/protobuf", strings.Repeat("\xff", len(ping)), "no-store", "decode_failed", "", http.StatusBadRequest},
@@ -218,10 +218,10 @@ func TestHEADCacheControlForCodecNegotiation(t *testing.T) {
 		body                                        io.Reader
 	}{
 		{"explicit zero length and stable codec", "application/protobuf", "0", "max-age=60", nil},
-		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "no-store", bytes.NewReader(payload)},
+		{"positive length and stable codec", "application/protobuf", strconv.Itoa(len(payload)), "max-age=60, no-cache", bytes.NewReader(payload)},
 		{"omitted length and stable codec", "application/protobuf", "", "max-age=60, no-cache", nil},
 		{"unknown length and empty stream", "application/protobuf", "", "max-age=60, no-cache", io.NopCloser(strings.NewReader(""))},
-		{"unknown length with body", "application/protobuf", "", "no-store", io.NopCloser(bytes.NewReader(payload))},
+		{"unknown length with body", "application/protobuf", "", "max-age=60, no-cache", io.NopCloser(bytes.NewReader(payload))},
 		{"explicit zero length and different codec", "application/json", "0", "no-store", nil},
 		{"explicit zero length and unsupported codec", "text/plain", "0", "no-store", nil},
 	} {

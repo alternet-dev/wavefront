@@ -452,17 +452,15 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	copyCORSHeaders(w.Header(), uresp.Header)
 
 	writeUpstreamStatus := func() {
-		// Equal Content-Length values can carry different payloads. Only
-		// empty reads can safely inherit the upstream's cache directives.
-		if stableReadCodec && len(body) == 0 {
+		if stableReadCodec {
 			h := w.Header()
 			h.Del(headerCacheControl)
 			for _, value := range uresp.Header.Values(headerCacheControl) {
 				h.Add(headerCacheControl, value)
 			}
-			if r.ContentLength != 0 || r.Header.Get(headerContentLength) == "" {
-				// A bodyless read and one with an unknown-length body can
-				// match the same Vary fields. Require validation before reuse.
+			if hasBody || r.Header.Get(headerContentLength) == "" {
+				// Equal lengths can hide different payloads, and an absent
+				// length can match an unknown-length body. Validate before reuse.
 				h.Add(headerCacheControl, "no-cache")
 			}
 		}
