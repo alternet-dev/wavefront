@@ -1,6 +1,7 @@
 package release_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -140,9 +141,11 @@ func TestReleaseRequiresTrunk(t *testing.T) {
 	}{
 		{"maintenance", "v1.9.0", "refs/heads/trunk", ""},
 		{"annotated", "v1.10.0", "refs/heads/trunk", ""},
+		{"lightweight", "v1.8.0", "refs/heads/trunk", "annotated tag"},
 		{"unmerged", "v9.0.0", "refs/heads/trunk", "not on trunk"},
-		{"missing", "v8.0.0", "refs/heads/trunk", "does not point to a commit"},
+		{"missing", "v8.0.0", "refs/heads/trunk", "annotated tag"},
 		{"invalid", "refs/heads/trunk", "refs/heads/trunk", "expected a version tag"},
+		{"image tag too long", "v1.0.0+" + strings.Repeat("a", 120), "refs/heads/trunk", "128 characters"},
 		{"other workflow ref", "v1.10.0", "refs/heads/maintenance", "must run from trunk"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,8 +176,8 @@ func TestReleaseRequiresTrunk(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := "tag=" + tc.tag + "\ncommit=" + string(commit); string(data) != want {
-				t.Errorf("verification output = %q, want %q", data, want)
+			if want := "tag=" + tc.tag + "\ncommit=" + string(commit); !strings.HasPrefix(string(data), want) {
+				t.Errorf("verification output = %q, want prefix %q", data, want)
 			}
 		})
 	}
@@ -185,44 +188,54 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 	if manifest.Concurrency.Group == "" || manifest.Concurrency.Queue != "max" || manifest.Concurrency.CancelInProgress {
 		t.Error("manifest publication must use a shared queue")
 	}
+	foundMetadata := false
 	for _, step := range manifest.Steps {
 		if step.ID == "meta" {
+			foundMetadata = strings.HasPrefix(step.Uses, "docker/metadata-action@")
 			if step.With["flavor"] != "latest=false" {
 				t.Error("metadata must disable automatic latest tagging")
 			}
 			if !strings.Contains(step.With["tags"], "type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}") {
 				t.Error("latest image tag must use the stable version decision")
 			}
-			if !strings.Contains(step.With["tags"], "type=raw,value="+verifiedReleaseTag) {
-				t.Error("versioned image metadata must use the verified tag")
+			if !strings.Contains(step.With["tags"], "type=raw,value=${{ needs.verify-tag.outputs.image_tag }}") {
+				t.Error("versioned image metadata must use the validated image tag")
 			}
 		}
 	}
+	if !foundMetadata {
+		t.Error("manifest publication requires the Docker metadata action")
+	}
 
-	for _, tc := range []struct{ name, tag, latest, commitRef string }{
-		{"newest stable", "v1.10.0", "true", "v1.10.0"},
-		{"release candidate", "v1.11.0-rc.1", "false", "v1.11.0-rc.1"},
-		{"older maintenance", "v1.9.0", "false", "v1.9.0"},
-		{"stable with build metadata", "v1.10.0+build.1", "true", "v1.10.0+build.1"},
-		{"hyphenated build metadata", "v1.99.0+build-1", "false", "v1.99.0+build-1"},
-		{"tag changed after verification", "v1.10.0", "", "v1.9.0"},
+	for _, tc := range []struct {
+		name, tag, latest, commitRef string
+		advanceTrunk                 bool
+	}{
+		{"newest stable", "v1.10.0", "true", "v1.10.0", false},
+		{"release candidate", "v1.11.0-rc.1", "false", "v1.11.0-rc.1", false},
+		{"older maintenance", "v1.9.0", "false", "v1.9.0", false},
+		{"older dispatch rerun", "v1.10.0", "false", "v1.10.0", true},
+		{"stable with build metadata", "v1.10.0+build.1", "true", "v1.10.0+build.1", false},
+		{"hyphenated build metadata", "v1.99.0+build-1", "false", "v1.99.0+build-1", false},
+		{"tag changed after verification", "v1.10.0", "", "v1.9.0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := publishingStep(t, "manifest", "Check latest image tag")
 			repo := taggedReleaseRepo(t)
 			output := filepath.Join(repo, "output")
-			scriptsDir, err := filepath.Abs("..")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(scriptsDir, filepath.Join(repo, "scripts")); err != nil {
-				t.Fatal(err)
-			}
 			resolve := exec.Command("git", "rev-parse", tc.commitRef+"^{commit}")
 			resolve.Dir = repo
 			commit, err := resolve.Output()
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.advanceTrunk {
+				runReleaseCommand(t, repo, "git", "checkout", "--detach", tc.commitRef+"^{commit}")
+				runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "New trunk commit")
+				runReleaseCommand(t, repo, "git", "tag", "-am", "New stable release", "v1.12.0")
+				runReleaseCommand(t, repo, "git", "push", "origin", "HEAD:refs/heads/trunk", "refs/tags/v1.12.0")
+				runReleaseCommand(t, repo, "git", "update-ref", "refs/remotes/origin/trunk", tc.commitRef+"^{commit}")
+				runReleaseCommand(t, repo, "git", "tag", "-d", "v1.12.0")
 			}
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = repo
@@ -245,6 +258,51 @@ func TestReleaseLatestRequiresNewestStableTag(t *testing.T) {
 				t.Errorf("tag %s: got %q, want %q", tc.tag, got, want)
 			}
 		})
+	}
+}
+
+func TestReleaseImageTagsDoNotCollide(t *testing.T) {
+	script := publishingStep(t, "verify-tag", "Verify trunk ancestry")
+	repo := taggedReleaseRepo(t)
+	output := filepath.Join(repo, "output")
+	for _, tc := range []struct{ gitTag, imageTag string }{
+		{"v1.10.0", "v1.10.0"},
+		{"v1.10.0+build.1", "git-v1.10.0_plus_build.1"},
+		{"v1.10.0-build.1", "v1.10.0-build.1"},
+		{"v1.10.0_plus_build.1", "v1.10.0_plus_build.1"},
+		{"v1.10.0@rc.1", "git-v1.10.0_at_rc.1"},
+		{"v1.10.0_+build.1", "git-v1.10.0___plus_build.1"},
+	} {
+		t.Run(tc.gitTag, func(t *testing.T) {
+			t.Setenv("TAG", tc.gitTag)
+			t.Setenv("GITHUB_REF", "refs/heads/trunk")
+			t.Setenv("GITHUB_OUTPUT", output)
+			writeReleaseFixture(t, output, "", 0o644)
+			runReleaseCommand(t, repo, "bash", "-c", script)
+			data, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(strings.Split(string(data), "\n"), "image_tag="+tc.imageTag) {
+				t.Errorf("expected image tag %q, got %q", tc.imageTag, data)
+			}
+		})
+	}
+}
+
+func TestReleaseAssetsGateManifestPublication(t *testing.T) {
+	jobs := readWorkflow(t, releaseWorkflowFile).Jobs
+	manifestNeeds := jobs["manifest"].Needs
+	var needs []string
+	if err := manifestNeeds.Decode(&needs); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(needs, "gh-release") || jobs["manifest"].If != "" {
+		t.Error("image tags must only be pushed after the GitHub Release assets pass verification")
+	}
+	queue := jobs["gh-release"].Concurrency
+	if !strings.Contains(queue.Group, verifiedReleaseTag) || queue.Queue != "max" || queue.CancelInProgress {
+		t.Errorf("dispatches for the same tag must serialize GitHub Release lookup and uploads, got %+v", queue)
 	}
 }
 
@@ -331,15 +389,26 @@ func TestReleaseRerunPreservesPublishedAssets(t *testing.T) {
 		name, archive string
 		checksum      bool
 		wantUpload    []string
-		wantError     bool
+		wantError     string
+		lookupError   string
+		moveRemoteTag bool
 	}{
 		{name: "missing assets", wantUpload: []string{"archive.tar.gz", "archive.tar.gz.sha256"}},
 		{name: "partial release", archive: "archive content", wantUpload: []string{"archive.tar.gz.sha256"}},
 		{name: "identical release", archive: "archive content", checksum: true},
-		{name: "different archive", archive: "published content", wantError: true},
+		{name: "different archive", archive: "published content", wantError: "archive.tar.gz differs"},
+		{name: "release lookup unavailable", lookupError: "release", wantError: "Could not look up the GitHub Release"},
+		{name: "asset lookup unavailable", lookupError: "assets", wantError: "Could not list published assets"},
+		{name: "remote tag changes during asset check", moveRemoteTag: true, wantError: "no longer points to the verified commit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := taggedReleaseRepo(t)
+			commitCmd := exec.Command("git", "rev-parse", "refs/tags/v1.10.0^{commit}")
+			commitCmd.Dir = dir
+			commit, err := commitCmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
 			published := filepath.Join(dir, "published")
 			if err := os.Mkdir(published, 0o755); err != nil {
 				t.Fatal(err)
@@ -354,13 +423,31 @@ func TestReleaseRerunPreservesPublishedAssets(t *testing.T) {
 			writeReleaseFixture(t, filepath.Join(dir, "archive.tar.gz.sha256"), "checksum", 0o644)
 			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
 set -euo pipefail
+list_assets() {
+  if [[ "$MOVE_REMOTE_TAG" == true ]]; then
+    git --git-dir="$PWD/origin.git" update-ref "refs/tags/$REF_NAME" 'refs/tags/v1.9.0'
+  fi
+  for asset in "$PUBLISHED"/*; do
+    [[ ! -f "$asset" ]] || basename "$asset"
+  done
+}
 case "$1 $2" in
   'release view')
-    if [[ "$#" -gt 3 ]]; then
-      for asset in "$PUBLISHED"/*; do
-        [[ ! -f "$asset" ]] || basename "$asset"
-      done
-    fi
+    [[ -z "$LOOKUP_ERROR" ]] || exit 1
+    list_assets
+    ;;
+  'api --paginate')
+    case "$3" in
+      "repos/$GITHUB_REPOSITORY/releases")
+        [[ "$LOOKUP_ERROR" != release ]] || exit 1
+        echo 123
+        ;;
+      "repos/$GITHUB_REPOSITORY/releases/123/assets")
+        [[ "$LOOKUP_ERROR" != assets ]] || exit 1
+        list_assets
+        ;;
+      *) exit 2 ;;
+    esac
     ;;
   'release download')
     [[ "$4" == --pattern && "$6" == --dir ]]
@@ -370,20 +457,27 @@ case "$1 $2" in
     shift 3
     for asset in "$@"; do printf '%s\n' "${asset##*/}"; done > "$PUBLISHED/uploaded"
     ;;
+  'release create') touch "$PUBLISHED/created" ;;
   *) exit 2 ;;
 esac
 `, 0o755)
-			script := strings.ReplaceAll(publishingStep(t, "gh-release", "Create or update release"), "/tmp/binaries", "$PWD")
+			script := strings.NewReplacer("/tmp/binaries", "$PWD", "/tmp/release-notes.md", `"$PWD/release-notes.md"`).
+				Replace(publishingStep(t, "gh-release", "Create or update release"))
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME=v1.0.0", "PUBLISHED="+published, "RUNNER_TEMP="+dir)
+				"REF_NAME=v1.10.0", "COMMIT="+strings.TrimSpace(string(commit)), "PUBLISHED="+published,
+				"RUNNER_TEMP="+dir, "GITHUB_REPOSITORY=alternet-dev/wavefront", "GITHUB_SERVER_URL=https://github.com",
+				"LOOKUP_ERROR="+tc.lookupError, fmt.Sprintf("MOVE_REMOTE_TAG=%t", tc.moveRemoteTag))
 			out, err := cmd.CombinedOutput()
-			if (err != nil) != tc.wantError {
+			if (err != nil) != (tc.wantError != "") {
 				t.Fatalf("release rerun: %v\n%s", err, out)
 			}
-			if tc.wantError && !strings.Contains(string(out), "archive.tar.gz differs") {
-				t.Errorf("expected archive mismatch error, got %q", out)
+			if !strings.Contains(string(out), tc.wantError) {
+				t.Errorf("expected %q, got %q", tc.wantError, out)
+			}
+			if _, err := os.Stat(filepath.Join(published, "created")); !os.IsNotExist(err) {
+				t.Errorf("existing or unverified release must not be created again, got %v", err)
 			}
 			data, err := os.ReadFile(filepath.Join(published, "uploaded"))
 			if err != nil && !os.IsNotExist(err) {
@@ -414,14 +508,28 @@ func taggedReleaseRepo(t *testing.T) string {
 	runReleaseCommand(t, repo, "git", "config", "user.name", "Release Test")
 	runReleaseCommand(t, repo, "git", "config", "user.email", "release-test@example.com")
 	runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "Maintenance release")
-	runReleaseCommand(t, repo, "git", "tag", "v1.9.0")
+	runReleaseCommand(t, repo, "git", "tag", "-am", "Maintenance release", "v1.9.0")
 	runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "Stable release")
 	runReleaseCommand(t, repo, "git", "update-ref", "refs/remotes/origin/trunk", "HEAD")
 	runReleaseCommand(t, repo, "git", "tag", "-am", "Stable release", "v1.10.0")
-	for _, tag := range []string{"v1.10.0+build.1", "v1.11.0-rc.1", "v1.99.0+build-1", "version"} {
-		runReleaseCommand(t, repo, "git", "tag", tag)
+	for _, tag := range []string{
+		"v1.10.0+build.1", "v1.10.0-build.1", "v1.10.0_plus_build.1", "v1.10.0@rc.1",
+		"v1.10.0_+build.1", "v1.11.0-rc.1", "v1.99.0+build-1", "version",
+	} {
+		runReleaseCommand(t, repo, "git", "tag", "-am", "Release", tag)
 	}
+	runReleaseCommand(t, repo, "git", "tag", "v1.8.0")
 	runReleaseCommand(t, repo, "git", "commit", "--quiet", "--allow-empty", "-m", "Outside trunk")
-	runReleaseCommand(t, repo, "git", "tag", "v9.0.0")
+	runReleaseCommand(t, repo, "git", "tag", "-am", "Outside trunk", "v9.0.0")
+	runReleaseCommand(t, repo, "git", "init", "--quiet", "--bare", filepath.Join(repo, "origin.git"))
+	runReleaseCommand(t, repo, "git", "remote", "add", "origin", filepath.Join(repo, "origin.git"))
+	runReleaseCommand(t, repo, "git", "push", "origin", "refs/remotes/origin/trunk:refs/heads/trunk", "--tags")
+	scriptsDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(scriptsDir, filepath.Join(repo, "scripts")); err != nil {
+		t.Fatal(err)
+	}
 	return repo
 }

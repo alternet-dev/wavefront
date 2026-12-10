@@ -12,10 +12,40 @@ stable_version() {
   fi
 }
 
-require_tag_commit() {
+release_image_tag() {
+  local tag=$1
+  # Keep Docker-compatible version tags as-is. Encode the others in a
+  # namespace that no Git release tag can occupy.
+  if [[ "$tag" == *[+@]* ]]; then
+    tag=${tag//_/__}
+    tag=${tag//+/_plus_}
+    tag=${tag//@/_at_}
+    tag="git-$tag"
+  fi
+  [[ ${#tag} -le 128 ]] || return 1
+  printf '%s\n' "$tag"
+}
+
+refresh_release_refs() {
+  git fetch --quiet --no-tags --prune origin \
+    '+refs/heads/trunk:refs/remotes/origin/trunk' '+refs/tags/v*:refs/tags/v*'
+}
+
+release_tag_commit() {
+  git rev-parse --verify "refs/tags/$1^{tag}" >/dev/null &&
+    git rev-parse --verify "refs/tags/$1^{commit}"
+}
+
+check_tag_commit() {
   local tag=$1 expected=$2 commit
-  if ! commit=$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null) || [[ "$commit" != "$expected" ]]; then
-    echo "::error::Release tag $tag no longer points to the verified commit." >&2
+  if ! commit=$(release_tag_commit "$tag" 2>/dev/null) || [[ "$commit" != "$expected" ]]; then
+    echo "::error::Release tag $tag no longer points to the verified commit as an annotated tag." >&2
     return 1
   fi
+}
+
+require_tag_commit() {
+  local tag=$1
+  git fetch --quiet --no-tags origin "+refs/tags/$tag:refs/tags/$tag" &&
+    check_tag_commit "$@"
 }

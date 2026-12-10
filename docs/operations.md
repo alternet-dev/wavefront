@@ -216,16 +216,29 @@ gh api repos/alternet-dev/wavefront/dispatches \
   -f "client_payload[tag]=$tag"
 ```
 
-GitHub loads the workflow from `trunk`. The workflow resolves the tag and
-verifies its ancestry before building the Linux CLI tarballs or the
-multi-architecture image. The verified commit supplies the source.
+GitHub loads the workflow from `trunk`. The workflow fetches the current
+`trunk` and tags, checks for an annotation, and verifies ancestry before
+building the Linux CLI tarballs or the multi-architecture image. The verified
+commit supplies the source.
 The workflow's `trunk` revision supplies the pinned Dockerfile and the Go
 patch version used by CI and both release builds.
 
-The image gets a version tag. Only the highest stable version tagged on
-`trunk` is eligible for `latest`. A GitHub Release rerun compares published
-tarballs and SHA-256 checksum files with the rebuilt files, uploads missing
-files, and fails on any difference.
+The workflow queues GitHub Release updates for the same tag one at a time.
+It compares published tarballs and SHA-256 checksum files with the rebuilt
+files, rechecks the remote tag, and uploads missing files. A lookup failure,
+asset mismatch, or changed tag stops the workflow before it pushes any image
+tags.
+
+The image uses the Git version tag when it is Docker-compatible. For Git tags
+containing `+` or `@`, the image tag starts with `git-` and encodes `_` as
+`__`, `+` as `_plus_`, and `@` as `_at_`. For example, `v1.2.3+build.1`
+becomes `git-v1.2.3_plus_build.1`. The resulting tag must fit Docker's
+128-character limit.
+
+The manifest job refreshes `trunk` and its tags while holding the image
+publication queue. Only the highest stable version with an annotated tag on
+`trunk` is eligible for `latest`. The job rechecks the remote tag before
+pushing the manifest.
 
 After the image and GitHub Release are published, the workflow queues
 Homebrew formula updates one at a time. The image, GitHub Release, and tap

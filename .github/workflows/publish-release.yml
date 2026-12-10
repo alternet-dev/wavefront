@@ -22,6 +22,7 @@ jobs:
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       commit: ${{ steps.verify.outputs.commit }}
+      image_tag: ${{ steps.verify.outputs.image_tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -53,15 +54,21 @@ jobs:
             echo "::error::Invalid release input: expected a version tag beginning with v and a digit." >&2
             exit 1
           fi
-          if ! commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null); then
-            echo "::error::Release tag $TAG does not point to a commit." >&2
+          source scripts/release/tag.sh
+          if ! image_tag=$(release_image_tag "$TAG"); then
+            echo "::error::The image tag for $TAG would exceed 128 characters." >&2
+            exit 1
+          fi
+          refresh_release_refs
+          if ! commit=$(release_tag_commit "$TAG" 2>/dev/null); then
+            echo "::error::Release tag $TAG must be an annotated tag pointing to a commit." >&2
             exit 1
           fi
           if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/trunk; then
             echo "::error::Release tag $TAG cannot be published because its commit is not on trunk." >&2
             exit 1
           fi
-          printf 'tag=%s\ncommit=%s\n' "$TAG" "$commit" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\ncommit=%s\nimage_tag=%s\n' "$TAG" "$commit" "$image_tag" >> "$GITHUB_OUTPUT"
 
   # Build the per-arch image on a native runner, push it by digest, and
   # publish the digest as an artifact. arm64 via QEMU is ~20x the native
@@ -124,10 +131,10 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Stitch the per-arch digests into a single manifest list and tag it.
+  # Tag the image after the CLI assets have been verified and published.
   manifest:
     name: manifest
-    needs: [verify-tag, build]
+    needs: [verify-tag, build, gh-release]
     runs-on: ubuntu-latest
     concurrency:
       group: wavefront-image-manifest
@@ -136,28 +143,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
-
-      - name: Check latest image tag
-        id: latest
-        env:
-          TAG: ${{ needs.verify-tag.outputs.tag }}
-          COMMIT: ${{ needs.verify-tag.outputs.commit }}
-        run: |
-          set -euo pipefail
-          source scripts/release/tag.sh
-          require_tag_commit "$TAG" "$COMMIT"
-          latest=false
-          version=$(stable_version "$TAG")
-          if [[ -n "$version" ]]; then
-            tags=$(git tag --merged refs/remotes/origin/trunk --list 'v*')
-            newest=$(while IFS= read -r candidate; do
-              stable_version "$candidate"
-            done <<< "$tags" | LC_ALL=C sort -V | tail -n 1)
-            if [[ "$version" == "$newest" ]]; then
-              latest=true
-            fi
-          fi
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -173,21 +158,57 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check latest image tag
+        id: latest
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          source scripts/release/tag.sh
+          # A rerun checks out the original dispatch revision.
+          refresh_release_refs
+          check_tag_commit "$TAG" "$COMMIT"
+          latest=false
+          version=$(stable_version "$TAG")
+          if [[ -n "$version" ]]; then
+            tags=$(git for-each-ref --merged refs/remotes/origin/trunk \
+              --format='%(objecttype) %(refname:strip=2)' 'refs/tags/v*')
+            newest=$(while read -r type candidate; do
+              if [[ "$type" == tag ]] && release_image_tag "$candidate" >/dev/null; then
+                stable_version "$candidate"
+              fi
+            done <<< "$tags" | LC_ALL=C sort -V | tail -n 1)
+            if [[ "$version" == "$newest" ]]; then
+              latest=true
+            fi
+          fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY_IMAGE }}
           flavor: latest=false
           tags: |
-            type=raw,value=${{ needs.verify-tag.outputs.tag }}
+            type=raw,value=${{ needs.verify-tag.outputs.image_tag }}
             type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}
 
       - name: Create manifest list and push
-        working-directory: /tmp/digests
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
         run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf "$REGISTRY_IMAGE@sha256:%s " *)
+          set -euo pipefail
+          source scripts/release/tag.sh
+          require_tag_commit "$TAG" "$COMMIT"
+          cd /tmp/digests
+          tag_lines=$(jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          mapfile -t tags <<< "$tag_lines"
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          for digest in *; do args+=("$REGISTRY_IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
 
   # Build the Linux wavefront-bundle CLI per-arch on native runners and package
   # each as a tarball + .sha256. Outputs are uploaded as workflow artifacts
@@ -282,10 +303,13 @@ jobs:
   # prerelease. A rerun checks the bytes of published assets before uploading
   # any missing assets.
   gh-release:
-    needs: [verify-tag, manifest, build-binaries]
+    needs: [verify-tag, build, build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: wavefront-release-${{ needs.verify-tag.outputs.tag }}
+      queue: max
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -297,23 +321,25 @@ jobs:
           pattern: binary-*
           merge-multiple: true
 
-      - name: Confirm release tag
-        env:
-          TAG: ${{ needs.verify-tag.outputs.tag }}
-          COMMIT: ${{ needs.verify-tag.outputs.commit }}
-        run: |
-          set -euo pipefail
-          source scripts/release/tag.sh
-          require_tag_commit "$TAG" "$COMMIT"
-
       - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF_NAME: ${{ needs.verify-tag.outputs.tag }}
+          COMMIT: ${{ needs.verify-tag.outputs.commit }}
         run: |
           set -euo pipefail
+          source scripts/release/tag.sh
           assets=(/tmp/binaries/*.tar.gz /tmp/binaries/*.sha256)
-          if published_assets=$(gh release view "$REF_NAME" --json assets --jq '.assets[].name'); then
+          endpoint="repos/$GITHUB_REPOSITORY/releases"
+          if ! release_id=$(gh api --paginate "$endpoint" --jq ".[] | select(.tag_name == \"$REF_NAME\") | .id"); then
+            echo "::error::Could not look up the GitHub Release for $REF_NAME." >&2
+            exit 1
+          fi
+          if [[ -n "$release_id" ]]; then
+            if ! published_assets=$(gh api --paginate "$endpoint/$release_id/assets" --jq '.[].name'); then
+              echo "::error::Could not list published assets for $REF_NAME." >&2
+              exit 1
+            fi
             published_dir=$(mktemp -d "$RUNNER_TEMP/wavefront-release.XXXXXXXX")
             trap 'rm -rf "$published_dir"' EXIT
             missing=()
@@ -329,17 +355,18 @@ jobs:
                 missing+=("$asset")
               fi
             done
+            require_tag_commit "$REF_NAME" "$COMMIT"
             if [[ ${#missing[@]} -gt 0 ]]; then
               gh release upload "$REF_NAME" "${missing[@]}"
             fi
             exit 0
           fi
+          require_tag_commit "$REF_NAME" "$COMMIT"
           # Use the verified tag's annotation as the opening of the release notes.
           git tag -l --format='%(contents)' "$REF_NAME" > /tmp/release-notes.md
           printf '\nBuild the macOS CLI from the tagged source. See the [build instructions](%s/%s/blob/%s/docs/operations.md#build-the-cli-on-macos).\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REF_NAME" >> /tmp/release-notes.md
           flags=(--verify-tag)
-          source scripts/release/tag.sh
           is_prerelease "$REF_NAME" && flags+=(--prerelease)
           gh release create "$REF_NAME" \
             --title "$REF_NAME" \

@@ -1237,8 +1237,8 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 	if err := release.Needs.Decode(&needs); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(needs, []string{"verify-tag", "manifest", "build-binaries"}) {
-		t.Errorf("GitHub Release must depend on the tag verification, image, and Linux CLI builds, got %v", needs)
+	if !slices.Equal(needs, []string{"verify-tag", "build", "build-binaries"}) {
+		t.Errorf("GitHub Release must depend on tag verification, image builds, and Linux CLI builds, got %v", needs)
 	}
 	for _, step := range release.Steps {
 		if step.Name == "Create or update release" {
@@ -1266,10 +1266,6 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 	if script == "" {
 		t.Fatal("expected the workflow to publish the GitHub Release")
 	}
-	scriptsDir, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		tag        string
 		prerelease bool
@@ -1280,23 +1276,28 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 		{tag: "v0.11.0+build-2", prerelease: true},
 	} {
 		t.Run(tc.tag, func(t *testing.T) {
-			dir := t.TempDir()
-			writeReleaseFixture(t, filepath.Join(dir, "git"), "#!/bin/bash\nexit 0\n", 0o755)
+			dir := taggedReleaseRepo(t)
+			runReleaseCommand(t, dir, "git", "tag", "-am", "Release annotation", tc.tag, "refs/remotes/origin/trunk")
+			runReleaseCommand(t, dir, "git", "push", "origin", "refs/tags/"+tc.tag)
+			commitCmd := exec.Command("git", "rev-parse", "refs/tags/"+tc.tag+"^{commit}")
+			commitCmd.Dir = dir
+			commit, err := commitCmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
 			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
 set -euo pipefail
 case "$1 $2" in
-  'release view') exit 1 ;;
+  'api --paginate') [[ "$3" == "repos/$GITHUB_REPOSITORY/releases" ]] ;;
   'release create') printf '%s\n' "$@" ;;
   *) exit 2 ;;
 esac
 `, 0o755)
-			if err := os.Symlink(scriptsDir, filepath.Join(dir, "scripts")); err != nil {
-				t.Fatal(err)
-			}
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME="+tc.tag, "GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
+				"REF_NAME="+tc.tag, "COMMIT="+strings.TrimSpace(string(commit)),
+				"GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("create release: %v\n%s", err, out)
@@ -1305,6 +1306,13 @@ esac
 			if len(args) < 3 || !slices.Equal(args[:3], []string{"release", "create", tc.tag}) ||
 				!slices.Contains(args, "--verify-tag") || slices.Contains(args, "--prerelease") != tc.prerelease {
 				t.Errorf("expected release %s with prerelease=%t, got %q", tc.tag, tc.prerelease, args)
+			}
+			notes, err := os.ReadFile(filepath.Join(dir, "release-notes.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(string(notes), "Release annotation\n") {
+				t.Errorf("release notes must start with the tag annotation, got %q", notes)
 			}
 		})
 	}
@@ -1634,7 +1642,7 @@ func TestPackageLinuxRelease(t *testing.T) {
 			t.Setenv("GOARCH", target.goarch)
 			t.Setenv("CGO_ENABLED", "0")
 			for _, step := range packageSteps {
-				runReleaseCommand(t, repo, "bash", "-c", step)
+				runReleaseCommand(t, repo, "bash", "-c", "umask 022\n"+step)
 			}
 
 			archivePath := filepath.Join(repo, "dist", archive)
@@ -1647,6 +1655,9 @@ func TestPackageLinuxRelease(t *testing.T) {
 				if err := os.Chtimes(filepath.Join(repo, file), changed, changed); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if err := os.RemoveAll(filepath.Join(repo, "dist", stage)); err != nil {
+				t.Fatal(err)
 			}
 			runReleaseCommand(t, repo, "bash", "-c", "umask 077\n"+packageSteps[1])
 			after, err := os.ReadFile(archivePath)
