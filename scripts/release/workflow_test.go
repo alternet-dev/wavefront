@@ -26,10 +26,11 @@ const releaseWorkflowFile = "publish-release.yml"
 type releaseWorkflow struct {
 	On   yaml.Node
 	Jobs map[string]struct {
-		Needs    yaml.Node
-		If       string
-		Strategy struct{ Matrix yaml.Node }
-		Steps    []struct {
+		Needs       yaml.Node
+		If          string
+		Permissions map[string]string
+		Strategy    struct{ Matrix yaml.Node }
+		Steps       []struct {
 			Name, ID, Run, If, Uses string
 			Env                     map[string]string
 			With                    map[string]string

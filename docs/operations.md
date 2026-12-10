@@ -197,12 +197,17 @@ request.
 
 ## Publishing a release
 
-Keep the legacy tag-push workflow (`.github/workflows/release.yml`) disabled
-in GitHub Actions. Publish releases through the **Publish release** workflow
-(`.github/workflows/publish-release.yml`).
+Keep the legacy **Release** workflow (`.github/workflows/release.yml`)
+disabled in GitHub Actions. The repository-level setting applies to
+historical versions of the workflow. Before the first dispatch, confirm that
+any queued or running legacy jobs have finished or been canceled. The new
+**Publish release** workflow (`.github/workflows/publish-release.yml`)
+requires GitHub to report `disabled_manually` for the legacy workflow before
+either build starts.
 
-Push an annotated version tag pointing to a commit in `trunk` history. Then
-dispatch the workflow with that tag.
+Push an annotated version tag pointing to a commit in `trunk` history. To
+start publishing, send a `publish-release` repository dispatch with the tag
+in `client_payload.tag`.
 
 ```bash
 tag=v0.8.0 # Replace with the tag you pushed.

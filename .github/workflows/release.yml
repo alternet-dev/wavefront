@@ -1,0 +1,16 @@
+name: Release
+
+# Keep this path registered so the repository can keep historical copies disabled.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  retired:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report retirement
+        run: |
+          echo '::error::This workflow is retired. Use Publish release from trunk.' >&2
+          exit 1

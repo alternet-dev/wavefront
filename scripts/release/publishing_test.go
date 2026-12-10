@@ -16,9 +16,6 @@ const verifiedReleaseTag = "${{ needs.verify-tag.outputs.tag }}"
 const verifiedReleaseCommit = "${{ needs.verify-tag.outputs.commit }}"
 
 func TestReleaseUsesTrunkWorkflow(t *testing.T) {
-	if _, err := os.Stat(filepath.Join(workflowsDir, "release.yml")); !os.IsNotExist(err) {
-		t.Error("the retired tag-push workflow path must be absent")
-	}
 	workflow := readWorkflow(t, releaseWorkflowFile)
 	var events map[string]struct{ Types []string }
 	if err := workflow.On.Decode(&events); err != nil {
@@ -34,6 +31,73 @@ func TestReleaseUsesTrunkWorkflow(t *testing.T) {
 		}
 	}
 	t.Error("tag verification must read the dispatch payload")
+}
+
+func TestLegacyReleaseWorkflowIsRetired(t *testing.T) {
+	workflow := readWorkflow(t, "release.yml")
+	var events map[string]yaml.Node
+	if err := workflow.On.Decode(&events); err != nil {
+		t.Fatal(err)
+	}
+	if _, manual := events["workflow_dispatch"]; !manual || len(events) != 1 {
+		t.Error("the retained legacy workflow must have only a manual trigger")
+	}
+	if len(workflow.Jobs) != 1 {
+		t.Fatal("the legacy workflow must only report its retirement")
+	}
+	retired := workflow.Jobs["retired"]
+	if len(retired.Steps) != 1 || retired.Steps[0].Uses != "" {
+		t.Fatal("the retired workflow must only run its retirement notice")
+	}
+	cmd := exec.Command("bash", "-c", retired.Steps[0].Run)
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "Publish release") {
+		t.Fatalf("expected an error directing operators to Publish release, got %v\n%s", err, out)
+	}
+}
+
+func TestReleaseRequiresLegacyWorkflowDisabled(t *testing.T) {
+	const stepName = "Confirm legacy release workflow is disabled"
+	verify := readWorkflow(t, releaseWorkflowFile).Jobs["verify-tag"]
+	if verify.Permissions["actions"] != "read" {
+		t.Error("cutover verification requires read access to workflow state")
+	}
+	script := publishingStep(t, "verify-tag", stepName)
+	for _, step := range verify.Steps {
+		if step.Name == stepName && step.Env["GH_TOKEN"] != "${{ github.token }}" {
+			t.Error("cutover verification must use the job token")
+		}
+	}
+
+	for _, tc := range []struct{ name, state, status, wantError string }{
+		{"disabled", "disabled_manually", "0", ""},
+		{"active", "active", "0", "Disable the legacy Release workflow"},
+		{"deleted", "deleted", "0", "Disable the legacy Release workflow"},
+		{"unavailable", "", "1", "Could not verify the legacy Release workflow state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
+if [[ "$*" != 'api repos/alternet-dev/wavefront/actions/workflows/release.yml --jq .state' ]]; then
+  exit 2
+fi
+printf '%s\n' "$LEGACY_STATE"
+exit "$API_STATUS"
+`, 0o755)
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"GITHUB_REPOSITORY=alternet-dev/wavefront", "LEGACY_STATE="+tc.state, "API_STATUS="+tc.status)
+			out, err := cmd.CombinedOutput()
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("expected publishing to proceed, got %v\n%s", err, out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(string(out), tc.wantError) {
+				t.Fatalf("expected publishing to stop with %q, got %v\n%s", tc.wantError, err, out)
+			}
+		})
+	}
 }
 
 func TestReleaseBuildsVerifiedSourceWithTrunkToolchain(t *testing.T) {

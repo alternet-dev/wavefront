@@ -17,6 +17,7 @@ jobs:
   verify-tag:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
@@ -25,6 +26,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
+      - name: Confirm legacy release workflow is disabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml" --jq .state); then
+            echo '::error::Could not verify the legacy Release workflow state.' >&2
+            exit 1
+          fi
+          if [[ "$state" != disabled_manually ]]; then
+            echo '::error::Disable the legacy Release workflow in GitHub Actions before publishing.' >&2
+            exit 1
+          fi
       - name: Verify trunk ancestry
         id: verify
         env:
