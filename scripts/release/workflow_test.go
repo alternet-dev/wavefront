@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,6 +31,7 @@ type releaseWorkflow struct {
 		Steps    []struct {
 			Name, ID, Run, If, Uses string
 			Env                     map[string]string
+			With                    map[string]string
 		}
 		Concurrency struct {
 			Group, Queue     string
@@ -1240,14 +1242,28 @@ func checkReleasePublishesOnLinux(t *testing.T, workflow releaseWorkflow) {
 		t.Errorf("expected only the two Linux CLI release targets, got %v", targets)
 	}
 
+	// Compare published assets before moving image tags, and announce the release
+	// once its image can be pulled. A job without a condition runs only when every
+	// job it needs succeeds.
+	onSuccess := []string{"", "success()", "${{ success() }}"}
+	for name, want := range map[string][]string{
+		"check-assets": {"build-binaries"},
+		"manifest":     {"build", "check-assets"},
+		"gh-release":   {"build-binaries", "manifest"},
+	} {
+		job := workflow.Jobs[name]
+		var needs []string
+		if job.Needs.Kind == yaml.ScalarNode {
+			needs = []string{job.Needs.Value}
+		} else if err := job.Needs.Decode(&needs); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(needs)
+		if !slices.Equal(needs, want) || !slices.Contains(onSuccess, job.If) {
+			t.Errorf("%s must run after %v succeed, got needs %v with if %q", name, want, needs, job.If)
+		}
+	}
 	release := workflow.Jobs["gh-release"]
-	var needs []string
-	if err := release.Needs.Decode(&needs); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(needs, []string{"manifest", "build-binaries"}) {
-		t.Errorf("GitHub Release must depend on the image and Linux CLI builds, got %v", needs)
-	}
 	for _, step := range release.Steps {
 		if step.Name == "Create or update release" {
 			if !strings.Contains(step.Run, "#build-the-cli-on-macos") {
@@ -1267,7 +1283,7 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 				t.Fatalf("GitHub Release REF_NAME = %q, want %q", got, want)
 			}
 			// Keep release notes in the test directory.
-			script = strings.ReplaceAll(step.Run, "/tmp/release-notes.md", `"$PWD/release-notes.md"`)
+			script = strings.ReplaceAll(step.Run, "/tmp/release-notes.md", `"$RELEASE_NOTES_FILE"`)
 			break
 		}
 	}
@@ -1288,12 +1304,14 @@ func TestGitHubReleaseClassifiesTags(t *testing.T) {
 		{tag: "v0.11.0+build-2", prerelease: true},
 	} {
 		t.Run(tc.tag, func(t *testing.T) {
-			dir := t.TempDir()
-			writeReleaseFixture(t, filepath.Join(dir, "git"), "#!/bin/bash\nexit 0\n", 0o755)
+			const annotation = "Release annotation\n\nChanges in this version"
+			dir := taggedReleaseRepo(t)
+			runReleaseCommand(t, dir, "git", "remote", "add", "origin", ".")
+			runReleaseCommand(t, dir, "git", "tag", "-am", annotation, tc.tag, "refs/remotes/origin/trunk")
 			writeReleaseFixture(t, filepath.Join(dir, "gh"), `#!/bin/bash
 set -euo pipefail
 case "$1 $2" in
-  'release view') exit 1 ;;
+  'api --paginate') [[ "$3" == "repos/$GITHUB_REPOSITORY/releases" ]] ;;
   'release create') printf '%s\n' "$@" ;;
   *) exit 2 ;;
 esac
@@ -1301,18 +1319,33 @@ esac
 			if err := os.Symlink(scriptsDir, filepath.Join(dir, "scripts")); err != nil {
 				t.Fatal(err)
 			}
+			notesPath := filepath.Join(dir, "release-notes.md")
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"REF_NAME="+tc.tag, "GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
-			out, err := cmd.CombinedOutput()
+				"REF_NAME="+tc.tag, "RELEASE_NOTES_FILE="+notesPath,
+				"GITHUB_SERVER_URL=https://github.com", "GITHUB_REPOSITORY=alternet-dev/wavefront")
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
 			if err != nil {
-				t.Fatalf("create release: %v\n%s", err, out)
+				t.Fatalf("create release: %v\n%s%s", err, out, stderr.String())
 			}
 			args := strings.Split(string(out), "\n")
 			if len(args) < 3 || !slices.Equal(args[:3], []string{"release", "create", tc.tag}) ||
 				!slices.Contains(args, "--verify-tag") || slices.Contains(args, "--prerelease") != tc.prerelease {
 				t.Errorf("expected release %s with prerelease=%t, got %q", tc.tag, tc.prerelease, args)
+			}
+			notesFlag := slices.Index(args, "--notes-file")
+			if notesFlag == -1 || notesFlag+1 >= len(args) || args[notesFlag+1] != notesPath {
+				t.Fatalf("expected release to use the generated notes file, got %q", args)
+			}
+			notes, err := os.ReadFile(notesPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(string(notes), annotation+"\n") {
+				t.Errorf("release notes must start with the tag annotation, got %q", notes)
 			}
 		})
 	}
@@ -1360,6 +1393,7 @@ func TestTapVersionUsesTagName(t *testing.T) {
 }
 
 func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
+	const tagCommit = "0123456789abcdef0123456789abcdef01234567"
 	tap := readWorkflow(t, "release.yml").Jobs["update-tap"]
 	scriptsDir, err := filepath.Abs("..")
 	if err != nil {
@@ -1473,7 +1507,7 @@ func TestTapPublicationOnlyAdvancesStableVersions(t *testing.T) {
 set -euo pipefail
 case " $* " in
   *" clone "*) mv checkout tap ;;
-  " rev-parse HEAD ") printf '%040d\n' 1 ;;
+  " rev-parse HEAD ") echo "$TAG_COMMIT" ;;
   " symbolic-ref --short HEAD ") echo main ;;
   " diff --staged --quiet ") exit 1 ;;
   " config "*|" add "*|" commit "*) ;;
@@ -1492,6 +1526,7 @@ echo 123
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("REF_NAME", tc.tag)
 			t.Setenv("TAG", tc.tag)
+			t.Setenv("TAG_COMMIT", tagCommit)
 			t.Setenv("APP_SLUG", "test-app")
 			t.Setenv("BOT_USER_ID", "123")
 			t.Setenv("REPO", "alternet-dev/wavefront")
@@ -1590,6 +1625,9 @@ echo 123
 			if want := "  version \"" + strings.TrimPrefix(tc.tag, "v") + "\""; !strings.Contains(string(published), want) {
 				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
 			}
+			if want := `revision: "` + tagCommit + `"`; !strings.Contains(string(published), want) {
+				t.Errorf("expected published formula to contain %q, got:\n%s", want, published)
+			}
 		})
 	}
 }
@@ -1601,7 +1639,7 @@ func TestNoPublicMacOSUploader(t *testing.T) {
 }
 
 func TestPackageLinuxRelease(t *testing.T) {
-	for _, tool := range []string{"bash", "go", "shasum", "tar"} {
+	for _, tool := range []string{"bash", "go", "python3", "shasum", "tar"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is required to package the Linux release", tool)
 		}
@@ -1635,7 +1673,31 @@ func TestPackageLinuxRelease(t *testing.T) {
 			t.Setenv("GOARCH", target.goarch)
 			t.Setenv("CGO_ENABLED", "0")
 			for _, step := range packageSteps {
-				runReleaseCommand(t, repo, "bash", "-c", step)
+				runReleaseCommand(t, repo, "bash", "-c", "umask 022\n"+step)
+			}
+
+			archivePath := filepath.Join(repo, "dist", archive)
+			before, err := os.ReadFile(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := time.Unix(1_700_000_000, 0)
+			for _, file := range []string{"README.md", "LICENSE-MIT", "LICENSE-APACHE", "wavefront-bundle"} {
+				if err := os.Chtimes(filepath.Join(repo, file), changed, changed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Stage again from scratch so the new umask applies to every file.
+			if err := os.RemoveAll(filepath.Join(repo, "dist", stage)); err != nil {
+				t.Fatal(err)
+			}
+			runReleaseCommand(t, repo, "bash", "-c", "umask 077\n"+packageSteps[1])
+			after, err := os.ReadFile(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(before, after) {
+				t.Error("repackaging the same binary must produce identical archive bytes")
 			}
 
 			clean := t.TempDir()

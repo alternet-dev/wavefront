@@ -1,16 +1,19 @@
-// Package transform is the mechanical transform runtime. It is a pure,
-// codec-agnostic unit: a closed set of four hardcoded verbs over the
-// top-level fields of a JSON object, applied in listed order, strict. It
-// imports only wireerror + encoding/json (never bundle/adapter — the server
-// passes ops + bytes), so it has no transport or codec knowledge and a
-// future GraphQL/gRPC adapter reuses it untouched.
+// Package transform applies four mechanical verbs to JSON object fields in
+// the listed order. Field paths can address top-level fields, nested fields,
+// and fields inside array elements. The runtime depends only on wireerror
+// and the standard library. It receives operations and bytes and has no
+// transport or codec knowledge.
 package transform
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"strconv"
+	"strings"
 
 	"github.com/alternet-dev/wavefront/internal/wireerror"
 )
@@ -82,7 +85,9 @@ func apply(ops []Op, body []byte, request bool) ([]byte, *wireerror.Error) {
 		return body, nil // byte-identical passthrough; no parse
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil || obj == nil || dec.Decode(new(any)) != io.EOF {
 		return nil, fail("transform target is not a JSON object")
 	}
 	opts := newOptionalizedSet()
@@ -145,14 +150,19 @@ func apply(ops []Op, body []byte, request bool) ([]byte, *wireerror.Error) {
 	return out, nil
 }
 
-// coerce converts a scalar JSON value (encoding/json: float64/string/bool)
-// to to ∈ {string, number, bool}. Mechanical only — never date/units/locale.
+// coerce converts a JSON scalar to string, number, or bool and preserves null.
 func coerce(v any, to string) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
 	switch to {
 	case "string":
 		switch x := v.(type) {
 		case string:
 			return x, nil
+		case json.Number:
+			number, _ := exactDecimal(x.String()) // JSON decoding already validated the token.
+			return number, nil
 		case float64:
 			return strconv.FormatFloat(x, 'f', -1, 64), nil
 		case bool:
@@ -161,14 +171,16 @@ func coerce(v any, to string) (any, error) {
 		return nil, errors.New("value is not a scalar")
 	case "number":
 		switch x := v.(type) {
-		case float64:
+		case json.Number, float64:
 			return x, nil
 		case string:
-			n, err := strconv.ParseFloat(x, 64)
-			if err != nil {
-				return nil, errors.New("string is not numeric")
+			if number, ok := exactDecimal(x); ok {
+				return json.Number(number), nil
 			}
-			return n, nil
+			if number, ok := exactHex(x); ok {
+				return number, nil
+			}
+			return nil, errors.New("string is not numeric")
 		}
 		return nil, errors.New("value cannot become a number")
 	case "bool":
@@ -187,4 +199,108 @@ func coerce(v any, to string) (any, error) {
 		return nil, errors.New("value cannot become a bool")
 	}
 	return nil, errors.New("unknown coerce target " + to)
+}
+
+// exactDecimal converts decimal notation to an exact JSON number token. The
+// token is in plain form without trailing fraction zeros, so a double written
+// with its shortest digits gets the text strconv.FormatFloat gives it. A
+// nonzero value written with an exponent keeps it if rounding to a double
+// overflows or yields zero, which also bounds the zeros that plain form adds.
+func exactDecimal(s string) (string, bool) {
+	if strings.ContainsRune(s, '_') {
+		// Check separator placement with the legacy parser. The conversion
+		// below uses the decimal digits directly, even outside double range.
+		if _, err := strconv.ParseFloat(s, 64); errors.Is(err, strconv.ErrSyntax) {
+			return "", false
+		}
+		s = strings.ReplaceAll(s, "_", "")
+	}
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	} else {
+		s = strings.TrimPrefix(s, "+")
+	}
+	mantissa, exponent := s, ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mantissa, exponent = s[:i], s[i+1:]
+		digits := exponent
+		if strings.HasPrefix(digits, "+") || strings.HasPrefix(digits, "-") {
+			digits = digits[1:]
+		}
+		if digits == "" || strings.Trim(digits, "0123456789") != "" {
+			return "", false
+		}
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := whole + fraction
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return "", false
+	}
+	significant := strings.TrimLeft(digits, "0")
+	if significant == "" {
+		return sign + "0", true
+	}
+	// The value is 0.<significant> times ten to the power of point.
+	point := len(whole) - (len(digits) - len(significant))
+	if exponent != "" {
+		shift, err := strconv.Atoi(exponent)
+		if err != nil || !doubleRange(significant, point, shift) {
+			return sign + plainDecimal(whole, fraction) + "e" + exponent, true
+		}
+		point += shift
+	}
+	if point < 0 {
+		significant, point = strings.Repeat("0", -point)+significant, 0
+	} else if point > len(significant) {
+		significant += strings.Repeat("0", point-len(significant))
+	}
+	return sign + plainDecimal(significant[:point], strings.TrimRight(significant[point:], "0")), true
+}
+
+// exactHex converts a hexadecimal floating-point string to an exact JSON
+// number token. It rejects a value that a double would round.
+func exactHex(s string) (json.Number, bool) {
+	if !strings.ContainsAny(s, "xX") {
+		return "", false
+	}
+	number, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return "", false
+	}
+	const doublePrecision = 53
+	exact, _, err := big.ParseFloat(s, 0, doublePrecision, big.ToNearestEven)
+	if err != nil || exact.Acc() != big.Exact || exact.Cmp(big.NewFloat(number)) != 0 {
+		return "", false
+	}
+	if exact.Sign() == 0 && exact.Signbit() {
+		return "-0", true
+	}
+	// A reduced denominator of 2^n needs exactly n decimal places.
+	rational, _ := exact.Rat(nil)
+	return json.Number(rational.FloatString(rational.Denom().BitLen() - 1)), true
+}
+
+// doubleRange reports whether 0.<significant> times ten to the power of
+// point+shift rounds to a finite, nonzero double. It bounds the power before it
+// calls ParseFloat, which does not read a long exponent to the end.
+func doubleRange(significant string, point, shift int) bool {
+	const limit = 400 // Doubles need powers from -323 to 309.
+	if shift < -limit-point || shift > limit-point {
+		return false
+	}
+	f, err := strconv.ParseFloat("0."+significant+"e"+strconv.Itoa(point+shift), 64)
+	return err == nil && f != 0
+}
+
+// plainDecimal joins the digits around a decimal point as a JSON number.
+func plainDecimal(whole, fraction string) string {
+	whole = strings.TrimLeft(whole, "0")
+	if whole == "" {
+		whole = "0"
+	}
+	if fraction != "" {
+		whole += "." + fraction
+	}
+	return whole
 }
