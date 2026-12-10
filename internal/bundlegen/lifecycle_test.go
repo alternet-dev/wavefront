@@ -494,6 +494,13 @@ func testLifecyclePreservesLegacyPrefixedLayer(t *testing.T, legacy string) {
 	dir := t.TempDir()
 	const replacedRoute = "/v3/replaced"
 	source := lifecycleOpenAPI(t, legacy, replacedRoute)
+	missingBundle := filepath.Join(t.TempDir(), "missing-bundle")
+	if err := bundlegen.Add(source, missingBundle, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
+		t.Fatalf("Add --force must reject a prefixed layer in a missing bundle: %v", err)
+	}
+	if _, err := os.Lstat(missingBundle); !os.IsNotExist(err) {
+		t.Errorf("rejected Add --force changed the missing bundle directory: %v", err)
+	}
 	if err := bundlegen.Add(source, dir, true); err == nil || !strings.Contains(err.Error(), "reserved prefix") {
 		t.Fatalf("Add --force must reject a new prefixed layer: %v", err)
 	}
