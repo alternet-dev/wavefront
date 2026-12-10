@@ -163,12 +163,14 @@ request.
   removal exclude those names from the set of versions. `add --force`
   stages the replacement before publishing it. It uses atomic directory
   exchange where available. With ordinary renames it moves the old layer
-  into staging and attempts to restore it if installation fails. If the
-  rollback rename also fails, the error gives the backup's location in
-  staging. Once directory reads can proceed, loads and packing use the
-  backup while the live layer is absent, and the next edit restores it.
+  to a reserved name at the bundle root and attempts to restore it if
+  installation fails. If the rollback rename also fails, the error gives
+  the backup's location. Once directory reads can proceed, loads and packing
+  use the backup while the live layer is absent, and the next edit restores it.
   If the new layer was installed before the interruption, reads use the
-  new layer and the next edit cleans up the backup.
+  new layer. Recovery lets editors with write access to the bundle root
+  continue once the live layer is in place. The owner can clean up any
+  reserved files that the recovering editor lacked permission to delete.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
   transform override in `resolution.yaml` targeting the next newer version.
   It preserves existing overrides and comments. Fill the request and response
@@ -184,7 +186,8 @@ request.
   replacement and the shared group retains access. Save manual routing edits
   before running either command and wait for it to finish before saving again.
   The commands recheck the manifest before publication and ask you to retry
-  if they detect a concurrent save.
+  if they detect a concurrent save. Replacing an existing manifest requires
+  write access to that file.
   Removal stages a new manifest only when it deletes overrides. Once the
   layer moves, directory loads and packing verify the hashes of the live
   and staged manifests against the removal record while the staged
@@ -194,10 +197,12 @@ request.
   version.
   If publication fails, the command attempts to restore the layer. If the
   rollback rename also fails, the error gives the staging location of the
-  backup. The next edit finishes an interrupted removal before applying its
-  own changes, so a version already absent from directory reads and packing
-  stays absent. If the live manifest's contents still match, recovery uses
-  its current permissions and group when publishing the staged manifest.
+  backup. A new removal checks eligibility against the layers and manifest
+  that readers see. If it passes, the command finishes the interrupted
+  removal before applying the new one. A refusal leaves the earlier
+  recovery state intact. If the live manifest's contents still match,
+  recovery uses its current permissions and group when publishing the
+  staged manifest.
   If recovery reports a manifest mismatch,
   move the backup layer from the named staging directory back to its live
   path before retrying. The retry clears the abandoned record and its
@@ -205,10 +210,9 @@ request.
   manifest. When cleanup fails after publication, the error identifies
   the backup.
 - **Recover an interrupted edit using the portable directory lock.**
-  On platforms that use the portable lock, including Unix when `flock`
-  reports that it is unsupported, the CLI uses a `held` subdirectory in
-  `.wavefront-tmp-edit-lock`. On Windows, the CLI uses `LockFileEx` and
-  reports any locking error directly.
+  The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock` on
+  platforms without advisory locks and when the filesystem reports that
+  `flock` on Unix or `LockFileEx` on Windows is unsupported.
   Loads and packing continue while `held` exists and treat an interrupted
   edit as described above. They ask you to retry if an edit changes the
   bundle during the read. Other edits fail while `held` exists. If it

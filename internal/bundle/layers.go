@@ -17,9 +17,14 @@ func IsTemporaryEntry(name string) bool {
 	return strings.HasPrefix(strings.ToLower(name), TemporaryEntryPrefix)
 }
 
-// DirectoryLayers lists the layer names discovered in a directory bundle.
+// DirectoryLayers lists the logical layers, including any backed-up layer
+// that readers still see. The caller must hold the directory edit lock.
 func DirectoryLayers(dir string) ([]string, error) {
-	return layerDirs(directorySource{os.DirFS(dir)}, dir)
+	view, err := readDirectoryEdit(directorySource{os.DirFS(dir)}, true)
+	if err != nil {
+		return nil, err
+	}
+	return layerDirs(view, dir)
 }
 
 // layerDirs keeps the source's lexical directory order for loading.

@@ -59,3 +59,52 @@ func TestLifecyclePreservesSharedResolutionEditing(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycleRecoversReplacementFromReadOnlyStage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged editor")
+	}
+	dir := t.TempDir()
+	const version = "1.0.0"
+	live := filepath.Join(dir, version)
+	stage, err := makeStagingDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(stage, 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Error(err)
+		}
+	})
+	staged := filepath.Join(stage, "layer")
+	for _, layer := range []string{live, staged} {
+		if err := os.Mkdir(layer, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous, err := os.Stat(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange := func(string, string) error { return errors.New("directory exchange unavailable") }
+	if _, err := replaceLayer(staged, live, exchange); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the interrupted state before the staged layer was installed.
+	if err := os.Rename(live, staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stage, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverReplacement(dir); err != nil {
+		t.Fatalf("recover replacement with bundle-root write access: %v", err)
+	}
+	restored, err := os.Stat(live)
+	if err != nil || !os.SameFile(previous, restored) {
+		t.Fatalf("previous layer was not restored: %v", err)
+	}
+	if err := recoverReplacement(dir); err != nil {
+		t.Errorf("staging cleanup still blocks later edits: %v", err)
+	}
+}

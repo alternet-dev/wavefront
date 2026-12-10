@@ -9,19 +9,21 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/alternet-dev/wavefront/internal/bundle"
 )
 
-func writePackedBundle(dst *os.File, view bundle.DirectorySnapshot, compression int) error {
+func writePackedBundle(dst *os.File, view bundle.DirectorySnapshot, compression int, directorySuffix string) error {
 	gz, err := gzip.NewWriterLevel(dst, compression)
 	if err != nil {
 		return err
 	}
 	gz.ModTime, gz.OS = time.Time{}, 255
 	tw := tar.NewWriter(gz)
-	var state packState
+	state := packState{directorySuffix: directorySuffix}
 	if err := writeDir(tw, view, ".", &state); err != nil {
 		return err
 	}
@@ -38,6 +40,21 @@ func writeDir(tw *tar.Writer, view bundle.DirectorySnapshot, dir string, state *
 	entries, err := view.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read bundle directory %s: %w", dir, err)
+	}
+	if state.directorySuffix != "" {
+		// Windows archives historically sorted by full native paths. Compare
+		// directories with their separator before descending into them.
+		suffix := state.directorySuffix
+		slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+			left, right := a.Name(), b.Name()
+			if a.IsDir() {
+				left += suffix
+			}
+			if b.IsDir() {
+				right += suffix
+			}
+			return strings.Compare(left, right)
+		})
 	}
 	for _, entry := range entries {
 		name := path.Join(dir, entry.Name())

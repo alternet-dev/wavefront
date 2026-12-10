@@ -1,0 +1,50 @@
+package bundle
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestDirectoryWindowsReadFallsBackWhenLockingIsUnsupported(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, directoryEditLock)
+	if err := os.Mkdir(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "lock"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock := func(windows.Handle, uint32, uint32, uint32, uint32, *windows.Overlapped) error {
+		return windows.ERROR_NOT_SUPPORTED
+	}
+	run := func(read func() error) error {
+		return readDirectory(dir, root.FS(), func() (func(), error) {
+			return lockWindowsDirectoryForRead(root, lock)
+		}, read)
+	}
+	if err := run(func() error {
+		// Leave a portable hold behind when the editor exits.
+		_, err := lockWindowsDirectory(dir, true, lock)
+		return err
+	}); !errors.Is(err, errDirectoryChanged) {
+		t.Errorf("overlapping edit: %v, want a retry", err)
+	}
+	if err := run(func() error { return nil }); err != nil {
+		t.Errorf("read after interrupted edit: %v", err)
+	}
+	lock = func(windows.Handle, uint32, uint32, uint32, uint32, *windows.Overlapped) error {
+		return windows.ERROR_ACCESS_DENIED
+	}
+	if err := run(func() error { return nil }); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Errorf("lock access denied: %v, want the permission error", err)
+	}
+}

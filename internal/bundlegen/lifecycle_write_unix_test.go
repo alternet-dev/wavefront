@@ -113,6 +113,27 @@ func TestLifecycleWriteLimitHelper(t *testing.T) {
 	}
 }
 
+func TestLifecycleRetireRefusesReadOnlyManifest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged editor")
+	}
+	dir := t.TempDir()
+	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
+	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
+	const original = "version: 1 # existing manifest\n"
+	bundletest.WriteResolution(t, dir, original)
+	manifest := filepath.Join(dir, "resolution.yaml")
+	if err := os.Chmod(manifest, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Retire(dir, "1.0.0"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Retire = %v, want a manifest permission error", err)
+	}
+	if got := string(readLifecycleFile(t, manifest)); got != original {
+		t.Error("retirement replaced the read-only manifest")
+	}
+}
+
 func TestLifecycleRetirePreservesOperatorEdit(t *testing.T) {
 	testLifecyclePreservesOperatorEdit(t, bundlegen.Retire, "1.0.0")
 }

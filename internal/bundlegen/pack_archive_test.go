@@ -2,15 +2,103 @@ package bundlegen
 
 import (
 	"archive/tar"
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/alternet-dev/wavefront/internal/bundle"
 	"github.com/alternet-dev/wavefront/internal/bundletest"
 )
+
+func TestPackPreservesWindowsPathOrder(t *testing.T) {
+	descriptors := bundletest.FDSBytes(t)
+	dir := bundletest.MultiDir(t,
+		bundletest.Layer{Name: "1.0.0", Descriptors: descriptors, OpenAPI: bundletest.ValidOpenAPI,
+			Versions: strings.ReplaceAll(bundletest.ValidVersions, "2024-11", "1.0.0")},
+		bundletest.Layer{Name: "1.0.0-rc.1", Descriptors: descriptors, OpenAPI: bundletest.ValidOpenAPI,
+			Versions: strings.ReplaceAll(bundletest.ValidVersions, "2024-11", "1.0.0-rc.1")},
+	)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var archive bytes.Buffer
+	err = bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
+		tw := tar.NewWriter(&archive)
+		if err := writeDir(tw, view, ".", &packState{directorySuffix: `\`}); err != nil {
+			return err
+		}
+		return tw.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	reader := tar.NewReader(&archive)
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, header.Name)
+	}
+	if !slices.IsSortedFunc(names, func(a, b string) int {
+		return strings.Compare(strings.ReplaceAll(a, "/", `\`), strings.ReplaceAll(b, "/", `\`))
+	}) {
+		t.Errorf("archive members are out of Windows path order: %v", names)
+	}
+}
+
+func TestPackUsesValidatedManifestContents(t *testing.T) {
+	dir := bundletest.Dir(t, "")
+	const original = "version: 1\n# original\n"
+	bundletest.WriteResolution(t, dir, original)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var archive bytes.Buffer
+	err = bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
+		tw := tar.NewWriter(&archive)
+		if err := os.WriteFile(filepath.Join(dir, "resolution.yaml"), []byte("version: 2\n# modified\n"), 0o644); err != nil {
+			return err
+		}
+		if err := writeDir(tw, view, ".", &packState{}); err != nil {
+			return err
+		}
+		return tw.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&archive)
+	for {
+		header, err := tr.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Name != "resolution.yaml" {
+			continue
+		}
+		raw, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != original {
+			t.Errorf("packed manifest = %q, want the revision validated before packing", raw)
+		}
+		break
+	}
+}
 
 func TestPackRejectsReplacedListedManifest(t *testing.T) {
 	dir := bundletest.Dir(t, "")

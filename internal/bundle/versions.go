@@ -88,7 +88,7 @@ func CompareVersions(a, b string) int {
 	if leftSemantic && rightSemantic {
 		return compareSemanticVersions(left, right)
 	}
-	return compareNaturalNames(a, b)
+	return compareNatural(a, b)
 }
 
 func compareSemanticVersions(a, b semanticVersion) int {

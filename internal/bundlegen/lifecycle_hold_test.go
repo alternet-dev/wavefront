@@ -159,7 +159,7 @@ func TestLifecycleReadDuringHeldEdit(t *testing.T) {
 				return err
 			}
 			_, err = replaceLayer(filepath.Join(stage, "layer"), filepath.Join(dir, "1.0.0"), noExchange)
-			return errors.Join(wantMissing(err), finishReplacement(stage))
+			return errors.Join(wantMissing(err), finishReplacement(stage, bundle.ReplacementBackupPath(stage)))
 		}, true},
 		{"retirement", edit("", func(raw []byte) ([]byte, error) {
 			return []byte(strings.Replace(string(raw), "legacy", "newest", 1)), nil

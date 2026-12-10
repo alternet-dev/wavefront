@@ -45,7 +45,7 @@ func Pack(bundleDir, output string) error {
 	}
 	defer os.Remove(tmp.Name())
 	if err := bundle.ReadDirectorySnapshot(directory, func(view bundle.DirectorySnapshot) error {
-		return writePackedBundle(tmp, view, gzip.BestCompression)
+		return writePackedBundle(tmp, view, gzip.BestCompression, "")
 	}); err != nil {
 		tmp.Close()
 		return err

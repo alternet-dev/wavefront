@@ -433,7 +433,7 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory: %w", err)
 	}
-	unlock, _, err := lockBundleForEdit(bundleDir)
+	unlock, err := lockBundleForEdit(bundleDir)
 	if err != nil {
 		return err
 	}
@@ -463,7 +463,7 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 			return
 		}
 		if exists {
-			err = errors.Join(err, finishReplacement(stage))
+			err = errors.Join(err, finishReplacement(stage, bundle.ReplacementBackupPath(stage)))
 		} else {
 			err = errors.Join(err, cleanStage(stage))
 		}

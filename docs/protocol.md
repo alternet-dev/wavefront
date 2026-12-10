@@ -36,7 +36,9 @@ precedence, so a prerelease comes before its release. A leading `v` is
 accepted, and build metadata does not affect precedence. For other
 comparisons, use the full names, comparing digit runs by numeric value
 and other characters lexically. This keeps date-style names in
-chronological order. The listing breaks ties lexically by full name.
+chronological order. Digit runs with the same numeric value have equal
+precedence even when their leading zeros differ. The listing breaks ties
+lexically by full name.
 
 Mixed-name comparisons can conflict with semantic-version precedence.
 The bundle lists semantic versions and other names by merging their

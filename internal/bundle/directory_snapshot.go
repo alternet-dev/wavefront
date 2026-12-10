@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -13,7 +14,33 @@ import (
 
 // DirectorySnapshot presents the logical paths and contents of a validated
 // bundle, including any changes readers see during recovery.
-type DirectorySnapshot struct{ view directoryEdit }
+type DirectorySnapshot struct {
+	view     directoryEdit
+	manifest fs.FileInfo
+}
+
+func (s *DirectorySnapshot) captureManifest() error {
+	s.view.resolutionPinned = true
+	file, err := s.view.Open(fileResolution)
+	if errors.Is(err, fs.ErrNotExist) && s.view.resolution == nil {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	s.manifest, err = file.Stat()
+	if err != nil {
+		return err
+	}
+	if !s.manifest.Mode().IsRegular() {
+		return fmt.Errorf("bundle entry %s is not a regular file", fileResolution)
+	}
+	if s.view.resolution == nil {
+		s.view.resolution, err = io.ReadAll(file)
+	}
+	return err
+}
 
 func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err := s.checkPath(name); err != nil {
@@ -21,6 +48,12 @@ func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 	}
 	entries, err := s.view.readDir(name)
 	if err == nil && name == "." {
+		hasManifest := slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
+			return entry.Name() == fileResolution
+		})
+		if hasManifest != (s.manifest != nil) {
+			return nil, errDirectoryChanged
+		}
 		entries = slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
 			return IsTemporaryEntry(entry.Name())
 		})
@@ -54,11 +87,15 @@ func (s DirectorySnapshot) OpenFile(name string, entry fs.DirEntry) (fs.File, er
 		file.Close()
 		return nil, fmt.Errorf("bundle entry %s changed while packing", name)
 	}
-	if name == fileResolution && s.view.resolution != nil {
+	if name == fileResolution {
+		if s.manifest == nil || !os.SameFile(s.manifest, info) {
+			file.Close()
+			return nil, fmt.Errorf("bundle entry %s changed while packing", name)
+		}
 		return snapshotManifest{
 			File: file,
 			data: bytes.NewReader(s.view.resolution),
-			info: snapshotManifestInfo{FileInfo: info, size: int64(len(s.view.resolution))},
+			info: snapshotManifestInfo{FileInfo: s.manifest, size: int64(len(s.view.resolution))},
 		}, nil
 	}
 	return file, nil

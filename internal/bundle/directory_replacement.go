@@ -6,12 +6,20 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
 const replacementRecordSuffix = ".replace"
 
 const PreviousLayerDirectory = "previous-layer"
+
+// ReplacementBackupPath keeps the old layer next to its live path, so moving
+// it back requires write access only to the bundle root.
+func ReplacementBackupPath(stage string) string {
+	name := TemporaryEntryPrefix + "previous-" + strings.TrimPrefix(filepath.Base(stage), StagingDirectoryPrefix)
+	return filepath.Join(filepath.Dir(stage), name)
+}
 
 // StageReplacement records the version name before its directory moves aside.
 func StageReplacement(stage, version string) error {
@@ -25,6 +33,7 @@ func ClearReplacementRecord(stage string) error {
 // PendingReplacement identifies a backup left by a forced replacement.
 type PendingReplacement struct {
 	Stage     string
+	Backup    string
 	Version   string
 	Published bool
 }
@@ -45,7 +54,13 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 			continue
 		}
 		// An incomplete stage needs no recovery, even if its record is unreadable.
-		backup, err := fs.Lstat(source.FS, path.Join(stage, PreviousLayerDirectory))
+		backupPath := ReplacementBackupPath(stage)
+		backup, err := fs.Lstat(source.FS, backupPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Also recognize backups stored inside earlier staging directories.
+			backupPath = path.Join(stage, PreviousLayerDirectory)
+			backup, err = fs.Lstat(source.FS, backupPath)
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -71,7 +86,7 @@ func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, e
 		if pending != nil {
 			return nil, errors.New("multiple interrupted bundle replacements")
 		}
-		pending = &PendingReplacement{Stage: stage, Version: version, Published: err == nil}
+		pending = &PendingReplacement{Stage: stage, Backup: backupPath, Version: version, Published: err == nil}
 	}
 	return pending, nil
 }

@@ -14,6 +14,7 @@ const (
 
 // packState accumulates counters threaded through recursive writeDir calls.
 type packState struct {
-	totalBytes int64
-	entries    int
+	totalBytes      int64
+	entries         int
+	directorySuffix string
 }
