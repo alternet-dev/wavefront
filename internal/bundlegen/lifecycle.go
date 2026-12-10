@@ -27,14 +27,14 @@ func Retire(bundleDir, version string) error {
 	if err != nil {
 		return err
 	}
-	if err := bundle.SortVersions(layers); err != nil {
-		return err
-	}
-	index := slices.Index(layers, version)
-	if index < 0 {
+	if !slices.Contains(layers, version) {
 		return fmt.Errorf("version %q is not a layer in the bundle", version)
 	}
-	if index == len(layers)-1 {
+	next, err := bundle.NextVersion(layers, version)
+	if err != nil {
+		return err
+	}
+	if next == "" {
 		return fmt.Errorf("refusing to retire the current version %q", version)
 	}
 
@@ -42,7 +42,7 @@ func Retire(bundleDir, version string) error {
 	if err != nil {
 		return err
 	}
-	raw, err := bundle.ResolutionForRetirement(resolution.data, version, layers[index+1])
+	raw, err := bundle.ResolutionForRetirement(resolution.data, version, next)
 	if err != nil {
 		return err
 	}
@@ -73,8 +73,14 @@ func Remove(bundleDir, version string) error {
 		return fmt.Errorf("version %q is not a layer in the bundle", version)
 	}
 	for _, layer := range layers {
-		if bundle.CompareVersions(layer, version) < 0 {
+		if layer == version {
+			continue
+		}
+		switch order := bundle.CompareVersions(layer, version); {
+		case order < 0:
 			return fmt.Errorf("refusing to remove %q: only the oldest layer may be removed, and %q is older", version, layer)
+		case order == 0:
+			return fmt.Errorf("refusing to remove %q: only the oldest layer may be removed, and %q has equal precedence", version, layer)
 		}
 	}
 
@@ -286,16 +292,41 @@ func recoverRemoval(dir string) (string, error) {
 		return "", nil
 	}
 	stage := filepath.Join(dir, pending.Stage)
-	if pending.Published {
-		if err := bundle.ValidateDirectoryEdit(dir, nil, ""); err != nil {
-			return "", err
-		}
-		return pending.Version, finishRemoval(stage)
-	}
-	if err := os.Rename(filepath.Join(stage, "layer"), filepath.Join(dir, pending.Version)); err != nil {
+	if err := bundle.ValidateDirectoryEdit(dir, pending.Resolution, pending.Version); err != nil {
 		return "", err
 	}
-	return "", finishRemoval(stage)
+	if !pending.Published {
+		if err := publishRecoveredRemoval(dir, stage, pending); err != nil {
+			return "", err
+		}
+	}
+	return pending.Version, finishRemoval(stage)
+}
+
+func publishRecoveredRemoval(dir, stage string, pending *bundle.PendingRemoval) error {
+	path := filepath.Join(dir, resolutionName)
+	original, err := snapshotResolution(path)
+	if err != nil {
+		return err
+	}
+	if !pending.MatchesOriginalResolution(original.data) {
+		return fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
+	}
+	staged := filepath.Join(stage, resolutionName)
+	replacement, err := snapshotResolution(staged)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(replacement.data, pending.Resolution) {
+		return fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
+	}
+	if err := original.checkCurrent(path); err != nil {
+		return err
+	}
+	if err := os.Rename(staged, path); err != nil {
+		return fmt.Errorf("publish resolution.yaml: %w", err)
+	}
+	return nil
 }
 
 func recoverReplacement(dir string) error {

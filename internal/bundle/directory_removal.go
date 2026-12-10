@@ -70,11 +70,18 @@ func removeRecord(name string) error {
 // PendingRemoval describes an interrupted removal. Resolution is populated
 // while the staged manifest is needed for reads.
 type PendingRemoval struct {
-	Stage      string
-	Version    string
-	Resolution []byte
-	Published  bool
-	abandoned  bool
+	Stage        string
+	Version      string
+	Resolution   []byte
+	Published    bool
+	originalHash string
+	abandoned    bool
+}
+
+// MatchesOriginalResolution checks that the live manifest still matches the
+// one from which a pending removal was derived.
+func (r PendingRemoval) MatchesOriginalResolution(raw []byte) bool {
+	return resolutionHash(raw) == r.originalHash
 }
 
 // DirectoryRemovalRecovery finds a pending removal and any abandoned stages,
@@ -189,7 +196,7 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	pending := &PendingRemoval{Stage: stage, Version: version}
+	pending := &PendingRemoval{Stage: stage, Version: version, originalHash: record.OriginalHash}
 	manifest := path.Join(stage, fileResolution)
 	staged, err := fs.Lstat(source.FS, manifest)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -220,7 +227,7 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	if err != nil {
 		return nil, err
 	}
-	if resolutionHash(original) != record.OriginalHash {
+	if !pending.MatchesOriginalResolution(original) {
 		return nil, fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
 	if resolutionHash(replacement) != record.ReplacementHash {

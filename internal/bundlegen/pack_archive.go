@@ -1,0 +1,89 @@
+package bundlegen
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"time"
+
+	"github.com/alternet-dev/wavefront/internal/bundle"
+)
+
+func writePackedBundle(dst *os.File, view bundle.DirectorySnapshot, compression int) error {
+	gz, err := gzip.NewWriterLevel(dst, compression)
+	if err != nil {
+		return err
+	}
+	gz.ModTime, gz.OS = time.Time{}, 255
+	tw := tar.NewWriter(gz)
+	var state packState
+	if err := writeDir(tw, view, ".", &state); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return fmt.Errorf("finish tar archive: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("finish gzip archive: %w", err)
+	}
+	return nil
+}
+
+func writeDir(tw *tar.Writer, view bundle.DirectorySnapshot, dir string, state *packState) error {
+	entries, err := view.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read bundle directory %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		name := path.Join(dir, entry.Name())
+		if len(name) > maxPackPathBytes {
+			return fmt.Errorf("bundle entry path %s exceeds %d bytes", name, maxPackPathBytes)
+		}
+		state.entries++
+		if state.entries > maxPackEntries {
+			return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
+		}
+		if entry.IsDir() {
+			if err := writeDir(tw, view, name, state); err != nil {
+				return err
+			}
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("bundle entry %s is not a regular file", name)
+		}
+		if err := writePackedFile(tw, view, name, state); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writePackedFile(tw *tar.Writer, view bundle.DirectorySnapshot, name string, state *packState) (err error) {
+	file, err := view.OpenFile(name)
+	if err != nil {
+		return fmt.Errorf("open bundle entry %s: %w", name, err)
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size < 0 || size > maxPackBytes || state.totalBytes > maxPackBytes-size {
+		return fmt.Errorf("bundle exceeds %d bytes", maxPackBytes)
+	}
+	header := &tar.Header{Name: name, Mode: int64(info.Mode().Perm()), Size: size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}
+	if err := tw.WriteHeader(header); err != nil {
+		return err
+	}
+	if _, err := io.Copy(tw, file); err != nil {
+		return err
+	}
+	state.totalBytes += size
+	return nil
+}

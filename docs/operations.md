@@ -177,11 +177,14 @@ request.
   layer and its overrides from `resolution.yaml`. If a remaining override
   targets that version through `transform.target`, the command identifies
   the override so you can change it before retrying. Both commands validate
-  the proposed bundle before publishing their edits and preserve the mode,
-  owner, and group of an existing `resolution.yaml` on Unix. Save manual
-  routing edits before running either command and wait for it to finish
-  before saving again. The commands recheck the manifest before publication
-  and ask you to retry if they detect a concurrent save.
+  the proposed bundle before publishing their edits. On Unix, they preserve
+  the mode and group of an existing `resolution.yaml` and transfer its owner
+  to the staged file when permitted. If the system refuses the owner change
+  and the manifest is writable by the editor's group, the editor owns the
+  replacement and the shared group retains access. Save manual routing edits
+  before running either command and wait for it to finish before saving again.
+  The commands recheck the manifest before publication and ask you to retry
+  if they detect a concurrent save.
   Removal stages a new manifest only when it deletes overrides. Once the
   layer moves, directory loads and packing verify the hashes of the live
   and staged manifests against the removal record while the staged
@@ -191,8 +194,9 @@ request.
   version.
   If publication fails, the command attempts to restore the layer. If the
   rollback rename also fails, the error gives the staging location of the
-  backup. Retry an interrupted removal to finish publication or to clean
-  up a backup after publication. If recovery reports a manifest mismatch,
+  backup. The next edit finishes an interrupted removal before applying its
+  own changes, so a version already absent from directory reads and packing
+  stays absent. If recovery reports a manifest mismatch,
   move the backup layer from the named staging directory back to its live
   path before retrying. The retry clears the abandoned record and its
   staging directory before starting a new removal with the current

@@ -1,0 +1,132 @@
+package bundle
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"slices"
+	"strings"
+)
+
+// DirectorySnapshot presents the logical paths and contents of a validated
+// bundle, including any changes readers see during recovery.
+type DirectorySnapshot struct{ view directoryEdit }
+
+func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
+	if err := s.checkPath(name); err != nil {
+		return nil, err
+	}
+	entries, err := s.view.readDir(name)
+	if err == nil && name == "." {
+		entries = slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
+			return IsTemporaryEntry(entry.Name())
+		})
+	}
+	return entries, err
+}
+
+func (s DirectorySnapshot) OpenFile(name string) (fs.File, error) {
+	if err := s.checkPath(name); err != nil {
+		return nil, err
+	}
+	file, err := s.view.Open(s.view.physicalPath(name))
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, fmt.Errorf("bundle entry %s is not a regular file", name)
+	}
+	if name == fileResolution && s.view.resolution != nil {
+		return snapshotManifest{
+			File: file,
+			data: bytes.NewReader(s.view.resolution),
+			info: snapshotManifestInfo{FileInfo: info, size: int64(len(s.view.resolution))},
+		}, nil
+	}
+	return file, nil
+}
+
+func (s DirectorySnapshot) checkPath(name string) error {
+	if !fs.ValidPath(name) {
+		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	base, _, _ := strings.Cut(name, "/")
+	if IsTemporaryEntry(base) || base == s.view.omitLayer {
+		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return nil
+}
+
+type snapshotManifest struct {
+	fs.File
+	data *bytes.Reader
+	info snapshotManifestInfo
+}
+
+func (m snapshotManifest) Read(p []byte) (int, error) { return m.data.Read(p) }
+func (m snapshotManifest) Stat() (fs.FileInfo, error) { return m.info, nil }
+
+type snapshotManifestInfo struct {
+	fs.FileInfo
+	size int64
+}
+
+func (m snapshotManifestInfo) Size() int64 { return m.size }
+
+type snapshotSource struct{ root *os.Root }
+
+func (s snapshotSource) Open(name string) (fs.File, error) {
+	file, err := openSnapshotEntry(s.root, name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && !info.IsDir() && !info.Mode().IsRegular() {
+		err = fmt.Errorf("bundle entry %s is not a regular file or directory", name)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+func (s snapshotSource) ReadDir(name string) ([]fs.DirEntry, error) {
+	file, err := openSnapshotEntry(s.root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	names, err := file.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(names)
+	entries := make([]fs.DirEntry, 0, len(names))
+	for _, base := range names {
+		// Go 1.25 resolves Readdir's metadata using the file's original
+		// path. Resolve it through the pinned root instead.
+		info, err := s.Lstat(path.Join(name, base))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, fs.FileInfoToDirEntry(info))
+	}
+	return entries, nil
+}
+
+func (s snapshotSource) Lstat(name string) (fs.FileInfo, error) {
+	return fs.Lstat(s.root.FS(), name)
+}

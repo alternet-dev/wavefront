@@ -3,16 +3,12 @@
 package bundlegen
 
 import (
-	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	cryptorand "crypto/rand"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -48,8 +44,8 @@ func Pack(bundleDir, output string) error {
 		return fmt.Errorf("create archive: %w", err)
 	}
 	defer os.Remove(tmp.Name())
-	if err := readPackView(directory, func(view packView) error {
-		return writePackedBundle(tmp, root, view)
+	if err := bundle.ReadDirectorySnapshot(directory, func(view bundle.DirectorySnapshot) error {
+		return writePackedBundle(tmp, view, gzip.BestCompression)
 	}); err != nil {
 		tmp.Close()
 		return err
@@ -91,142 +87,6 @@ func outputOutsideBundle(bundleInfo os.FileInfo, output string) error {
 		p = n
 	}
 	return nil
-}
-
-func writePackedBundle(dst *os.File, root int, view packView) error {
-	gz, err := gzip.NewWriterLevel(dst, gzip.BestCompression)
-	if err != nil {
-		return err
-	}
-	gz.ModTime, gz.OS = time.Time{}, 255
-	tw := tar.NewWriter(gz)
-	var state packState
-	if err := writeDir(tw, root, "", &state, view); err != nil {
-		return err
-	}
-	if err := tw.Close(); err != nil {
-		return fmt.Errorf("finish tar archive: %w", err)
-	}
-	if err := gz.Close(); err != nil {
-		return fmt.Errorf("finish gzip archive: %w", err)
-	}
-	return nil
-}
-
-func writeDir(tw *tar.Writer, dir int, prefix string, state *packState, view packView) error {
-	copyFD, err := unix.Dup(dir)
-	if err != nil {
-		return err
-	}
-	f := os.NewFile(uintptr(copyFD), "bundle directory")
-	entries, err := f.ReadDir(-1)
-	f.Close()
-	if err != nil {
-		return fmt.Errorf("read bundle directory: %w", err)
-	}
-	var hasLiveReplacement bool
-	names := make([]string, 0, len(entries)+1)
-	for _, entry := range entries {
-		if view.replacement != nil && entry.Name() == view.replacement.Version {
-			hasLiveReplacement = true
-		}
-		names = append(names, entry.Name())
-	}
-	if view.replacement != nil && !hasLiveReplacement {
-		names = append(names, view.replacement.Version)
-	}
-	sort.Strings(names)
-	for _, base := range names {
-		if view.replacement != nil && base == view.replacement.Version {
-			if err := writePreviousLayer(tw, dir, state, view.replacement); err != nil {
-				return err
-			}
-			continue
-		}
-		if prefix == "" && bundle.IsTemporaryEntry(base) {
-			continue
-		}
-		// O_NONBLOCK prevents blocking when the entry is a FIFO that has no
-		// writer; fstat below then rejects it as a non-regular file.
-		fd, err := unix.Openat(dir, base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-		if err != nil {
-			return fmt.Errorf("open bundle entry %s: %w", base, err)
-		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			unix.Close(fd)
-			return err
-		}
-		name := prefix + base
-		if len(name) > maxPackPathBytes {
-			unix.Close(fd)
-			return fmt.Errorf("bundle entry path %s exceeds %d bytes", name, maxPackPathBytes)
-		}
-		state.entries++
-		if state.entries > maxPackEntries {
-			unix.Close(fd)
-			return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
-		}
-		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			err = writeDir(tw, fd, name+"/", state, packView{})
-			unix.Close(fd)
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			unix.Close(fd)
-			return fmt.Errorf("bundle entry %s is not a regular file", name)
-		}
-		size := st.Size
-		if view.resolution != nil && name == resolutionName {
-			size = int64(len(view.resolution))
-		}
-		if size < 0 || size > maxPackBytes || state.totalBytes > maxPackBytes-size {
-			unix.Close(fd)
-			return fmt.Errorf("bundle exceeds %d bytes", maxPackBytes)
-		}
-		src := os.NewFile(uintptr(fd), name)
-		h := &tar.Header{Name: name, Mode: int64(st.Mode & 0o777), Size: size, ModTime: time.Time{}, Typeflag: tar.TypeReg, Format: tar.FormatPAX}
-		if err := tw.WriteHeader(h); err != nil {
-			src.Close()
-			return err
-		}
-		var input io.Reader = src
-		if view.resolution != nil && name == resolutionName {
-			input = bytes.NewReader(view.resolution)
-		}
-		_, copyErr := io.Copy(tw, input)
-		closeErr := src.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		state.totalBytes += size
-	}
-	return nil
-}
-
-func writePreviousLayer(tw *tar.Writer, root int, state *packState, replacement *bundle.PendingReplacement) error {
-	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
-	stage, err := unix.Openat(root, replacement.Stage, flags, 0)
-	if err != nil {
-		return fmt.Errorf("open replacement stage: %w", err)
-	}
-	defer unix.Close(stage)
-	backup, err := unix.Openat(stage, bundle.PreviousLayerDirectory, flags, 0)
-	if err != nil {
-		return fmt.Errorf("open previous layer: %w", err)
-	}
-	defer unix.Close(backup)
-	state.entries++
-	if state.entries > maxPackEntries {
-		return fmt.Errorf("bundle has more than %d entries", maxPackEntries)
-	}
-	return writeDir(tw, backup, replacement.Version+"/", state, packView{})
 }
 
 func installArchive(root int, source, output string) error {

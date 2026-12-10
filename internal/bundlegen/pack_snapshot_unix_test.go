@@ -4,6 +4,7 @@ package bundlegen
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,7 +45,7 @@ func TestPackViewHoldsReadLockThroughArchiveWalk(t *testing.T) {
 	if err := os.Rename(bundletest.Dir(t, ""), dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := readPackView(root, func(packView) error {
+	if err := bundle.ReadDirectorySnapshot(root, func(bundle.DirectorySnapshot) error {
 		err := unix.Flock(writer, unix.LOCK_EX|unix.LOCK_NB)
 		if !errors.Is(err, unix.EWOULDBLOCK) {
 			t.Errorf("writer lock during archive walk = %v, want contention", err)
@@ -92,9 +93,18 @@ overrides:
 	if err := os.Rename(bundletest.Dir(t, ""), dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := readPackView(root, func(view packView) error {
-		if string(view.resolution) != revised {
-			t.Errorf("staged manifest = %q, want the manifest from the pinned directory", view.resolution)
+	if err := bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
+		file, err := view.OpenFile("resolution.yaml")
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		raw, err := io.ReadAll(file)
+		if err != nil {
+			return err
+		}
+		if string(raw) != revised {
+			t.Errorf("staged manifest = %q, want the manifest from the pinned directory", raw)
 		}
 		return nil
 	}); err != nil {

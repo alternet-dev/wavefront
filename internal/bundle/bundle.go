@@ -276,7 +276,7 @@ func (b *Bundle) Versions() []string {
 	for cv := range b.byVersion {
 		out = append(out, cv)
 	}
-	_ = SortVersions(out)
+	sortVersions(out)
 	return out
 }
 

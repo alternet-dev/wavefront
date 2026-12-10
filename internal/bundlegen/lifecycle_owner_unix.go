@@ -3,8 +3,10 @@
 package bundlegen
 
 import (
+	"errors"
 	"io/fs"
 	"os"
+	"slices"
 	"syscall"
 )
 
@@ -22,5 +24,18 @@ func preserveOwner(file *os.File, original fs.FileInfo) error {
 		return nil
 	}
 	owner := original.Sys().(*syscall.Stat_t)
-	return file.Chown(int(owner.Uid), int(owner.Gid))
+	err = file.Chown(int(owner.Uid), int(owner.Gid))
+	if !errors.Is(err, fs.ErrPermission) || owner.Uid == staged.Sys().(*syscall.Stat_t).Uid || original.Mode()&0o020 == 0 {
+		return err
+	}
+	// A shared editor can keep the manifest group and permissions even when
+	// the system forbids transferring the staged file to the previous owner.
+	group := int(owner.Gid)
+	if group != os.Getegid() {
+		groups, groupErr := os.Getgroups()
+		if groupErr != nil || !slices.Contains(groups, group) {
+			return err
+		}
+	}
+	return file.Chown(-1, group)
 }

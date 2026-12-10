@@ -36,14 +36,16 @@ precedence, so a prerelease comes before its release. A leading `v` is
 accepted, and build metadata does not affect precedence. For other
 comparisons, use the full names, comparing digit runs by numeric value
 and other characters lexically. This keeps date-style names in
-chronological order. Break ties lexically by full name.
+chronological order. The listing breaks ties lexically by full name.
 
 Mixed-name comparisons can conflict with semantic-version precedence.
 The bundle lists semantic versions and other names by merging their
-sorted lists, comparing the full names at the head of each list. When
-this order cannot satisfy every comparison, `retire` refuses the edit
-because there is no consistent order for choosing a successor. `remove`
-requires the selected layer to compare older than every other layer.
+sorted lists, comparing the full names at the head of each list. `retire`
+requires one strictly newer successor that compares older than all other
+newer layers. Comparisons between earlier and newer layers must agree with
+the split at the retiring layer. Conflicts entirely beyond that successor
+do not prevent the edit. `remove` requires the selected layer to compare
+strictly older than every other layer.
 
 The bundle root reserves the `.wavefront-tmp-` prefix for temporary edit
 entries, including case variants. Names with that prefix are excluded from

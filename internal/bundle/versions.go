@@ -16,9 +16,8 @@ type semanticVersion struct {
 	prerelease string
 }
 
-// SortVersions orders versions from oldest to newest. It reports conflicts
-// between semantic precedence and full-name comparisons in mixed bundles.
-func SortVersions(versions []string) error {
+// sortVersions orders versions for display, breaking precedence ties by name.
+func sortVersions(versions []string) {
 	var semantic []semanticVersion
 	var other []string
 	for _, name := range versions {
@@ -28,28 +27,56 @@ func SortVersions(versions []string) error {
 			other = append(other, name)
 		}
 	}
-	slices.SortFunc(semantic, compareSemanticVersions)
+	slices.SortFunc(semantic, func(a, b semanticVersion) int {
+		if order := compareSemanticVersions(a, b); order != 0 {
+			return order
+		}
+		return strings.Compare(a.name, b.name)
+	})
 	slices.SortFunc(other, compareNaturalNames)
 
-	// Merge the sorted lists for display. If a semantic version should
-	// precede a name already emitted from the other list, the requested
-	// comparisons form a cycle and cannot determine a consistent successor.
-	var orderErr error
-	var previousOther string
+	// Merge the lists without using a mixed-name comparator to sort, since
+	// the pairwise rules in a mixed bundle can form a cycle.
 	for i := range versions {
 		if len(other) == 0 || (len(semantic) > 0 && compareNaturalNames(semantic[0].name, other[0]) < 0) {
 			versions[i] = semantic[0].name
 			semantic = semantic[1:]
-			if orderErr == nil && previousOther != "" && compareNaturalNames(versions[i], previousOther) < 0 {
-				orderErr = fmt.Errorf("no consistent version order: the full-name comparison of %q and %q conflicts with semantic version precedence", versions[i], previousOther)
-			}
 		} else {
 			versions[i] = other[0]
-			previousOther = other[0]
 			other = other[1:]
 		}
 	}
-	return orderErr
+}
+
+// NextVersion finds the immediate strictly newer layer. Comparisons must
+// agree across the split at version, and the successor must precede the
+// rest of the newer layers. Order within the rest is immaterial.
+func NextVersion(versions []string, version string) (string, error) {
+	var earlier, newer []string
+	var next string
+	for _, candidate := range versions {
+		if CompareVersions(candidate, version) <= 0 {
+			if candidate != version {
+				earlier = append(earlier, candidate)
+			}
+			continue
+		}
+		newer = append(newer, candidate)
+		if next == "" || CompareVersions(candidate, next) < 0 {
+			next = candidate
+		}
+	}
+	for _, later := range newer {
+		if later != next && CompareVersions(next, later) >= 0 {
+			return "", fmt.Errorf("no consistent version order for retiring %q: cannot choose a successor between %q and %q", version, next, later)
+		}
+		for _, prior := range earlier {
+			if CompareVersions(prior, later) >= 0 {
+				return "", fmt.Errorf("no consistent version order for retiring %q: %q does not precede %q", version, prior, later)
+			}
+		}
+	}
+	return next, nil
 }
 
 // CompareVersions compares two versions using semantic precedence when both
@@ -67,10 +94,7 @@ func compareSemanticVersions(a, b semanticVersion) int {
 	if order := compareNatural(a.core, b.core); order != 0 {
 		return order
 	}
-	if order := comparePrereleases(a.prerelease, b.prerelease); order != 0 {
-		return order
-	}
-	return strings.Compare(a.name, b.name)
+	return comparePrereleases(a.prerelease, b.prerelease)
 }
 
 func compareNaturalNames(a, b string) int {

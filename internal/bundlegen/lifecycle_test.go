@@ -284,6 +284,65 @@ overrides:
 	}
 }
 
+func TestLifecycleContinuesAfterInterruptedRemoval(t *testing.T) {
+	dir := t.TempDir()
+	const old, next, current, route = "1.0.0", "2.0.0", "3.0.0", "/v3/echo"
+	for _, version := range []string{old, next, current} {
+		addLifecycleLayer(t, dir, version, route)
+	}
+	const original = `version: 1
+overrides:
+  - contract_version: 1.0.0
+    route: {target: legacy}
+  - contract_version: 3.0.0
+    route: {target: current}
+`
+	const revised = `version: 1
+overrides:
+  - contract_version: 3.0.0
+    route: {target: current}
+`
+	bundletest.WriteResolution(t, dir, original)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"removal")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, revised)
+	if err := bundle.StageRemoval(stage, old, []byte(original), []byte(revised)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Remove(dir, current); err == nil {
+		t.Error("Remove accepted the current version")
+	}
+	verify := func(want ...string) {
+		t.Helper()
+		archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+		if err := bundlegen.Pack(dir, archive); err != nil {
+			t.Fatal(err)
+		}
+		for _, source := range []string{dir, archive} {
+			b, err := bundle.Load(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := b.Versions(); !slices.Equal(got, want) {
+				t.Errorf("Versions = %v, want %v", got, want)
+			}
+			if c, ok := b.Lookup(route, "POST", current); !ok || c.Target() != "current" {
+				t.Error("the surviving route was lost")
+			}
+		}
+	}
+	verify(next, current)
+	if err := bundlegen.Remove(dir, next); err != nil {
+		t.Fatalf("Remove next after interruption: %v", err)
+	}
+	verify(current)
+}
+
 func TestLifecycleClearsRemovalRecordWithoutStage(t *testing.T) {
 	dir := t.TempDir()
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
@@ -595,6 +654,48 @@ func TestLifecycleRetireRefusesCyclicVersionOrder(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLifecycleRetiresBeforeCyclicNewerVersions(t *testing.T) {
+	dir := t.TempDir()
+	const old, next = "1.9.0", "1.10.0"
+	for _, version := range []string{old, next, "v2.0.0", "3.0.0", "2024-11"} {
+		addLifecycleLayer(t, dir, version, "/v3/echo")
+	}
+	if err := bundlegen.Retire(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolutionTransformFor(t, dir, old).Target; got != next {
+		t.Errorf("Retire targets %q, want %q", got, next)
+	}
+}
+
+func TestLifecycleRespectsEqualSemanticPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	const first, second, newer = "1.0.0+build1", "1.0.0+build2", "1.1.0"
+	for _, version := range []string{second, first} {
+		addLifecycleLayer(t, dir, version, "/v3/echo")
+	}
+	b, err := bundle.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Versions(); !slices.Equal(got, []string{first, second}) {
+		t.Errorf("Versions = %v, want deterministic ordering by name", got)
+	}
+	if err := bundlegen.Retire(dir, first); err == nil {
+		t.Error("Retire accepted a target with equal semantic precedence")
+	}
+	if err := bundlegen.Remove(dir, first); err == nil {
+		t.Fatal("Remove accepted a layer with equal semantic precedence")
+	}
+	addLifecycleLayer(t, dir, newer, "/v3/echo")
+	if err := bundlegen.Retire(dir, first); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolutionTransformFor(t, dir, first).Target; got != newer {
+		t.Errorf("Retire targets %q, want %q", got, newer)
 	}
 }
 
