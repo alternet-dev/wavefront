@@ -19,17 +19,18 @@ func LockDirectoryForEdit(root *os.Root) (func(), error) {
 	return unlock, nil
 }
 
-// ReadDirectory runs a read under a shared lock and checks for overlapping
-// writers using the portable lock where flock cannot serialize them.
-func ReadDirectory(dir string, read func() error) error {
+// ReadDirectory supplies a filesystem rooted in the locked directory and
+// checks for overlapping writers when advisory locking is unavailable.
+func ReadDirectory(dir string, read func(fs.FS) error) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return &ReadError{File: dir, Err: err}
 	}
 	defer root.Close()
-	return readDirectory(dir, root.FS(), func() (func(), error) {
+	source := root.FS()
+	return readDirectory(dir, source, func() (func(), error) {
 		return lockDirectoryForRead(root)
-	}, read)
+	}, func() error { return read(source) })
 }
 
 // ReadDirectorySnapshot validates the logical bundle at root and calls read

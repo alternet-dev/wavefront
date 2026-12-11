@@ -189,22 +189,26 @@ request.
   The commands recheck the manifest before publication and ask you to retry
   if they detect a concurrent save. Replacing an existing manifest requires
   write access to that file. Creating a manifest also requires that the name
-  still be available at publication.
+  still be available at publication. On Windows, the CLI installs a new
+  manifest with a rename that also works on exFAT.
   Removal stages a new manifest only when it deletes overrides. Once the
   layer moves, directory loads and packing verify the hashes of the live
   and staged manifests against the removal record while the staged
   manifest exists. They also check that the staged manifest matches the
-  edit derived from the live manifest. After publication, recovery accepts
-  later saves that leave a valid bundle with no references to the removed
-  version.
+  edit derived from the live manifest. Packing asks you to retry if the
+  live manifest disappears while it captures this view. After publication,
+  recovery accepts later saves that leave a valid bundle with no references
+  to the removed version.
   If publication fails, the command attempts to restore the layer. If the
   rollback rename also fails, the error gives the staging location of the
   backup. A new retirement or removal validates against the layers and
   manifest that readers see before finishing an interrupted removal. A
   refusal leaves the earlier recovery state intact. If the live manifest's
   contents still match, recovery uses its current permissions and group.
-  An editor with write access to the bundle root and manifest can publish
-  recovery even when the interrupted editor owns the staging directory.
+  Recovery reuses the staged file when its ownership, mode, and ACL match
+  the live manifest and the editor can rename it. An editor with write
+  access to the bundle root and manifest can publish recovery even when
+  the interrupted editor owns the staging directory.
   The interrupted editor can clean up any reserved backup that the
   recovering editor lacked permission to delete.
   If recovery reports a manifest mismatch,
@@ -217,8 +221,8 @@ request.
   The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock` on
   platforms without advisory locks and when the filesystem reports that
   `flock` on Unix or `LockFileEx` on Windows is unsupported.
-  Loads and packing continue while `held` exists and treat an interrupted
-  edit as described above. They ask you to retry if an edit changes the
+  Loads and packing read from the directory they opened and continue while
+  `held` exists. They ask you to retry if an edit changes the
   bundle during the read. Other edits fail while `held` exists. If it
   remains after an interruption, confirm that no editor is running, delete
   only that subdirectory, and retry the edit.

@@ -111,7 +111,7 @@ func TestDirectoryReadRejectsOverlappingPortableEdit(t *testing.T) {
 	root := openLockTestRoot(t, dir)
 	for _, release := range []bool{true, false} {
 		var unlock func()
-		err := ReadDirectory(dir, func() error {
+		err := ReadDirectory(dir, func(fs.FS) error {
 			var err error
 			unlock, err = lockDirectoryWithMkdir(root)
 			if err == nil && release {
@@ -218,7 +218,7 @@ func TestDirectoryReadAllowsUninitializedPortableHold(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, directoryEditLock, "held"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := ReadDirectory(dir, func() error { return nil }); err != nil {
+	if err := ReadDirectory(dir, func(fs.FS) error { return nil }); err != nil {
 		t.Errorf("read with a hold that never began editing: %v", err)
 	}
 }
@@ -233,7 +233,7 @@ func TestDirectoryReadRejectsOversizedGeneration(t *testing.T) {
 	if err := os.WriteFile(generation, make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := ReadDirectory(dir, func() error {
+	err := ReadDirectory(dir, func(fs.FS) error {
 		t.Error("started a read with an invalid generation")
 		return nil
 	})

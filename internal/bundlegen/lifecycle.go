@@ -199,11 +199,14 @@ func (r resolutionFile) checkCurrent(root *os.Root, path string) error {
 		return nil
 	}
 	if r.info != nil && current.info != nil && os.SameFile(r.info, current.info) &&
-		r.info.Mode() == current.info.Mode() && r.info.ModTime().Equal(current.info.ModTime()) &&
-		sameOwner(r.info, current.info) && bytes.Equal(r.acl, current.acl) && bytes.Equal(r.data, current.data) {
+		r.sameAccess(current) && r.info.ModTime().Equal(current.info.ModTime()) && bytes.Equal(r.data, current.data) {
 		return nil
 	}
 	return errResolutionChanged
+}
+
+func (r resolutionFile) sameAccess(other resolutionFile) bool {
+	return r.info.Mode() == other.info.Mode() && sameOwner(r.info, other.info) && bytes.Equal(r.acl, other.acl)
 }
 
 func readResolution(root *os.Root) (resolutionFile, error) {
@@ -448,6 +451,14 @@ func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.Pendin
 	if replacement.info == nil || !bytes.Equal(replacement.data, pending.Resolution) {
 		return fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
+	if original.sameAccess(replacement) {
+		if err := original.checkCurrentWritable(root); err != nil {
+			return err
+		}
+		if err := original.publish(root, staged); !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+	}
 	// A shared editor can replace the live manifest using the bundle root.
 	// Keep the interrupted editor's backup and staging intact until publication.
 	tmp, err := makeStagingDirectory(root, ".")
@@ -459,10 +470,7 @@ func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.Pendin
 	if _, err := original.stage(root, updated, replacement.data); err != nil {
 		return err
 	}
-	if err := original.checkCurrent(root, resolutionName); err != nil {
-		return err
-	}
-	if err := original.checkWritable(root); err != nil {
+	if err := original.checkCurrentWritable(root); err != nil {
 		return err
 	}
 	if err := root.Rename(updated, staged); err != nil {
@@ -472,6 +480,13 @@ func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.Pendin
 		return fmt.Errorf("refresh staged resolution.yaml: %w", err)
 	}
 	return original.publish(root, staged)
+}
+
+func (r resolutionFile) checkCurrentWritable(root *os.Root) error {
+	if err := r.checkCurrent(root, resolutionName); err != nil {
+		return err
+	}
+	return r.checkWritable(root)
 }
 
 func recoverReplacement(root *os.Root) error {

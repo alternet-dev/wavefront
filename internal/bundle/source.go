@@ -136,37 +136,28 @@ func (e memoryDirEntry) Mode() fs.FileMode {
 	return 0o444
 }
 
-// openSource returns a filesystem rooted at bundlePath. Directories are read
-// in place. Regular files are gzip-compressed tar archives and are expanded
-// into an in-memory filesystem once, before the normal loader runs.
-func openSource(bundlePath string) (bundleSource, error) {
+// readSource reads a locked directory or an archive expanded into memory.
+func readSource(bundlePath string, read func(bundleSource) error) error {
 	f, err := openBundleFile(bundlePath)
 	if err != nil {
-		return nil, &ReadError{File: bundlePath, Err: err}
+		return &ReadError{File: bundlePath, Err: err}
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, &ReadError{File: bundlePath, Err: err}
+		return &ReadError{File: bundlePath, Err: err}
 	}
 	if info.IsDir() {
 		f.Close()
-		return directorySource{os.DirFS(bundlePath)}, nil
+		return ReadDirectory(bundlePath, func(source fs.FS) error { return read(directorySource{source}) })
 	}
 	if !info.Mode().IsRegular() {
 		f.Close()
-		return nil, &ReadError{File: bundlePath, Err: errors.New("bundle path is neither a directory nor a regular archive file")}
+		return &ReadError{File: bundlePath, Err: errors.New("bundle path is neither a directory nor a regular archive file")}
 	}
-	return readArchive(f, bundlePath)
-}
-
-func readSource(bundlePath string, read func(bundleSource) error) error {
-	source, err := openSource(bundlePath)
+	source, err := readArchive(f, bundlePath)
 	if err != nil {
 		return err
-	}
-	if _, directory := source.(directorySource); directory {
-		return ReadDirectory(bundlePath, func() error { return read(source) })
 	}
 	return read(source)
 }

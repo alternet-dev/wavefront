@@ -33,7 +33,10 @@ func (s *DirectorySnapshot) readFile(name string) ([]byte, error) {
 		return entry.data, nil
 	}
 	file, err := s.view.Open(s.view.physicalPath(name))
-	if errors.Is(err, fs.ErrNotExist) && (name != fileResolution || s.view.resolution == nil) {
+	if errors.Is(err, fs.ErrNotExist) {
+		if name == fileResolution && s.view.resolution != nil {
+			return nil, ErrDirectoryChanged
+		}
 		s.files[name] = snapshotEntry{}
 		return nil, err
 	}

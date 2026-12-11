@@ -130,6 +130,9 @@ func TestLifecycleRecoversRemovalFromReadOnlyStage(t *testing.T) {
 	if err != nil || remaining != nil || len(abandoned) != 0 {
 		t.Fatalf("recovery left an active removal record: %v, %v, %v", remaining, abandoned, err)
 	}
+	if err := recoverInterruptedEdits(root); err != nil {
+		t.Fatalf("the published removal blocked later edits: %v", err)
+	}
 	got, err := root.ReadFile(resolutionName)
 	if err != nil || string(got) != string(pending.Resolution) {
 		t.Fatalf("read published manifest: %v", err)
