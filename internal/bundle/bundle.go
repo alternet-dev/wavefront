@@ -466,15 +466,8 @@ func selectorEmpty(s Selectors) bool {
 // same validation path runs. Any failure is fatal (a typed error); the caller
 // refuses to start.
 func Load(bundlePath string) (*Bundle, error) {
-	source, err := openSource(bundlePath)
-	if err != nil {
-		return nil, err
-	}
-	if _, directory := source.(directorySource); !directory {
-		return load(source, bundlePath)
-	}
 	var b *Bundle
-	err = ReadDirectory(bundlePath, func() error {
+	err := readSource(bundlePath, func(source bundleSource) error {
 		var err error
 		b, err = load(source, bundlePath)
 		return err

@@ -117,8 +117,50 @@ func TestLifecycleRecoversRemovalFromReadOnlyStage(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged editor")
 	}
+	root, pending := stageRemovalForRecovery(t)
+	stage := pending.Stage
+	if err := root.Chmod(stage, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Chmod(stage, 0o755) })
+	if err := recoverRemoval(root, pending, nil, func(*os.Root, string) bool { return true }); err != nil {
+		t.Fatalf("recover from another editor's read-only stage: %v", err)
+	}
+	remaining, abandoned, err := bundle.DirectoryRemovalRecovery(root)
+	if err != nil || remaining != nil || len(abandoned) != 0 {
+		t.Fatalf("recovery left an active removal record: %v, %v, %v", remaining, abandoned, err)
+	}
+	got, err := root.ReadFile(resolutionName)
+	if err != nil || string(got) != string(pending.Resolution) {
+		t.Fatalf("read published manifest: %v", err)
+	}
+}
+
+func TestLifecycleReusesMatchingStagedResolution(t *testing.T) {
+	root, pending := stageRemovalForRecovery(t)
+	previous, err := root.Stat(filepath.Join(pending.Stage, resolutionName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(root.Name(), pending.Version); err != nil {
+		t.Fatal(err)
+	}
+	current, err := root.Stat(resolutionName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(previous, current) {
+		t.Error("recovery rewrote a staged manifest with matching permissions")
+	}
+}
+
+func stageRemovalForRecovery(t *testing.T) (*os.Root, *bundle.PendingRemoval) {
+	t.Helper()
 	dir, stagePath := heldBundle(t)
 	root := openLifecycleTestRoot(t, dir)
+	if err := root.RemoveAll(bundle.TemporaryEntryPrefix + "edit-lock"); err != nil {
+		t.Fatal(err)
+	}
 	stage := filepath.Base(stagePath)
 	const old = "1.0.0"
 	revised, err := bundle.ResolutionWithoutVersion([]byte(heldResolution), old)
@@ -129,7 +171,15 @@ func TestLifecycleRecoversRemovalFromReadOnlyStage(t *testing.T) {
 	if err := root.RemoveAll(backup); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.WriteFile(filepath.Join(stage, resolutionName), revised, 0o644); err != nil {
+	staged := filepath.Join(stage, resolutionName)
+	if err := root.WriteFile(staged, revised, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := root.Stat(resolutionName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Chmod(staged, info.Mode().Perm()); err != nil {
 		t.Fatal(err)
 	}
 	if err := bundle.StageRemoval(root, stage, old, []byte(heldResolution), revised); err != nil {
@@ -138,23 +188,9 @@ func TestLifecycleRecoversRemovalFromReadOnlyStage(t *testing.T) {
 	if err := root.Rename(old, backup); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.Chmod(stage, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = root.Chmod(stage, 0o755) })
 	pending, _, err := bundle.DirectoryRemovalRecovery(root)
 	if err != nil || pending == nil {
 		t.Fatalf("read interrupted removal: %v", err)
 	}
-	if err := publishRecoveredRemoval(root, stage, pending); err != nil {
-		t.Fatalf("publish from a read-only stage: %v", err)
-	}
-	pending, _, err = bundle.DirectoryRemovalRecovery(root)
-	if err != nil || pending == nil || !pending.Published {
-		t.Fatalf("recovery did not recognize the published manifest: %v, %v", pending, err)
-	}
-	got, err := root.ReadFile(resolutionName)
-	if err != nil || string(got) != string(revised) {
-		t.Fatalf("read published manifest: %v", err)
-	}
+	return root, pending
 }

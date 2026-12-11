@@ -160,6 +160,17 @@ func openSource(bundlePath string) (bundleSource, error) {
 	return readArchive(f, bundlePath)
 }
 
+func readSource(bundlePath string, read func(bundleSource) error) error {
+	source, err := openSource(bundlePath)
+	if err != nil {
+		return err
+	}
+	if _, directory := source.(directorySource); directory {
+		return ReadDirectory(bundlePath, func() error { return read(source) })
+	}
+	return read(source)
+}
+
 func readArchive(f *os.File, filename string) (bundleSource, error) {
 	defer f.Close()
 
@@ -294,12 +305,8 @@ func ReadFile(bundlePath, name string) ([]byte, error) {
 // snapshot. It is used when related source documents must not be mixed across
 // separate archive opens.
 func ReadFiles(bundlePath string, names ...string) ([][]byte, error) {
-	source, err := openSource(bundlePath)
-	if err != nil {
-		return nil, err
-	}
 	files := make([][]byte, len(names))
-	read := func() error {
+	err := readSource(bundlePath, func(source bundleSource) error {
 		if directory, ok := source.(directorySource); ok {
 			view, err := readDirectoryEdit(directory, slices.Contains(names, fileResolution))
 			if err != nil {
@@ -315,12 +322,7 @@ func ReadFiles(bundlePath string, names ...string) ([][]byte, error) {
 			files[i] = data
 		}
 		return nil
-	}
-	if _, directory := source.(directorySource); directory {
-		err = ReadDirectory(bundlePath, read)
-	} else {
-		err = read()
-	}
+	})
 	if err != nil {
 		return nil, err
 	}

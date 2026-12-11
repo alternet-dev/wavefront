@@ -393,7 +393,7 @@ func recoverInterruptedEdits(root *os.Root) error {
 }
 
 func recoverDirectoryEdits(root *os.Root, pending *bundle.PendingRemoval, abandoned []string) error {
-	if err := recoverRemoval(root, pending, abandoned); err != nil {
+	if err := recoverRemoval(root, pending, abandoned, stageOwnedByAnotherEditor); err != nil {
 		return fmt.Errorf("recover interrupted bundle removal: %w", err)
 	}
 	if err := recoverReplacement(root); err != nil {
@@ -402,7 +402,7 @@ func recoverDirectoryEdits(root *os.Root, pending *bundle.PendingRemoval, abando
 	return nil
 }
 
-func recoverRemoval(root *os.Root, pending *bundle.PendingRemoval, abandoned []string) error {
+func recoverRemoval(root *os.Root, pending *bundle.PendingRemoval, abandoned []string, ownedByAnotherEditor func(*os.Root, string) bool) error {
 	for _, name := range abandoned {
 		if err := finishRemoval(root, name); err != nil {
 			return err
@@ -421,7 +421,7 @@ func recoverRemoval(root *os.Root, pending *bundle.PendingRemoval, abandoned []s
 		}
 	}
 	err := finishRemoval(root, stage)
-	if errors.Is(err, fs.ErrPermission) && stageOwnedByAnotherEditor(root, stage) {
+	if errors.Is(err, fs.ErrPermission) && ownedByAnotherEditor(root, stage) {
 		// The published bundle is complete. Its previous editor can clean up
 		// the reserved backup if this editor cannot delete its contents.
 		return bundle.ClearRemovalRecord(root, stage)

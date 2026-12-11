@@ -129,6 +129,40 @@ func TestDirectoryReadRejectsOverlappingPortableEdit(t *testing.T) {
 	}
 }
 
+func TestDirectoryReadUsesLockedBundleAfterPathSwap(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "bundle")
+	other := filepath.Join(parent, "other")
+	for path, revision := range map[string]string{dir: "original", other: "replacement"} {
+		if err := os.MkdirAll(filepath.Join(path, directoryEditLock), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{fileResolution, filepath.Join(directoryEditLock, "generation")} {
+			if err := os.WriteFile(filepath.Join(path, name), []byte(revision), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := readSource(dir, func(source bundleSource) error {
+		if _, err := source.readDir("."); err != nil {
+			return err
+		}
+		if err := os.Rename(dir, filepath.Join(parent, "old")); err != nil {
+			return err
+		}
+		if err := os.Rename(other, dir); err != nil {
+			return err
+		}
+		manifest, err := source.readFile(fileResolution)
+		if err == nil && string(manifest) != "original" {
+			t.Errorf("manifest came from %q, want the locked directory", manifest)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
 	dir := t.TempDir()
 	root := openLockTestRoot(t, dir)
