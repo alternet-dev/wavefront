@@ -11,33 +11,21 @@ import (
 
 type windowsFileLock func(windows.Handle, uint32, uint32, uint32, uint32, *windows.Overlapped) error
 
-func lockDirectory(dir string, edit bool) (func(), error) {
-	return lockWindowsDirectory(dir, edit, windows.LockFileEx)
+func lockDirectoryForWrite(root *os.Root) (func(), error) {
+	return lockWindowsDirectoryForWrite(root, windows.LockFileEx)
 }
 
-func lockWindowsDirectory(dir string, edit bool, lock windowsFileLock) (func(), error) {
-	state := filepath.Join(dir, directoryEditLock)
-	var flags uint32
-	var f *os.File
-	var err error
-	if edit {
-		if err := createLockState(dir, state); err != nil {
-			return nil, err
-		}
-		f, err = os.OpenFile(filepath.Join(state, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
-		flags = windows.LOCKFILE_EXCLUSIVE_LOCK
-	} else {
-		f, err = os.Open(filepath.Join(state, "lock"))
-		if errors.Is(err, fs.ErrNotExist) {
-			return func() {}, nil
-		}
+func lockWindowsDirectoryForWrite(root *os.Root, lock windowsFileLock) (func(), error) {
+	if err := createLockState(root, directoryEditLock); err != nil {
+		return nil, err
 	}
+	f, err := root.OpenFile(filepath.Join(directoryEditLock, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := lockWindowsFile(f, flags, lock)
+	unlock, err := lockWindowsFile(f, windows.LOCKFILE_EXCLUSIVE_LOCK, lock)
 	if unsupportedWindowsLock(err) {
-		return lockDirectoryWithMkdir(dir, edit)
+		return lockDirectoryWithMkdir(root)
 	}
 	return unlock, err
 }

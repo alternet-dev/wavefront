@@ -4,8 +4,8 @@ package bundle
 
 import "os"
 
-func lockDirectory(dir string, edit bool) (func(), error) {
-	return lockDirectoryWithMkdir(dir, edit)
+func lockDirectoryForWrite(root *os.Root) (func(), error) {
+	return lockDirectoryWithMkdir(root)
 }
 
 func lockDirectoryForRead(*os.Root) (func(), error) {

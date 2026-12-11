@@ -2,8 +2,15 @@
 
 package bundlegen
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
-func exchangeLayers(_, _ string) error {
+func exchangeLayers(_ *os.Root, _, _ string) error {
 	return errors.New("atomic directory exchange is unsupported on this platform")
+}
+
+func installNewResolution(root *os.Root, staged string) error {
+	return root.Link(staged, resolutionName)
 }

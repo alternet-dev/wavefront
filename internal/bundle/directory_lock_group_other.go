@@ -2,6 +2,9 @@
 
 package bundle
 
-import "io/fs"
+import (
+	"io/fs"
+	"os"
+)
 
-func matchLockGroup(_ string, _ fs.FileInfo) error { return nil }
+func matchLockGroup(_ *os.Root, _ string, _ fs.FileInfo) error { return nil }

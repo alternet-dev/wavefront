@@ -4,6 +4,7 @@ package bundle
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,47 @@ func TestDirectoryLockFallsBackWithoutFlock(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, TemporaryEntryPrefix+"edit-lock", "held")); !os.IsNotExist(err) {
 		t.Errorf("release left the portable lock directory: %v", err)
 	}
+}
+
+func TestDirectoryReadRejectsFlockFailure(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockUnixDirectory(dir, false, func(int, int) error { return unix.ENOLCK })
+	if unlock != nil {
+		unlock()
+	}
+	if !errors.Is(err, unix.ENOLCK) {
+		t.Fatalf("read lock error = %v, want ENOLCK", err)
+	}
+}
+
+func TestDirectoryReadAllowsPrivateUninitializedHold(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockDirectoryWithMkdir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	state := filepath.Join(dir, directoryEditLock)
+	if err := os.Mkdir(filepath.Join(state, "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source := privateHoldFS{os.DirFS(dir)}
+	if err := readDirectory(dir, source, func() (func(), error) {
+		return func() {}, nil
+	}, func() error { return nil }); err != nil {
+		t.Fatalf("read with a private abandoned hold: %v", err)
+	}
+}
+
+type privateHoldFS struct{ fs.FS }
+
+func (s privateHoldFS) ReadLink(name string) (string, error) { return fs.ReadLink(s.FS, name) }
+
+func (s privateHoldFS) Lstat(name string) (fs.FileInfo, error) {
+	if name == directoryEditLock+"/held/generation" {
+		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrPermission}
+	}
+	return fs.Lstat(s.FS, name)
 }
 
 func TestDirectoryEditLockHandlesReadOnlyFlock(t *testing.T) {

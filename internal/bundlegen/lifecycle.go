@@ -2,6 +2,7 @@ package bundlegen
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -19,13 +20,13 @@ var errResolutionChanged = errors.New("resolution.yaml changed during the bundle
 
 // Retire appends a transform override targeting the immediate newer layer.
 func Retire(bundleDir, version string) error {
-	unlock, err := lockBundleForEdit(bundleDir)
+	root, unlock, err := openLockedDirectory(bundleDir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	layers, err := bundle.DirectoryLayers(bundleDir)
+	layers, err := bundle.DirectoryLayers(root)
 	if err != nil {
 		return err
 	}
@@ -40,38 +41,49 @@ func Retire(bundleDir, version string) error {
 		return fmt.Errorf("refusing to retire the current version %q", version)
 	}
 
-	resolution, err := readResolution(bundleDir)
+	pending, abandoned, err := bundle.DirectoryRemovalRecovery(root)
+	if err != nil {
+		return fmt.Errorf("inspect interrupted bundle removal: %w", err)
+	}
+	resolution, logical, err := readEditResolution(root, pending)
 	if err != nil {
 		return err
 	}
-	raw, err := bundle.ResolutionForRetirement(resolution.data, version, next)
+	raw, err := bundle.ResolutionForRetirement(logical, version, next)
 	if err != nil {
 		return err
 	}
-	if err := bundle.ValidateDirectoryEdit(bundleDir, raw, ""); err != nil {
+	if err := bundle.ValidateDirectoryEdit(root, raw, ""); err != nil {
 		return err
 	}
-	return resolution.apply(bundleDir, "", raw)
+	resolution, err = prepareDirectoryEdit(root, resolution, logical, raw, pending, abandoned)
+	if err != nil {
+		return err
+	}
+	return resolution.apply(root, "", raw)
 }
 
 // Remove deletes the oldest layer and its overrides, provided at least one
 // layer remains and no remaining transform targets the removed version.
 func Remove(bundleDir, version string) error {
-	unlock, err := bundle.LockDirectoryForEdit(bundleDir)
+	root, unlock, err := openLockedDirectory(bundleDir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	return removeFromDirectory(root, version)
+}
 
-	pending, abandoned, err := bundle.DirectoryRemovalRecovery(bundleDir)
+func removeFromDirectory(root *os.Root, version string) error {
+	pending, abandoned, err := bundle.DirectoryRemovalRecovery(root)
 	if err != nil {
 		return fmt.Errorf("inspect interrupted bundle removal: %w", err)
 	}
 	if pending != nil && pending.Version == version {
-		return recoverDirectoryEdits(bundleDir, pending, abandoned)
+		return recoverDirectoryEdits(root, pending, abandoned)
 	}
 
-	layers, err := bundle.DirectoryLayers(bundleDir)
+	layers, err := bundle.DirectoryLayers(root)
 	if err != nil {
 		return err
 	}
@@ -93,47 +105,62 @@ func Remove(bundleDir, version string) error {
 		}
 	}
 
-	resolution, err := readResolution(bundleDir)
+	resolution, logical, err := readEditResolution(root, pending)
 	if err != nil {
 		return err
-	}
-	logical := resolution.data
-	if pending != nil && !pending.Published {
-		if !pending.MatchesOriginalResolution(resolution.data) {
-			return errResolutionChanged
-		}
-		logical = pending.Resolution
 	}
 	raw, err := bundle.ResolutionWithoutVersion(logical, version)
 	if err != nil {
 		return err
 	}
-	if err := bundle.ValidateDirectoryEdit(bundleDir, raw, version); err != nil {
+	if err := bundle.ValidateDirectoryEdit(root, raw, version); err != nil {
 		return err
 	}
-	path := filepath.Join(bundleDir, resolutionName)
-	if err := resolution.checkCurrent(path); err != nil {
+	resolution, err = prepareDirectoryEdit(root, resolution, logical, raw, pending, abandoned)
+	if err != nil {
 		return err
+	}
+	return resolution.apply(root, version, raw)
+}
+
+func readEditResolution(root *os.Root, pending *bundle.PendingRemoval) (resolutionFile, []byte, error) {
+	resolution, err := readResolution(root)
+	if err != nil {
+		return resolutionFile{}, nil, err
+	}
+	if pending == nil || pending.Published {
+		return resolution, resolution.data, nil
+	}
+	if !pending.MatchesOriginalResolution(resolution.data) {
+		return resolutionFile{}, nil, errResolutionChanged
+	}
+	return resolution, pending.Resolution, nil
+}
+
+func prepareDirectoryEdit(root *os.Root, resolution resolutionFile, logical, raw []byte, pending *bundle.PendingRemoval, abandoned []string) (resolutionFile, error) {
+	if err := resolution.checkCurrent(root, resolutionName); err != nil {
+		return resolutionFile{}, err
 	}
 	if raw != nil {
-		if err := resolution.checkWritable(path); err != nil {
-			return err
+		if err := resolution.checkWritable(root); err != nil {
+			return resolutionFile{}, err
 		}
 	}
-	// A refused removal leaves earlier recovery state available for rollback.
-	if err := recoverDirectoryEdits(bundleDir, pending, abandoned); err != nil {
-		return err
+	// Validation runs before recovery so a refused edit leaves the rollback copy.
+	if err := recoverDirectoryEdits(root, pending, abandoned); err != nil {
+		return resolutionFile{}, err
 	}
 	if pending != nil && !pending.Published {
-		resolution, err = readResolution(bundleDir)
+		current, err := readResolution(root)
 		if err != nil {
-			return err
+			return resolutionFile{}, err
 		}
-		if !bytes.Equal(resolution.data, logical) {
-			return errResolutionChanged
+		if !bytes.Equal(current.data, logical) {
+			return resolutionFile{}, errResolutionChanged
 		}
+		resolution = current
 	}
-	return resolution.apply(bundleDir, version, raw)
+	return resolution, nil
 }
 
 type resolutionFile struct {
@@ -141,8 +168,8 @@ type resolutionFile struct {
 	info fs.FileInfo
 }
 
-func snapshotResolution(path string) (resolutionFile, error) {
-	file, err := os.Open(path)
+func snapshotResolution(root *os.Root, path string) (resolutionFile, error) {
+	file, err := root.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return resolutionFile{}, nil
 	}
@@ -158,8 +185,8 @@ func snapshotResolution(path string) (resolutionFile, error) {
 	return resolutionFile{data, info}, err
 }
 
-func (r resolutionFile) checkCurrent(path string) error {
-	current, err := snapshotResolution(path)
+func (r resolutionFile) checkCurrent(root *os.Root, path string) error {
+	current, err := snapshotResolution(root, path)
 	if err != nil {
 		return fmt.Errorf("recheck resolution.yaml: %w", err)
 	}
@@ -174,19 +201,19 @@ func (r resolutionFile) checkCurrent(path string) error {
 	return errResolutionChanged
 }
 
-func readResolution(dir string) (resolutionFile, error) {
-	original, err := snapshotResolution(filepath.Join(dir, resolutionName))
+func readResolution(root *os.Root) (resolutionFile, error) {
+	original, err := snapshotResolution(root, resolutionName)
 	if err != nil {
 		return resolutionFile{}, fmt.Errorf("read resolution.yaml: %w", err)
 	}
 	return original, nil
 }
 
-func (r resolutionFile) checkWritable(path string) error {
+func (r resolutionFile) checkWritable(root *os.Root) error {
 	if r.info == nil {
 		return nil
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	file, err := root.OpenFile(resolutionName, os.O_WRONLY, 0)
 	if err != nil {
 		return fmt.Errorf("open resolution.yaml for writing: %w", err)
 	}
@@ -201,8 +228,8 @@ func (r resolutionFile) checkWritable(path string) error {
 	return nil
 }
 
-func (r resolutionFile) apply(dir, removedLayer string, raw []byte) (err error) {
-	stage, err := makeStagingDirectory(dir)
+func (r resolutionFile) apply(root *os.Root, removedLayer string, raw []byte) (err error) {
+	stage, err := makeStagingDirectory(root, ".")
 	if err != nil {
 		return fmt.Errorf("stage bundle edit: %w", err)
 	}
@@ -213,50 +240,50 @@ func (r resolutionFile) apply(dir, removedLayer string, raw []byte) (err error) 
 			return
 		}
 		if recordedRemoval {
-			err = errors.Join(err, finishRemoval(stage))
+			err = errors.Join(err, finishRemoval(root, stage))
 		} else {
-			err = errors.Join(err, cleanStage(stage))
+			err = errors.Join(err, cleanStage(root, stage))
 		}
 	}()
 	var replacement resolutionFile
 	if raw != nil {
-		replacement, err = r.stage(filepath.Join(stage, resolutionName), raw)
+		replacement, err = r.stage(root, filepath.Join(stage, resolutionName), raw)
 		if err != nil {
 			return err
 		}
 	}
 	if removedLayer != "" {
 		// The staged manifest retains the permissions of the original.
-		if err := os.Chmod(stage, 0o755); err != nil {
+		if err := root.Chmod(stage, 0o755); err != nil {
 			return fmt.Errorf("make staged removal available to readers: %w", err)
 		}
-		if err := bundle.StageRemoval(stage, removedLayer, r.data, replacement.data); err != nil {
+		if err := bundle.StageRemoval(root, stage, removedLayer, r.data, replacement.data); err != nil {
 			return fmt.Errorf("record staged removal: %w", err)
 		}
 		recordedRemoval = true
 	}
-	keepStage, err = publishDirectoryEdit(dir, stage, removedLayer, r, replacement)
+	keepStage, err = publishDirectoryEdit(root, stage, removedLayer, r, replacement)
 	return err
 }
 
 // finishRemoval deletes the stage before its record, so the next edit can
 // still find a stage that was not fully deleted.
-func finishRemoval(stage string) error {
-	if err := os.RemoveAll(filepath.Join(stage, "layer")); err != nil {
+func finishRemoval(root *os.Root, stage string) error {
+	if err := root.RemoveAll(filepath.Join(stage, "layer")); err != nil {
 		return fmt.Errorf("clean up removed layer in %s: %w", stage, err)
 	}
-	if err := cleanStage(stage); err != nil {
+	if err := cleanStage(root, stage); err != nil {
 		return err
 	}
-	return bundle.ClearRemovalRecord(stage)
+	return bundle.ClearRemovalRecord(root, stage)
 }
 
-func (r resolutionFile) stage(path string, raw []byte) (resolutionFile, error) {
+func (r resolutionFile) stage(root *os.Root, path string, raw []byte) (resolutionFile, error) {
 	mode := fs.FileMode(0o644)
 	if r.info != nil {
 		mode = 0o600
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	file, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return resolutionFile{}, fmt.Errorf("create staged resolution.yaml: %w", err)
 	}
@@ -283,107 +310,124 @@ func (r resolutionFile) stage(path string, raw []byte) (resolutionFile, error) {
 }
 
 // publishDirectoryEdit keeps staging on disk if restoring the moved layer fails.
-func publishDirectoryEdit(dir, stage, removedLayer string, original, replacement resolutionFile) (bool, error) {
-	path := filepath.Join(dir, resolutionName)
-	if err := original.checkCurrent(path); err != nil {
+func publishDirectoryEdit(root *os.Root, stage, removedLayer string, original, replacement resolutionFile) (bool, error) {
+	if err := original.checkCurrent(root, resolutionName); err != nil {
 		return false, err
 	}
 	if replacement.info != nil {
-		if err := original.checkWritable(path); err != nil {
+		if err := original.checkWritable(root); err != nil {
 			return false, err
 		}
 	}
 	if removedLayer == "" {
-		if err := os.Rename(filepath.Join(stage, resolutionName), path); err != nil {
-			return false, fmt.Errorf("publish resolution.yaml: %w", err)
-		}
-		return false, nil
+		return false, original.publish(root, filepath.Join(stage, resolutionName))
 	}
-	liveLayer, stagedLayer := filepath.Join(dir, removedLayer), filepath.Join(stage, "layer")
-	if err := os.Rename(liveLayer, stagedLayer); err != nil {
+	stagedLayer := filepath.Join(stage, "layer")
+	if err := root.Rename(removedLayer, stagedLayer); err != nil {
 		return false, fmt.Errorf("move removed layer %q into staging: %w", removedLayer, err)
 	}
 	// The moved layer activates the staged manifest for directory readers.
 	// Keep a concurrent operator save and restore the layer on failure.
-	err := original.checkCurrent(path)
+	err := original.checkCurrent(root, resolutionName)
 	if err == nil {
 		if replacement.info == nil {
 			return false, nil
 		}
-		err = os.Rename(filepath.Join(stage, resolutionName), path)
+		err = original.publish(root, filepath.Join(stage, resolutionName))
 		if err == nil {
 			return false, nil
 		}
-		err = fmt.Errorf("publish resolution.yaml: %w", err)
 	}
-	if restoreErr := bundle.RestoreLayer(stagedLayer, liveLayer); restoreErr != nil {
-		return true, errors.Join(err, fmt.Errorf("restore layer %q from %s: %w", removedLayer, stage, restoreErr))
+	if restoreErr := bundle.RestoreLayer(root, stagedLayer, removedLayer); restoreErr != nil {
+		return true, errors.Join(err, fmt.Errorf("restore layer %q from %s: %w", removedLayer, filepath.Join(root.Name(), stage), restoreErr))
 	}
 	return false, err
 }
 
-// lockBundleForEdit acquires the lock and recovers interrupted edits.
-func lockBundleForEdit(dir string) (func(), error) {
-	unlock, err := bundle.LockDirectoryForEdit(dir)
+func (r resolutionFile) publish(root *os.Root, staged string) error {
+	var err error
+	if r.info == nil {
+		err = installNewResolution(root, staged)
+		if errors.Is(err, fs.ErrExist) {
+			return errResolutionChanged
+		}
+	} else {
+		err = root.Rename(staged, resolutionName)
+	}
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("publish resolution.yaml: %w", err)
 	}
-	pending, abandoned, err := bundle.DirectoryRemovalRecovery(dir)
-	if err == nil {
-		err = recoverDirectoryEdits(dir, pending, abandoned)
-	}
-	if err != nil {
-		unlock()
-		return nil, err
-	}
-	return unlock, nil
+	return nil
 }
 
-func recoverDirectoryEdits(dir string, pending *bundle.PendingRemoval, abandoned []string) error {
-	if err := recoverRemoval(dir, pending, abandoned); err != nil {
+func openLockedDirectory(dir string) (*os.Root, func(), error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open bundle directory: %w", err)
+	}
+	unlock, err := bundle.LockDirectoryForEdit(root)
+	if err != nil {
+		root.Close()
+		return nil, nil, err
+	}
+	return root, func() {
+		unlock()
+		root.Close()
+	}, nil
+}
+
+func recoverInterruptedEdits(root *os.Root) error {
+	pending, abandoned, err := bundle.DirectoryRemovalRecovery(root)
+	if err == nil {
+		err = recoverDirectoryEdits(root, pending, abandoned)
+	}
+	return err
+}
+
+func recoverDirectoryEdits(root *os.Root, pending *bundle.PendingRemoval, abandoned []string) error {
+	if err := recoverRemoval(root, pending, abandoned); err != nil {
 		return fmt.Errorf("recover interrupted bundle removal: %w", err)
 	}
-	if err := recoverReplacement(dir); err != nil {
+	if err := recoverReplacement(root); err != nil {
 		return fmt.Errorf("recover interrupted bundle replacement: %w", err)
 	}
 	return nil
 }
 
-func recoverRemoval(dir string, pending *bundle.PendingRemoval, abandoned []string) error {
+func recoverRemoval(root *os.Root, pending *bundle.PendingRemoval, abandoned []string) error {
 	for _, name := range abandoned {
-		if err := finishRemoval(filepath.Join(dir, name)); err != nil {
+		if err := finishRemoval(root, name); err != nil {
 			return err
 		}
 	}
 	if pending == nil {
 		return nil
 	}
-	stage := filepath.Join(dir, pending.Stage)
-	if err := bundle.ValidateDirectoryEdit(dir, pending.Resolution, pending.Version); err != nil {
+	stage := pending.Stage
+	if err := bundle.ValidateDirectoryEdit(root, pending.Resolution, pending.Version); err != nil {
 		return err
 	}
 	if !pending.Published {
-		if err := publishRecoveredRemoval(dir, stage, pending); err != nil {
+		if err := publishRecoveredRemoval(root, stage, pending); err != nil {
 			return err
 		}
 	}
-	return finishRemoval(stage)
+	return finishRemoval(root, stage)
 }
 
-func publishRecoveredRemoval(dir, stage string, pending *bundle.PendingRemoval) (err error) {
-	path := filepath.Join(dir, resolutionName)
-	original, err := snapshotResolution(path)
+func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.PendingRemoval) (err error) {
+	original, err := snapshotResolution(root, resolutionName)
 	if err != nil {
 		return err
 	}
 	if original.info == nil || !pending.MatchesOriginalResolution(original.data) {
 		return fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
-	if err := original.checkWritable(path); err != nil {
+	if err := original.checkWritable(root); err != nil {
 		return err
 	}
 	staged := filepath.Join(stage, resolutionName)
-	replacement, err := snapshotResolution(staged)
+	replacement, err := snapshotResolution(root, staged)
 	if err != nil {
 		return err
 	}
@@ -393,80 +437,77 @@ func publishRecoveredRemoval(dir, stage string, pending *bundle.PendingRemoval) 
 	if original.info.Mode() != replacement.info.Mode() || !sameOwner(original.info, replacement.info) {
 		// Refresh the staged file atomically so recovery can still find it
 		// if this editor is interrupted before publishing it.
-		tmp, stageErr := makeStagingDirectory(stage)
+		tmp, stageErr := makeStagingDirectory(root, stage)
 		if stageErr != nil {
 			return fmt.Errorf("restage recovered resolution.yaml: %w", stageErr)
 		}
-		defer func() { err = errors.Join(err, cleanStage(tmp)) }()
+		defer func() { err = errors.Join(err, cleanStage(root, tmp)) }()
 		updated := filepath.Join(tmp, resolutionName)
-		if _, err := original.stage(updated, replacement.data); err != nil {
+		if _, err := original.stage(root, updated, replacement.data); err != nil {
 			return err
 		}
-		if err := os.Rename(updated, staged); err != nil {
+		if err := root.Rename(updated, staged); err != nil {
 			return fmt.Errorf("refresh staged resolution.yaml: %w", err)
 		}
 	}
-	if err := original.checkCurrent(path); err != nil {
+	if err := original.checkCurrent(root, resolutionName); err != nil {
 		return err
 	}
-	if err := original.checkWritable(path); err != nil {
+	if err := original.checkWritable(root); err != nil {
 		return err
 	}
-	if err := os.Rename(staged, path); err != nil {
-		return fmt.Errorf("publish resolution.yaml: %w", err)
-	}
-	return nil
+	return original.publish(root, staged)
 }
 
-func recoverReplacement(dir string) error {
-	pending, err := bundle.PendingDirectoryReplacement(dir)
+func recoverReplacement(root *os.Root) error {
+	pending, err := bundle.PendingDirectoryReplacement(root)
 	if err != nil || pending == nil {
 		return err
 	}
-	stage := filepath.Join(dir, pending.Stage)
-	backup := filepath.Join(dir, filepath.FromSlash(pending.Backup))
+	stage := pending.Stage
+	backup := filepath.FromSlash(pending.Backup)
 	if !pending.Published {
-		if err := os.Rename(backup, filepath.Join(dir, pending.Version)); err != nil {
+		if err := root.Rename(backup, pending.Version); err != nil {
 			return err
 		}
 	}
-	err = finishReplacement(stage, backup)
+	err = finishReplacement(root, stage, backup)
 	if errors.Is(err, fs.ErrPermission) {
 		// The live layer is complete. An editor who shares the bundle root
 		// may leave reserved remnants they cannot delete.
-		return bundle.ClearReplacementRecord(stage)
+		return bundle.ClearReplacementRecord(root, stage)
 	}
 	return err
 }
 
-func finishReplacement(stage, backup string) error {
-	if err := os.RemoveAll(backup); err != nil {
+func finishReplacement(root *os.Root, stage, backup string) error {
+	if err := root.RemoveAll(backup); err != nil {
 		return fmt.Errorf("clean up previous layer at %s: %w", backup, err)
 	}
-	if err := bundle.ClearReplacementRecord(stage); err != nil {
+	if err := bundle.ClearReplacementRecord(root, stage); err != nil {
 		return err
 	}
-	return cleanStage(stage)
+	return cleanStage(root, stage)
 }
 
-func replaceLayer(staged, live string, exchange func(string, string) error) (bool, error) {
-	if err := exchange(staged, live); err == nil {
+func replaceLayer(root *os.Root, staged, live string, exchange func(*os.Root, string, string) error) (bool, error) {
+	if err := exchange(root, staged, live); err == nil {
 		return false, nil
 	}
 	stage := filepath.Dir(staged)
-	if err := os.Chmod(stage, 0o755); err != nil {
+	if err := root.Chmod(stage, 0o755); err != nil {
 		return false, fmt.Errorf("make staged replacement available to readers: %w", err)
 	}
-	if err := bundle.StageReplacement(stage, filepath.Base(live)); err != nil {
+	if err := bundle.StageReplacement(root, stage, filepath.Base(live)); err != nil {
 		return false, fmt.Errorf("record staged replacement: %w", err)
 	}
 	backup := bundle.ReplacementBackupPath(stage)
-	if err := os.Rename(live, backup); err != nil {
+	if err := root.Rename(live, backup); err != nil {
 		return false, fmt.Errorf("move existing layer %q into staging: %w", filepath.Base(live), err)
 	}
-	if err := os.Rename(staged, live); err != nil {
+	if err := root.Rename(staged, live); err != nil {
 		err = fmt.Errorf("publish replacement layer %q: %w", filepath.Base(live), err)
-		if restoreErr := bundle.RestoreLayer(backup, live); restoreErr != nil {
+		if restoreErr := bundle.RestoreLayer(root, backup, live); restoreErr != nil {
 			return true, errors.Join(err, fmt.Errorf("restore layer from %s: %w", backup, restoreErr))
 		}
 		return false, err
@@ -474,13 +515,14 @@ func replaceLayer(staged, live string, exchange func(string, string) error) (boo
 	return false, nil
 }
 
-func makeStagingDirectory(bundleDir string) (string, error) {
-	return os.MkdirTemp(bundleDir, bundle.StagingDirectoryPrefix)
+func makeStagingDirectory(root *os.Root, parent string) (string, error) {
+	stage := filepath.Join(parent, bundle.StagingDirectoryPrefix+rand.Text())
+	return stage, root.Mkdir(stage, 0o700)
 }
 
-func cleanStage(dir string) error {
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("clean up bundle staging directory %s: %w", dir, err)
+func cleanStage(root *os.Root, dir string) error {
+	if err := root.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clean up bundle staging directory %s: %w", filepath.Join(root.Name(), dir), err)
 	}
 	return nil
 }

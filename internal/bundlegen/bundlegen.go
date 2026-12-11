@@ -433,27 +433,29 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 	if err := os.MkdirAll(bundleDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory: %w", err)
 	}
-	unlock, err := lockBundleForEdit(bundleDir)
+	root, unlock, err := openLockedDirectory(bundleDir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := recoverInterruptedEdits(root); err != nil {
+		return err
+	}
 
-	layerDir := filepath.Join(bundleDir, version)
-	info, err := os.Lstat(layerDir)
+	info, err := root.Lstat(version)
 	exists := err == nil
 	if !exists && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("stat %s: %w", layerDir, err)
+		return fmt.Errorf("stat layer %q: %w", version, err)
 	}
 	if exists {
 		if !force {
 			return fmt.Errorf("version %q already exists in the bundle; frozen versions are immutable", version)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("refusing to overwrite %s: not a directory", layerDir)
+			return fmt.Errorf("refusing to overwrite %s: not a directory", filepath.Join(bundleDir, version))
 		}
 	}
-	stage, err := makeStagingDirectory(bundleDir)
+	stage, err := makeStagingDirectory(root, ".")
 	if err != nil {
 		return fmt.Errorf("stage layer: %w", err)
 	}
@@ -463,13 +465,13 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 			return
 		}
 		if exists {
-			err = errors.Join(err, finishReplacement(stage, bundle.ReplacementBackupPath(stage)))
+			err = errors.Join(err, finishReplacement(root, stage, bundle.ReplacementBackupPath(stage)))
 		} else {
-			err = errors.Join(err, cleanStage(stage))
+			err = errors.Join(err, cleanStage(root, stage))
 		}
 	}()
 	stagedLayer := filepath.Join(stage, "layer")
-	if err := os.Mkdir(stagedLayer, 0o755); err != nil {
+	if err := root.Mkdir(stagedLayer, 0o755); err != nil {
 		return fmt.Errorf("create staged layer: %w", err)
 	}
 
@@ -486,15 +488,15 @@ func writeLayer(bundleDir, version string, openapiRaw, descBytes []byte, version
 		files = append(files, layerFile{"discriminators.yaml", []byte(discriminators)})
 	}
 	for _, file := range files {
-		if err := os.WriteFile(filepath.Join(stagedLayer, file.name), file.data, 0o644); err != nil {
+		if err := root.WriteFile(filepath.Join(stagedLayer, file.name), file.data, 0o644); err != nil {
 			return fmt.Errorf("write staged %s: %w", file.name, err)
 		}
 	}
 	if exists {
-		keepStage, err = replaceLayer(stagedLayer, layerDir, exchangeLayers)
+		keepStage, err = replaceLayer(root, stagedLayer, version, exchangeLayers)
 		return err
 	}
-	if err := os.Rename(stagedLayer, layerDir); err != nil {
+	if err := root.Rename(stagedLayer, version); err != nil {
 		return fmt.Errorf("publish layer %q: %w", version, err)
 	}
 	return nil

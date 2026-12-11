@@ -100,6 +100,49 @@ func TestPackUsesValidatedManifestContents(t *testing.T) {
 	}
 }
 
+func TestPackUsesValidatedLayerContents(t *testing.T) {
+	dir := bundletest.Dir(t, "")
+	const name = "2024-11/versions.yaml"
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var archive bytes.Buffer
+	err = bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
+		if err := os.WriteFile(path, []byte("version: 2\n"), 0o644); err != nil {
+			return err
+		}
+		tw := tar.NewWriter(&archive)
+		if err := writeDir(tw, view, ".", &packState{}); err != nil {
+			return err
+		}
+		return tw.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&archive)
+	for {
+		header, err := tr.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Name == name {
+			got, err := io.ReadAll(tr)
+			if err != nil || !bytes.Equal(got, original) {
+				t.Fatalf("packed layer manifest differs from the validated bytes: %v", err)
+			}
+			break
+		}
+	}
+}
+
 func TestPackRejectsReplacedListedManifest(t *testing.T) {
 	dir := bundletest.Dir(t, "")
 	bundletest.WriteResolution(t, dir, "version: 1\n# original\n")

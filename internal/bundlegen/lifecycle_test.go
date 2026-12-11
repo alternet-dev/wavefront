@@ -343,6 +343,41 @@ overrides:
 	verify(current)
 }
 
+func TestLifecycleRefusedRetirementKeepsPendingRemoval(t *testing.T) {
+	dir := t.TempDir()
+	const removed, retiring, next = "1.0.0", "2.0.0", "3.0.0"
+	addLifecycleLayer(t, dir, removed, "/v3/echo")
+	addLifecycleLayer(t, dir, retiring, "/v3/echo")
+	addLifecycleLayer(t, dir, next, "/v3/different")
+	const original = "version: 1\noverrides: [{contract_version: 1.0.0, route: {target: legacy}}]\n"
+	bundletest.WriteResolution(t, dir, original)
+	revised, err := bundle.ResolutionWithoutVersion([]byte(original), removed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"removal")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, string(revised))
+	if err := bundle.StageRemoval(stage, removed, []byte(original), revised); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(stage, "layer")
+	if err := os.Rename(filepath.Join(dir, removed), backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundlegen.Retire(dir, retiring); err == nil {
+		t.Fatal("retirement accepted incompatible routes")
+	}
+	if got := readLifecycleFile(t, filepath.Join(dir, "resolution.yaml")); string(got) != original {
+		t.Error("refused retirement published the previous removal")
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Errorf("refused retirement lost the layer backup: %v", err)
+	}
+}
+
 func TestLifecycleRefusedRemovalKeepsPendingRemoval(t *testing.T) {
 	dir := t.TempDir()
 	const old, next, current = "1.0.0", "2.0.0", "3.0.0"

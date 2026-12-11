@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,7 @@ type removalRecord struct {
 // StageRemoval binds the staged replacement to the live manifest in a record
 // at the bundle root, where write access also permits replacing the live manifest.
 // The record becomes active when the removed layer moves into staging.
-func StageRemoval(stage, version string, original, replacement []byte) error {
+func StageRemoval(root *os.Root, stage, version string, original, replacement []byte) error {
 	record := removalRecord{Version: version, OriginalHash: resolutionHash(original)}
 	if replacement != nil {
 		record.ReplacementHash = resolutionHash(replacement)
@@ -33,15 +34,16 @@ func StageRemoval(stage, version string, original, replacement []byte) error {
 	if err != nil {
 		return err
 	}
-	return writeEditRecord(stage+removalRecordSuffix, raw)
+	return writeEditRecord(root, stage+removalRecordSuffix, raw)
 }
 
-func writeEditRecord(name string, raw []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(name), TemporaryEntryPrefix+"record-")
+func writeEditRecord(root *os.Root, name string, raw []byte) error {
+	tmp := filepath.Join(filepath.Dir(name), TemporaryEntryPrefix+"record-"+rand.Text())
+	file, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer root.Remove(tmp)
 	defer file.Close()
 	if _, err := file.Write(raw); err != nil {
 		return err
@@ -52,16 +54,16 @@ func writeEditRecord(name string, raw []byte) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), name)
+	return root.Rename(tmp, name)
 }
 
 // ClearRemovalRecord removes the root record after publication or rollback.
-func ClearRemovalRecord(stage string) error {
-	return removeRecord(stage + removalRecordSuffix)
+func ClearRemovalRecord(root *os.Root, stage string) error {
+	return removeRecord(root, stage+removalRecordSuffix)
 }
 
-func removeRecord(name string) error {
-	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func removeRecord(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove bundle edit record %s: %w", name, err)
 	}
 	return nil
@@ -87,8 +89,8 @@ func (r PendingRemoval) MatchesOriginalResolution(raw []byte) bool {
 // DirectoryRemovalRecovery finds a pending removal and any abandoned stages,
 // including deleted stages whose records remain. The caller must hold the
 // directory edit lock through recovery.
-func DirectoryRemovalRecovery(dir string) (*PendingRemoval, []string, error) {
-	source := directorySource{os.DirFS(dir)}
+func DirectoryRemovalRecovery(root *os.Root) (*PendingRemoval, []string, error) {
+	source := directorySource{root.FS()}
 	pending, abandoned, err := scanDirectoryRemovals(source, true)
 	if err != nil {
 		return nil, nil, err

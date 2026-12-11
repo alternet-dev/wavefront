@@ -4,9 +4,78 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/alternet-dev/wavefront/internal/bundle"
+	"github.com/alternet-dev/wavefront/internal/bundletest"
 )
+
+func TestLifecycleRemovalUsesLockedDirectory(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires a filesystem that supports moving an open directory")
+	}
+	descriptors := bundletest.FDSBytes(t)
+	dir := bundletest.MultiDir(t,
+		bundletest.Layer{Name: "2024-10", Descriptors: descriptors, OpenAPI: bundletest.ValidOpenAPI,
+			Versions: strings.ReplaceAll(bundletest.ValidVersions, "2024-11", "2024-10")},
+		bundletest.Layer{Name: "2024-11", Descriptors: descriptors, OpenAPI: bundletest.ValidOpenAPI,
+			Versions: bundletest.ValidVersions},
+	)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	unlock, err := bundle.LockDirectoryForEdit(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	moved := filepath.Join(t.TempDir(), "bundle")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(bundletest.Dir(t, ""), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFromDirectory(root, "2024-10"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(dir); err != nil {
+		t.Errorf("replacement bundle changed: %v", err)
+	}
+	if _, err := bundle.Load(moved); err != nil {
+		t.Errorf("edited bundle is invalid: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(moved, "2024-10")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("old layer in the locked directory: %v", err)
+	}
+}
+
+func TestLifecycleNewResolutionKeepsConcurrentManifest(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const staged = "staged.yaml"
+	if err := root.WriteFile(staged, []byte("version: 1 # staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const concurrent = "version: 1 # concurrent\n"
+	if err := root.WriteFile(resolutionName, []byte(concurrent), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := (resolutionFile{}).publish(root, staged); !errors.Is(err, errResolutionChanged) {
+		t.Fatalf("publish over a concurrent manifest: %v", err)
+	}
+	got, err := root.ReadFile(resolutionName)
+	if err != nil || string(got) != concurrent {
+		t.Fatalf("concurrent manifest changed: %v", err)
+	}
+}
 
 func TestLifecycleReplaceLayerWithOrdinaryRenames(t *testing.T) {
 	for _, tc := range []struct {

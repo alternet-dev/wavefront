@@ -11,8 +11,8 @@ import (
 )
 
 // LockDirectoryForEdit serializes bundle mutations before they read live state.
-func LockDirectoryForEdit(dir string) (func(), error) {
-	unlock, err := lockDirectory(dir, true)
+func LockDirectoryForEdit(root *os.Root) (func(), error) {
+	unlock, err := lockDirectoryForWrite(root)
 	if err != nil {
 		return nil, fmt.Errorf("lock bundle directory for edit: %w", err)
 	}
@@ -22,8 +22,13 @@ func LockDirectoryForEdit(dir string) (func(), error) {
 // ReadDirectory runs a read under a shared lock and checks for overlapping
 // writers using the portable lock where flock cannot serialize them.
 func ReadDirectory(dir string, read func() error) error {
-	return readDirectory(dir, os.DirFS(dir), func() (func(), error) {
-		return lockDirectory(dir, false)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return &ReadError{File: dir, Err: err}
+	}
+	defer root.Close()
+	return readDirectory(dir, root.FS(), func() (func(), error) {
+		return lockDirectoryForRead(root)
 	}, read)
 }
 
@@ -41,11 +46,11 @@ func ReadDirectorySnapshot(root *os.Root, read func(DirectorySnapshot) error) er
 		if err != nil {
 			return &ReadError{File: root.Name(), Err: err}
 		}
-		snapshot := DirectorySnapshot{view: view}
-		if err := snapshot.captureManifest(); err != nil {
+		snapshot := DirectorySnapshot{view: view, files: make(map[string]snapshotEntry)}
+		if _, err := snapshot.readFile(fileResolution); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return &ReadError{File: fileResolution, Err: err}
 		}
-		if _, err := load(snapshot.view, root.Name()); err != nil {
+		if _, err := load(&snapshot, root.Name()); err != nil {
 			return fmt.Errorf("verify source bundle: %w", err)
 		}
 		return read(snapshot)
@@ -77,7 +82,7 @@ func readDirectory(dir string, source fs.FS, lock func() (func(), error), read f
 		err = checkReadGeneration(source, before)
 	}
 	// An overlapping edit can also move files that the read needs.
-	if readErr != nil && !errors.Is(err, errDirectoryChanged) {
+	if readErr != nil && !errors.Is(err, ErrDirectoryChanged) {
 		return readErr
 	}
 	if err != nil {
@@ -89,8 +94,8 @@ func readDirectory(dir string, source fs.FS, lock func() (func(), error), read f
 // ValidateDirectoryEdit checks the effect of replacing resolution.yaml and
 // omitting a layer before those changes are published. A nil resolution or
 // empty layer name leaves that part of the directory view unchanged.
-func ValidateDirectoryEdit(dir string, resolution []byte, omitLayer string) error {
-	source, err := readDirectoryEdit(directorySource{os.DirFS(dir)}, true)
+func ValidateDirectoryEdit(root *os.Root, resolution []byte, omitLayer string) error {
+	source, err := readDirectoryEdit(directorySource{root.FS()}, true)
 	if err != nil {
 		return err
 	}
@@ -100,7 +105,7 @@ func ValidateDirectoryEdit(dir string, resolution []byte, omitLayer string) erro
 	if omitLayer != "" {
 		source.omitLayer = omitLayer
 	}
-	_, err = load(source, dir)
+	_, err = load(source, root.Name())
 	return err
 }
 
@@ -126,19 +131,13 @@ func readDirectoryEdit(source directorySource, readResolution bool) (directoryEd
 type directoryEdit struct {
 	directorySource
 	resolution       []byte
-	resolutionPinned bool
 	omitLayer        string
 	replacement      *PendingReplacement
 }
 
 func (s directoryEdit) readFile(name string) ([]byte, error) {
-	if name == fileResolution {
-		if s.resolution != nil {
-			return s.resolution, nil
-		}
-		if s.resolutionPinned {
-			return nil, fs.ErrNotExist
-		}
+	if name == fileResolution && s.resolution != nil {
+		return s.resolution, nil
 	}
 	return s.directorySource.readFile(s.physicalPath(name))
 }

@@ -22,12 +22,12 @@ func ReplacementBackupPath(stage string) string {
 }
 
 // StageReplacement records the version name before its directory moves aside.
-func StageReplacement(stage, version string) error {
-	return writeEditRecord(stage+replacementRecordSuffix, []byte(version))
+func StageReplacement(root *os.Root, stage, version string) error {
+	return writeEditRecord(root, stage+replacementRecordSuffix, []byte(version))
 }
 
-func ClearReplacementRecord(stage string) error {
-	return removeRecord(stage + replacementRecordSuffix)
+func ClearReplacementRecord(root *os.Root, stage string) error {
+	return removeRecord(root, stage+replacementRecordSuffix)
 }
 
 // PendingReplacement identifies a backup left by a forced replacement.
@@ -38,8 +38,8 @@ type PendingReplacement struct {
 	Published bool
 }
 
-func PendingDirectoryReplacement(dir string) (*PendingReplacement, error) {
-	return pendingDirectoryReplacement(directorySource{os.DirFS(dir)})
+func PendingDirectoryReplacement(root *os.Root) (*PendingReplacement, error) {
+	return pendingDirectoryReplacement(directorySource{root.FS()})
 }
 
 func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, error) {

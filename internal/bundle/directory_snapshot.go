@@ -15,32 +15,58 @@ import (
 // DirectorySnapshot presents the logical paths and contents of a validated
 // bundle, including any changes readers see during recovery.
 type DirectorySnapshot struct {
-	view     directoryEdit
-	manifest fs.FileInfo
+	view  directoryEdit
+	files map[string]snapshotEntry
+	bytes int64
 }
 
-func (s *DirectorySnapshot) captureManifest() error {
-	s.view.resolutionPinned = true
-	file, err := s.view.Open(fileResolution)
-	if errors.Is(err, fs.ErrNotExist) && s.view.resolution == nil {
-		return nil
+type snapshotEntry struct {
+	info fs.FileInfo
+	data []byte
+}
+
+func (s *DirectorySnapshot) readFile(name string) ([]byte, error) {
+	if entry, ok := s.files[name]; ok {
+		if entry.info == nil {
+			return nil, fs.ErrNotExist
+		}
+		return entry.data, nil
+	}
+	file, err := s.view.Open(s.view.physicalPath(name))
+	if errors.Is(err, fs.ErrNotExist) && (name != fileResolution || s.view.resolution == nil) {
+		s.files[name] = snapshotEntry{}
+		return nil, err
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer file.Close()
-	s.manifest, err = file.Stat()
+	info, err := file.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !s.manifest.Mode().IsRegular() {
-		return fmt.Errorf("bundle entry %s is not a regular file", fileResolution)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("bundle entry %s is not a regular file", name)
 	}
-	if s.view.resolution == nil {
-		s.view.resolution, err = io.ReadAll(file)
+	limit := maxArchiveBytes - s.bytes
+	var data []byte
+	if name == fileResolution && s.view.resolution != nil {
+		data = s.view.resolution
+		if int64(len(data)) > limit {
+			return nil, snapshotSizeError()
+		}
+	} else {
+		data, err = readSnapshotFile(file, info.Size(), limit)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return err
+	s.files[name] = snapshotEntry{info: info, data: data}
+	s.bytes += int64(len(data))
+	return data, nil
 }
+
+func (s DirectorySnapshot) readDir(name string) ([]fs.DirEntry, error) { return s.view.readDir(name) }
 
 func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err := s.checkPath(name); err != nil {
@@ -51,8 +77,8 @@ func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 		hasManifest := slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
 			return entry.Name() == fileResolution
 		})
-		if hasManifest != (s.manifest != nil) {
-			return nil, errDirectoryChanged
+		if hasManifest != (s.files[fileResolution].info != nil) {
+			return nil, ErrDirectoryChanged
 		}
 		entries = slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
 			return IsTemporaryEntry(entry.Name())
@@ -87,15 +113,15 @@ func (s DirectorySnapshot) OpenFile(name string, entry fs.DirEntry) (fs.File, er
 		file.Close()
 		return nil, fmt.Errorf("bundle entry %s changed while packing", name)
 	}
-	if name == fileResolution {
-		if s.manifest == nil || !os.SameFile(s.manifest, info) {
+	if validated, ok := s.files[name]; ok {
+		if validated.info == nil || !os.SameFile(validated.info, info) {
 			file.Close()
 			return nil, fmt.Errorf("bundle entry %s changed while packing", name)
 		}
-		return snapshotManifest{
+		return snapshotFile{
 			File: file,
-			data: bytes.NewReader(s.view.resolution),
-			info: snapshotManifestInfo{FileInfo: s.manifest, size: int64(len(s.view.resolution))},
+			data: bytes.NewReader(validated.data),
+			info: snapshotFileInfo{FileInfo: validated.info, size: int64(len(validated.data))},
 		}, nil
 	}
 	return file, nil
@@ -112,23 +138,50 @@ func (s DirectorySnapshot) checkPath(name string) error {
 	return nil
 }
 
-type snapshotManifest struct {
+type snapshotFile struct {
 	fs.File
 	data *bytes.Reader
-	info snapshotManifestInfo
+	info snapshotFileInfo
 }
 
-func (m snapshotManifest) Read(p []byte) (int, error) { return m.data.Read(p) }
-func (m snapshotManifest) Stat() (fs.FileInfo, error) { return m.info, nil }
+func (m snapshotFile) Read(p []byte) (int, error) { return m.data.Read(p) }
+func (m snapshotFile) Stat() (fs.FileInfo, error) { return m.info, nil }
 
-type snapshotManifestInfo struct {
+type snapshotFileInfo struct {
 	fs.FileInfo
 	size int64
 }
 
-func (m snapshotManifestInfo) Size() int64 { return m.size }
+func (m snapshotFileInfo) Size() int64 { return m.size }
 
 type snapshotSource struct{ root *os.Root }
+
+// Recovery can read both the live and staged manifests before validation starts.
+func (s snapshotSource) ReadFile(name string) ([]byte, error) {
+	file, err := s.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return readSnapshotFile(file, info.Size(), maxArchiveBytes)
+}
+
+func readSnapshotFile(file io.Reader, size, limit int64) ([]byte, error) {
+	if size < 0 || size > limit {
+		return nil, snapshotSizeError()
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if int64(len(data)) > limit {
+		return nil, snapshotSizeError()
+	}
+	return data, err
+}
+
+func snapshotSizeError() error { return fmt.Errorf("bundle exceeds %d bytes", maxArchiveBytes) }
 
 func (s snapshotSource) Open(name string) (fs.File, error) {
 	file, err := openSnapshotEntry(s.root, name)
