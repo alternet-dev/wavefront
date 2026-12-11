@@ -451,10 +451,19 @@ func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.Pendin
 	if _, err := original.stage(root, updated, pending.Resolution); err != nil {
 		return err
 	}
+	if err := pending.RecordRecoveryResolution(root); err != nil {
+		return fmt.Errorf("record recovered resolution.yaml hash: %w", err)
+	}
 	if err := original.checkCurrentWritable(root); err != nil {
 		return err
 	}
-	return original.publish(root, updated)
+	if err := original.publish(root, updated); err != nil {
+		return err
+	}
+	if err := pending.RecordPublication(root); err != nil {
+		return fmt.Errorf("record recovered resolution.yaml publication: %w", err)
+	}
+	return nil
 }
 
 func (r resolutionFile) checkCurrentWritable(root *os.Root) error {

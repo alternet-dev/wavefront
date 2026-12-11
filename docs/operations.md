@@ -198,11 +198,13 @@ request.
   layer moves, directory loads and packing use the staged manifest when
   the live manifest still matches the original hash in the removal record.
   They check the staged manifest's hash and compare its contents with the
-  edit derived from the live manifest. If packing reports a missing
-  manifest during a concurrent edit, let the edit finish and retry.
-  After publication, recovery accepts later saves that leave a valid
-  bundle with no references to the removed version, even if the original
-  stage and its record remain.
+  edit derived from the live manifest, including edits staged by earlier
+  CLI revisions that handled comments on shared anchors differently. If
+  packing reports a missing manifest during a concurrent edit, let the
+  edit finish and retry. Once publication is confirmed, recovery accepts
+  later saves that leave a valid bundle with no references to the removed
+  version. If publication is unconfirmed and the live manifest differs
+  from the recorded revisions, recovery retains the backup for restoration.
   If publication fails, the command attempts to restore the layer. If the
   rollback rename also fails, the error gives the staging location of the
   backup. A new retirement or removal validates against the layers and

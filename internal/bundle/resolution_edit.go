@@ -45,6 +45,10 @@ func ResolutionForRetirement(raw []byte, version, target string) ([]byte, error)
 // ResolutionWithoutVersion removes the version's overrides and refuses
 // incoming transform references. A nil result means no edit is needed.
 func ResolutionWithoutVersion(raw []byte, version string) ([]byte, error) {
+	return resolutionWithoutVersion(raw, version, true)
+}
+
+func resolutionWithoutVersion(raw []byte, version string, preserveAnchorComments bool) ([]byte, error) {
 	resolution, err := parseResolution(raw)
 	if err != nil {
 		return nil, err
@@ -69,14 +73,14 @@ func ResolutionWithoutVersion(raw []byte, version string) ([]byte, error) {
 	}
 	resolution.overrides.Content = kept
 	for _, document := range resolution.documents {
-		restoreYAMLAnchors(document, make(map[string]*yaml.Node), false)
+		restoreYAMLAnchors(document, make(map[string]*yaml.Node), false, preserveAnchorComments)
 	}
 	return resolution.encode()
 }
 
 // restoreYAMLAnchors moves a missing definition to its first remaining alias.
 // Track the active definition by name to respect anchors that are redefined.
-func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bool) *yaml.Node {
+func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone, preserveAnchorComments bool) *yaml.Node {
 	original := node
 	if node.Kind == yaml.AliasNode {
 		if anchors[node.Value] == node.Alias {
@@ -84,12 +88,18 @@ func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bo
 		}
 		original = node.Alias
 		definition := *original
-		definition.HeadComment = joinYAMLComments(definition.HeadComment, node.HeadComment)
-		if node.LineComment != "" {
-			definition.HeadComment = joinYAMLComments(definition.HeadComment, definition.LineComment)
+		if preserveAnchorComments {
+			definition.HeadComment = joinYAMLComments(definition.HeadComment, node.HeadComment)
+			if node.LineComment != "" {
+				definition.HeadComment = joinYAMLComments(definition.HeadComment, definition.LineComment)
+				definition.LineComment = node.LineComment
+			}
+			definition.FootComment = joinYAMLComments(definition.FootComment, node.FootComment)
+		} else {
+			definition.HeadComment = node.HeadComment
 			definition.LineComment = node.LineComment
+			definition.FootComment = node.FootComment
 		}
-		definition.FootComment = joinYAMLComments(definition.FootComment, node.FootComment)
 		node, clone = &definition, true
 	} else if clone {
 		cloned := *node
@@ -102,7 +112,7 @@ func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bo
 		node.Content = slices.Clone(original.Content)
 	}
 	for i, child := range original.Content {
-		node.Content[i] = restoreYAMLAnchors(child, anchors, clone)
+		node.Content[i] = restoreYAMLAnchors(child, anchors, clone, preserveAnchorComments)
 	}
 	return node
 }

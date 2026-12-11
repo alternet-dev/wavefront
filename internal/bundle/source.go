@@ -48,30 +48,45 @@ type bundleSource interface {
 
 type directorySource struct {
 	fs.FS
-	bundlePath string
+	followAbsoluteLinks bool
 }
 
 func (s directorySource) readFile(name string) ([]byte, error) {
 	data, err := fs.ReadFile(s.FS, name)
-	if err == nil || s.bundlePath == "" {
+	if err == nil || !s.followAbsoluteLinks {
 		return data, err
 	}
-	// os.Root rejects absolute links. Translate links into the bundle
-	// before reopening the target through the same pinned root.
 	target, linkErr := fs.ReadLink(s.FS, name)
-	if linkErr != nil || !filepath.IsAbs(target) || filepath.Clean(target) != target {
+	if linkErr != nil || !filepath.IsAbs(target) {
 		return nil, err
 	}
-	absolute, pathErr := filepath.Abs(s.bundlePath)
+	// os.Root rejects absolute links. Find the open root among the target's
+	// ancestors before reading through it. A cleaned bundle pathname can
+	// identify a different directory when a symlink precedes a parent step.
+	resolved, pathErr := filepath.EvalSymlinks(target)
 	if pathErr != nil {
 		return nil, err
 	}
-	relative, pathErr := filepath.Rel(absolute, target)
-	relative = filepath.ToSlash(relative)
-	if pathErr != nil || relative == "." || !fs.ValidPath(relative) {
+	root, statErr := fs.Stat(s.FS, ".")
+	if statErr != nil {
 		return nil, err
 	}
-	return fs.ReadFile(s.FS, relative)
+	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
+		info, statErr := os.Stat(dir)
+		if statErr != nil {
+			return nil, err
+		}
+		if os.SameFile(root, info) {
+			relative, pathErr := filepath.Rel(dir, resolved)
+			if pathErr != nil {
+				return nil, err
+			}
+			return fs.ReadFile(s.FS, filepath.ToSlash(relative))
+		}
+		if dir == filepath.Dir(dir) {
+			return nil, err
+		}
+	}
 }
 
 func (s directorySource) readDir(name string) ([]fs.DirEntry, error) {
@@ -176,7 +191,7 @@ func readSource(bundlePath string, read func(bundleSource) error) error {
 	if info.IsDir() {
 		f.Close()
 		return readLockedDirectory(bundlePath, func(source fs.FS) error {
-			return read(directorySource{FS: source, bundlePath: bundlePath})
+			return read(directorySource{FS: source, followAbsoluteLinks: true})
 		})
 	}
 	if !info.Mode().IsRegular() {

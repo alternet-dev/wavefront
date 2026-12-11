@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -158,19 +159,41 @@ func TestLifecycleRecoveryIsolatesPublishedResolution(t *testing.T) {
 	}
 }
 
-func TestLifecycleAcceptsSaveAfterRecoveryPublishedFreshManifest(t *testing.T) {
+func TestLifecycleRejectsSaveBeforeRemovalPublication(t *testing.T) {
 	root, pending := stageRemovalForRecovery(t)
-	// Model a recovery that published from a separate file and stopped
-	// before cleaning up the original stage and its record.
-	fresh := bundle.TemporaryEntryPrefix + "fresh-manifest"
-	if err := root.WriteFile(fresh, pending.Resolution, 0o644); err != nil {
+	saved := []byte("# operator save during removal\n" + string(pending.Resolution))
+	if err := root.WriteFile(resolutionName, saved, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.Rename(fresh, resolutionName); err != nil {
+	for name, read := range map[string]func() error{
+		"load":    func() error { _, err := bundle.Load(root.Name()); return err },
+		"pack":    func() error { return Pack(root.Name(), filepath.Join(t.TempDir(), "bundle.tar.gz")) },
+		"recover": func() error { return Remove(root.Name(), pending.Version) },
+	} {
+		if err := read(); err == nil || !strings.Contains(err.Error(), "resolution.yaml changed") {
+			t.Errorf("%s with a conflicting manifest: %v", name, err)
+		}
+	}
+	if _, err := root.Stat(filepath.Join(pending.Stage, "layer")); err != nil {
+		t.Errorf("the layer backup should remain available: %v", err)
+	}
+	if got, err := root.ReadFile(resolutionName); err != nil || string(got) != string(saved) {
+		t.Errorf("recovery replaced the saved manifest: %q, %v", got, err)
+	}
+}
+
+func TestLifecycleAcceptsSaveAfterRecoveryPublishedFreshManifest(t *testing.T) {
+	root, pending := stageRemovalForRecovery(t)
+	// Publish the recovery and leave the original stage and record in place.
+	if err := publishRecoveredRemoval(root, pending.Stage, pending); err != nil {
 		t.Fatal(err)
 	}
 	saved := "# later operator save\n" + string(pending.Resolution)
-	if err := root.WriteFile(resolutionName, []byte(saved), 0o644); err != nil {
+	savePath := bundle.TemporaryEntryPrefix + "operator-save"
+	if err := root.WriteFile(savePath, []byte(saved), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename(savePath, resolutionName); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bundle.Load(root.Name()); err != nil {

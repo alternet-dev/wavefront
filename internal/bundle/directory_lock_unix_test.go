@@ -184,6 +184,74 @@ func TestDirectoryLoadFollowsAbsoluteManifestLinkWithinBundle(t *testing.T) {
 	}
 }
 
+func TestDirectoryLoadFollowsAbsoluteManifestLinkThroughBundleAlias(t *testing.T) {
+	dir := bundletest.Dir(t, "")
+	bundletest.WriteResolution(t, dir, "version: 1\noverrides:\n  - contract_version: 2024-11\n    route: {target: linked}\n")
+	alias := filepath.Join(t.TempDir(), "deployed")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, fileResolution)
+	const target = TemporaryEntryPrefix + "manifest"
+	if err := os.Rename(manifest, filepath.Join(dir, target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(alias, target), manifest); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contract, ok := b.Lookup("/v3/echo", "POST", "2024-11"); !ok || contract.Target() != "linked" {
+		t.Error("the linked manifest did not supply its routing override")
+	}
+}
+
+func TestDirectoryLoadChecksAbsoluteManifestLinkAgainstOpenedBundle(t *testing.T) {
+	parent := t.TempDir()
+	deploy := filepath.Join(parent, "deploy")
+	release := filepath.Join(parent, "release")
+	for _, dir := range []string{filepath.Join(deploy, "bundle"), filepath.Join(release, "subdir")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	actual := filepath.Join(release, "bundle")
+	if err := os.Rename(bundletest.Dir(t, ""), actual); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(release, "subdir"), filepath.Join(deploy, "current")); err != nil {
+		t.Fatal(err)
+	}
+	const target = TemporaryEntryPrefix + "manifest"
+	outside := filepath.Join(deploy, "bundle", target)
+	inside := filepath.Join(actual, target)
+	for _, name := range []string{outside, inside} {
+		if err := os.WriteFile(name, []byte("version: 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := filepath.Join(actual, fileResolution)
+	// A parent step after a symlink is resolved by the filesystem.
+	configured := deploy + "/current/../bundle"
+	if err := os.Symlink(outside, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(configured); err == nil {
+		t.Error("Load substituted a similarly named file from the opened bundle")
+	}
+	if err := os.Remove(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(configured); err != nil {
+		t.Errorf("Load with a link inside the opened bundle: %v", err)
+	}
+}
+
 func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
 	dir := t.TempDir()
 	root := openLockTestRoot(t, dir)

@@ -20,6 +20,8 @@ type removalRecord struct {
 	Version         string `json:"version"`
 	OriginalHash    string `json:"original_sha256"`
 	ReplacementHash string `json:"replacement_sha256"`
+	RecoveryHash    string `json:"recovery_sha256,omitempty"`
+	Published       bool   `json:"published,omitempty"`
 }
 
 // StageRemoval binds the staged replacement to the live manifest in a record
@@ -30,6 +32,10 @@ func StageRemoval(root *os.Root, stage, version string, original, replacement []
 	if replacement != nil {
 		record.ReplacementHash = resolutionHash(replacement)
 	}
+	return writeRemovalRecord(root, stage, record)
+}
+
+func writeRemovalRecord(root *os.Root, stage string, record removalRecord) error {
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return err
@@ -72,18 +78,40 @@ func removeRecord(root *os.Root, name string) error {
 // PendingRemoval describes an interrupted removal. Resolution is populated
 // while the staged manifest is needed for reads.
 type PendingRemoval struct {
-	Stage        string
-	Version      string
-	Resolution   []byte
-	Published    bool
-	originalHash string
-	abandoned    bool
+	Stage      string
+	Version    string
+	Resolution []byte
+	Published  bool
+	record     removalRecord
+	abandoned  bool
 }
 
 // MatchesOriginalResolution checks that the live manifest still matches the
 // one from which a pending removal was derived.
 func (r PendingRemoval) MatchesOriginalResolution(raw []byte) bool {
-	return resolutionHash(raw) == r.originalHash
+	return resolutionHash(raw) == r.record.OriginalHash
+}
+
+// RecordRecoveryResolution records the validated bytes recovery will install
+// if they differ from the original staged edit.
+func (r *PendingRemoval) RecordRecoveryResolution(root *os.Root) error {
+	hash := resolutionHash(r.Resolution)
+	if hash == r.record.ReplacementHash || hash == r.record.RecoveryHash {
+		return nil
+	}
+	record := r.record
+	record.RecoveryHash = hash
+	if err := writeRemovalRecord(root, r.Stage, record); err != nil {
+		return err
+	}
+	r.record = record
+	return nil
+}
+
+// RecordPublication confirms publication while the original stage remains.
+func (r PendingRemoval) RecordPublication(root *os.Root) error {
+	r.record.Published = true
+	return writeRemovalRecord(root, r.Stage, r.record)
 }
 
 // DirectoryRemovalRecovery finds a pending removal and any abandoned stages,
@@ -198,7 +226,7 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	pending := &PendingRemoval{Stage: stage, Version: version, originalHash: record.OriginalHash}
+	pending := &PendingRemoval{Stage: stage, Version: version, record: record}
 	manifest := path.Join(stage, fileResolution)
 	staged, err := fs.Lstat(source.FS, manifest)
 	stageConsumed := errors.Is(err, fs.ErrNotExist)
@@ -209,21 +237,22 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	matchesOriginal := pending.MatchesOriginalResolution(original)
-	// Recovery publishes a fresh file, so the stage can remain after
-	// publication. A later save is safe if it leaves no references to the
-	// removed layer. Callers still validate the resulting bundle.
-	if stageConsumed || (original != nil && !matchesOriginal) {
+	// A direct removal consumes the staged manifest. Recovery publishes a
+	// fresh file, then confirms publication in the record. If interrupted
+	// between those steps, the recorded hash still identifies the edit.
+	publicationConfirmed := stageConsumed || record.Published
+	liveHash := resolutionHash(original)
+	if publicationConfirmed || liveHash == record.ReplacementHash || liveHash == record.RecoveryHash {
 		remaining, err := ResolutionWithoutVersion(original, version)
 		if err == nil && remaining == nil {
 			pending.Published = true
 			return pending, nil
 		}
-		if stageConsumed {
+		if publicationConfirmed {
 			return nil, fmt.Errorf("resolution.yaml still references the removed layer in %q; restore the staged layer before retrying", stage)
 		}
 	}
-	if !matchesOriginal {
+	if liveHash != record.OriginalHash {
 		return nil, fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
 	if backup == nil || !staged.Mode().IsRegular() {
@@ -241,7 +270,12 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 		return nil, fmt.Errorf("check bundle removal in %q: %w", stage, err)
 	}
 	if expected == nil || !bytes.Equal(replacement, expected) {
-		return nil, fmt.Errorf("staged resolution.yaml in %q differs from the removal derived from the live manifest; restore the staged layer before retrying", stage)
+		// Earlier CLI revisions used only the alias's comments on a moved
+		// anchor. Verify that exact edit and recover with the preserved comments.
+		legacy, err := resolutionWithoutVersion(original, version, false)
+		if err != nil || legacy == nil || !bytes.Equal(replacement, legacy) {
+			return nil, fmt.Errorf("staged resolution.yaml in %q differs from the removal derived from the live manifest; restore the staged layer before retrying", stage)
+		}
 	}
 	pending.Resolution = expected
 	return pending, nil

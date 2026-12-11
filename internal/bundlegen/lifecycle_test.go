@@ -1060,6 +1060,66 @@ overrides:
 	}
 }
 
+func TestLifecycleRecoversLegacyRemovalWithSharedAnchors(t *testing.T) {
+	dir := t.TempDir()
+	const old, current, route = "1.0.0", "2.0.0", "/v3/echo"
+	addLifecycleLayer(t, dir, old, route)
+	addLifecycleLayer(t, dir, current, route)
+	const original = `version: 1
+overrides:
+  - contract_version: "1.0.0"
+    route: &shared {target: partner-backend} # partner backend rationale
+  - contract_version: "2.0.0"
+    tenant: partner
+    route: *shared # shared route
+`
+	// Earlier editors kept only the alias's inline comment on the moved anchor.
+	const legacy = `version: 1
+overrides:
+  - contract_version: "2.0.0"
+    tenant: partner
+    route: &shared {target: partner-backend} # shared route
+`
+	bundletest.WriteResolution(t, dir, original)
+	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"legacy-removal")
+	if err := os.Mkdir(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundletest.WriteResolution(t, stage, legacy)
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), []byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Errorf("pack interrupted removal: %v", err)
+	}
+	for _, source := range []string{dir, archive} {
+		b, err := bundle.Load(source)
+		if err != nil {
+			t.Errorf("load interrupted removal: %v", err)
+			continue
+		}
+		if c, ok := b.Lookup(route, "POST", current, bundle.Selectors{Tenant: "partner"}); !ok || c.Target() != "partner-backend" {
+			t.Error("interrupted removal lost the shared route")
+		}
+		if c, ok := b.Lookup(route, "POST", current); !ok || c.Target() != "" {
+			t.Error("the shared route escaped its tenant selector")
+		}
+	}
+	if err := bundlegen.Remove(dir, old); err != nil {
+		t.Fatalf("recover interrupted removal: %v", err)
+	}
+	got := string(readLifecycleFile(t, filepath.Join(dir, "resolution.yaml")))
+	for _, comment := range []string{"# partner backend rationale", "# shared route"} {
+		if !strings.Contains(got, comment) {
+			t.Errorf("recovered manifest lost %q", comment)
+		}
+	}
+}
+
 func TestLifecycleConcurrentRetire(t *testing.T) {
 	dir := t.TempDir()
 	versions := []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.0.0", "6.0.0"}
