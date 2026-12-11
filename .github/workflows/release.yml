@@ -221,7 +221,8 @@ jobs:
               with tarfile.open(fileobj=compressed, mode="w") as archive:
                   archive.add(stage, arcname=stage.name, filter=normalize)
           PY
-          shasum -a 256 "dist/${STAGE}.tar.gz" | tee "dist/${STAGE}.tar.gz.sha256"
+          cd dist
+          shasum -a 256 "${STAGE}.tar.gz" | tee "${STAGE}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
