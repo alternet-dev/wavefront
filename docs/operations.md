@@ -258,18 +258,21 @@ Run `./wavefront-bundle` to see the available commands.
 
 ### Verify a Linux CLI download
 
-Put the archive and its checksum in `dist/` and run the checksum verification
-from the parent directory:
+Download the archive and its checksum into the same directory and run
+verification from that directory:
 
 ```bash
-tag=v0.7.4 # Replace with the release tag.
+tag=vX.Y.Z # Replace with the release tag.
 target=x86_64-unknown-linux-gnu # Use aarch64-unknown-linux-gnu for ARM64.
 archive="wavefront-bundle-${tag}-${target}.tar.gz"
-mkdir -p dist
-gh release download "$tag" --repo alternet-dev/wavefront --dir dist \
+download_dir=$(mktemp -d)
+gh release download "$tag" --repo alternet-dev/wavefront --dir "$download_dir" \
   --pattern "$archive" --pattern "$archive.sha256"
-shasum -a 256 -c "dist/$archive.sha256"
+(cd "$download_dir" && shasum -a 256 -c "$archive.sha256")
 ```
+
+For older releases whose checksum includes `dist/`, put both files in a
+`dist/` subdirectory and verify the checksum from its parent directory.
 
 ## Failure modes
 
