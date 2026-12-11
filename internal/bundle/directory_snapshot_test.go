@@ -16,6 +16,11 @@ import (
 
 func TestDirectorySnapshotExposesLogicalEntries(t *testing.T) {
 	dir := bundletest.Dir(t, "")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	const old, kept = "2024-10", "2024-11"
 	const original = `version: 1
 overrides:
@@ -35,24 +40,19 @@ overrides:
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, removal, revised)
-	if err := bundle.StageRemoval(removal, old, []byte(original), []byte(revised)); err != nil {
+	if err := bundle.StageRemoval(root, filepath.Base(removal), old, []byte(original), []byte(revised)); err != nil {
 		t.Fatal(err)
 	}
 	replacement := filepath.Join(dir, bundle.StagingDirectoryPrefix+"replacement")
 	if err := os.Mkdir(replacement, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundle.StageReplacement(replacement, kept); err != nil {
+	if err := bundle.StageReplacement(root, filepath.Base(replacement), kept); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(dir, kept), filepath.Join(replacement, bundle.PreviousLayerDirectory)); err != nil {
 		t.Fatal(err)
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
 	if err := bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
 		entries, err := view.ReadDir(".")
 		if err != nil {

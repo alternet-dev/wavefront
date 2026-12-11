@@ -23,9 +23,7 @@ func createLockState(root *os.Root, lock string) error {
 	if err != nil {
 		return err
 	}
-	// The creator owns the lock directory and needs to write to it, even if the
-	// bundle grants that access only to its group.
-	mode := info.Mode()&(os.ModePerm|os.ModeSetgid) | 0o700
+	mode := lockStateMode(info.Mode())
 	if err := root.Mkdir(lock, mode); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			info, statErr := root.Lstat(lock)
@@ -43,6 +41,12 @@ func createLockState(root *os.Root, lock string) error {
 		return err
 	}
 	return root.Chmod(lock, mode)
+}
+
+func lockStateMode(bundleMode fs.FileMode) fs.FileMode {
+	// The creator owns the lock state and needs to write to it, even if the
+	// bundle grants write access only to its group.
+	return bundleMode&(os.ModePerm|os.ModeSetgid) | 0o700
 }
 
 // lockDirectoryWithMkdir coordinates writers on filesystems without flock.

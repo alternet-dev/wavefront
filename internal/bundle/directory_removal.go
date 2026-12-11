@@ -43,7 +43,7 @@ func writeEditRecord(root *os.Root, name string, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	defer root.Remove(tmp)
+	defer func() { _ = root.Remove(tmp) }()
 	defer file.Close()
 	if _, err := file.Write(raw); err != nil {
 		return err
@@ -218,12 +218,18 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	if err != nil {
 		return nil, err
 	}
-	if backup == nil || !staged.Mode().IsRegular() {
-		return nil, fmt.Errorf("invalid bundle removal stage %q: expected a backup directory and a regular manifest", stage)
-	}
 	original, err := source.readFile(fileResolution)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
+	}
+	// Recovery may publish a fresh copy when the original stage belongs to
+	// another editor. The validated replacement hash records that publication.
+	if record.ReplacementHash != "" && resolutionHash(original) == record.ReplacementHash {
+		pending.Published = true
+		return pending, nil
+	}
+	if backup == nil || !staged.Mode().IsRegular() {
+		return nil, fmt.Errorf("invalid bundle removal stage %q: expected a backup directory and a regular manifest", stage)
 	}
 	replacement, err := source.readFile(manifest)
 	if err != nil {

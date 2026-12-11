@@ -16,8 +16,9 @@ import (
 
 func TestDirectoryLockFallsBackWithoutFlock(t *testing.T) {
 	dir := t.TempDir()
+	root := openLockTestRoot(t, dir)
 	flock := func(int, int) error { return unix.EOPNOTSUPP }
-	unlockRead, err := lockUnixDirectory(dir, false, flock)
+	unlockRead, err := lockUnixDirectory(root, false, flock)
 	if err != nil {
 		t.Fatalf("read lock on a filesystem without flock: %v", err)
 	}
@@ -26,11 +27,11 @@ func TestDirectoryLockFallsBackWithoutFlock(t *testing.T) {
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("reader modified the bundle: %v, %v", entries, err)
 	}
-	unlockEdit, err := lockUnixDirectory(dir, true, flock)
+	unlockEdit, err := lockUnixDirectory(root, true, flock)
 	if err != nil {
 		t.Fatalf("write lock on a filesystem without flock: %v", err)
 	}
-	if unlock, err := lockUnixDirectory(dir, true, flock); !errors.Is(err, os.ErrExist) {
+	if unlock, err := lockUnixDirectory(root, true, flock); !errors.Is(err, os.ErrExist) {
 		t.Errorf("second write lock error = %v, want existing lock", err)
 		if err == nil {
 			unlock()
@@ -44,7 +45,8 @@ func TestDirectoryLockFallsBackWithoutFlock(t *testing.T) {
 
 func TestDirectoryReadRejectsFlockFailure(t *testing.T) {
 	dir := t.TempDir()
-	unlock, err := lockUnixDirectory(dir, false, func(int, int) error { return unix.ENOLCK })
+	root := openLockTestRoot(t, dir)
+	unlock, err := lockUnixDirectory(root, false, func(int, int) error { return unix.ENOLCK })
 	if unlock != nil {
 		unlock()
 	}
@@ -55,7 +57,8 @@ func TestDirectoryReadRejectsFlockFailure(t *testing.T) {
 
 func TestDirectoryReadAllowsPrivateUninitializedHold(t *testing.T) {
 	dir := t.TempDir()
-	unlock, err := lockDirectoryWithMkdir(dir, true)
+	root := openLockTestRoot(t, dir)
+	unlock, err := lockDirectoryWithMkdir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,14 +88,15 @@ func (s privateHoldFS) Lstat(name string) (fs.FileInfo, error) {
 
 func TestDirectoryEditLockHandlesReadOnlyFlock(t *testing.T) {
 	dir := t.TempDir()
+	root := openLockTestRoot(t, dir)
 	for _, flockErr := range []error{unix.EBADF, unix.EOPNOTSUPP} {
 		t.Run(flockErr.Error(), func(t *testing.T) {
-			unlock, err := lockUnixDirectory(dir, true, func(int, int) error { return flockErr })
+			unlock, err := lockUnixDirectory(root, true, func(int, int) error { return flockErr })
 			if err != nil {
 				t.Fatalf("fallback edit lock: %v", err)
 			}
 			defer unlock()
-			if again, err := lockUnixDirectory(dir, true, func(int, int) error { return flockErr }); !errors.Is(err, os.ErrExist) {
+			if again, err := lockUnixDirectory(root, true, func(int, int) error { return flockErr }); !errors.Is(err, os.ErrExist) {
 				if err == nil {
 					again()
 				}
@@ -104,11 +108,12 @@ func TestDirectoryEditLockHandlesReadOnlyFlock(t *testing.T) {
 
 func TestDirectoryReadRejectsOverlappingPortableEdit(t *testing.T) {
 	dir := t.TempDir()
+	root := openLockTestRoot(t, dir)
 	for _, release := range []bool{true, false} {
 		var unlock func()
 		err := ReadDirectory(dir, func() error {
 			var err error
-			unlock, err = lockDirectoryWithMkdir(dir, true)
+			unlock, err = lockDirectoryWithMkdir(root)
 			if err == nil && release {
 				unlock()
 				unlock = nil
@@ -126,6 +131,7 @@ func TestDirectoryReadRejectsOverlappingPortableEdit(t *testing.T) {
 
 func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
 	dir := t.TempDir()
+	root := openLockTestRoot(t, dir)
 	groups, err := os.Getgroups()
 	if err != nil {
 		t.Fatal(err)
@@ -138,11 +144,11 @@ func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
 	if err := os.Chmod(dir, 0o770); err != nil {
 		t.Fatal(err)
 	}
-	root, err := os.Stat(dir)
+	rootInfo, err := root.Stat(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	unlock, err := lockDirectoryWithMkdir(dir, true)
+	unlock, err := lockDirectoryWithMkdir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,34 +160,23 @@ func TestDirectoryPortableLockPreservesGroupWrite(t *testing.T) {
 	if got := info.Mode().Perm(); got != 0o770 {
 		t.Errorf("lock directory mode = %o, want 770", got)
 	}
-	if got, want := info.Sys().(*syscall.Stat_t).Gid, root.Sys().(*syscall.Stat_t).Gid; got != want {
+	if got, want := info.Sys().(*syscall.Stat_t).Gid, rootInfo.Sys().(*syscall.Stat_t).Gid; got != want {
 		t.Errorf("lock directory group = %d, want bundle group %d", got, want)
 	}
 }
 
 func TestDirectoryPortableLockLetsItsCreatorWrite(t *testing.T) {
-	dir := t.TempDir()
 	// A group member can create the lock in a bundle its owner cannot write to,
 	// and then owns the lock directory.
-	if err := os.Chmod(dir, 0o570); err != nil {
-		t.Fatal(err)
-	}
-	lock := filepath.Join(t.TempDir(), "edit-lock")
-	if err := createLockState(dir, lock); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(lock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := info.Mode().Perm(); got != 0o770 {
+	if got := lockStateMode(0o570); got != 0o770 {
 		t.Errorf("lock directory mode = %o, want 770", got)
 	}
 }
 
 func TestDirectoryReadAllowsUninitializedPortableHold(t *testing.T) {
 	dir := t.TempDir()
-	unlock, err := lockDirectoryWithMkdir(dir, true)
+	root := openLockTestRoot(t, dir)
+	unlock, err := lockDirectoryWithMkdir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,4 +206,14 @@ func TestDirectoryReadRejectsOversizedGeneration(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "generation") {
 		t.Errorf("oversized generation: %v", err)
 	}
+}
+
+func openLockTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
 }

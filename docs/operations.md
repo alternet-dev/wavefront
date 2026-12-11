@@ -181,13 +181,15 @@ request.
   the override so you can change it before retrying. Both commands validate
   the proposed bundle before publishing their edits. On Unix, they preserve
   the mode and group of an existing `resolution.yaml` and transfer its owner
-  to the staged file when permitted. If the system refuses the owner change
+  to the staged file when permitted. On Linux, they also preserve the file's
+  POSIX access ACL. If the system refuses the owner change
   and the manifest is writable by the editor's group, the editor owns the
   replacement and the shared group retains access. Save manual routing edits
   before running either command and wait for it to finish before saving again.
   The commands recheck the manifest before publication and ask you to retry
   if they detect a concurrent save. Replacing an existing manifest requires
-  write access to that file.
+  write access to that file. Creating a manifest also requires that the name
+  still be available at publication.
   Removal stages a new manifest only when it deletes overrides. Once the
   layer moves, directory loads and packing verify the hashes of the live
   and staged manifests against the removal record while the staged
@@ -197,12 +199,14 @@ request.
   version.
   If publication fails, the command attempts to restore the layer. If the
   rollback rename also fails, the error gives the staging location of the
-  backup. A new removal checks eligibility against the layers and manifest
-  that readers see. If it passes, the command finishes the interrupted
-  removal before applying the new one. A refusal leaves the earlier
-  recovery state intact. If the live manifest's contents still match,
-  recovery uses its current permissions and group when publishing the
-  staged manifest.
+  backup. A new retirement or removal validates against the layers and
+  manifest that readers see before finishing an interrupted removal. A
+  refusal leaves the earlier recovery state intact. If the live manifest's
+  contents still match, recovery uses its current permissions and group.
+  An editor with write access to the bundle root and manifest can publish
+  recovery even when the interrupted editor owns the staging directory.
+  The interrupted editor can clean up any reserved backup that the
+  recovering editor lacked permission to delete.
   If recovery reports a manifest mismatch,
   move the backup layer from the named staging directory back to its live
   path before retrying. The retry clears the abandoned record and its

@@ -81,7 +81,7 @@ overrides:
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, stage, revised)
-	if err := bundle.StageRemoval(stage, "2024-10", []byte(original), []byte(revised)); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), "2024-10", []byte(original), []byte(revised)); err != nil {
 		t.Fatal(err)
 	}
 	root, err := os.OpenRoot(dir)

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/alternet-dev/wavefront/internal/bundle"
 )
 
 type manifestOwner struct {
@@ -25,14 +27,15 @@ func TestLifecyclePreservesSharedResolutionEditing(t *testing.T) {
 	for _, mode := range []fs.FileMode{0o660, 0o640} {
 		t.Run(mode.String(), func(t *testing.T) {
 			dir := t.TempDir()
-			path := filepath.Join(dir, resolutionName)
-			if err := os.WriteFile(path, []byte("version: 1\n"), mode); err != nil {
+			root := openLifecycleTestRoot(t, dir)
+			path := resolutionName
+			if err := root.WriteFile(path, []byte("version: 1\n"), mode); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Chmod(path, mode); err != nil {
+			if err := root.Chmod(path, mode); err != nil {
 				t.Fatal(err)
 			}
-			original, err := snapshotResolution(path)
+			original, err := snapshotResolution(root, path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -42,7 +45,7 @@ func TestLifecyclePreservesSharedResolutionEditing(t *testing.T) {
 			owner.stat.Uid = 0
 			owner.stat.Gid = uint32(os.Getegid())
 			original.info = owner
-			staged, err := original.stage(filepath.Join(dir, "staged.yaml"), original.data)
+			staged, err := original.stage(root, "staged.yaml", original.data)
 			if mode == 0o640 {
 				if !errors.Is(err, fs.ErrPermission) {
 					t.Fatalf("stage error = %v, want permission error for a group read-only manifest", err)
@@ -65,46 +68,93 @@ func TestLifecycleRecoversReplacementFromReadOnlyStage(t *testing.T) {
 		t.Skip("requires an unprivileged editor")
 	}
 	dir := t.TempDir()
+	root := openLifecycleTestRoot(t, dir)
 	const version = "1.0.0"
-	live := filepath.Join(dir, version)
-	stage, err := makeStagingDirectory(dir)
+	live := version
+	stage, err := makeStagingDirectory(root, ".")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := os.Chmod(stage, 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := root.Chmod(stage, 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			t.Error(err)
 		}
 	})
 	staged := filepath.Join(stage, "layer")
 	for _, layer := range []string{live, staged} {
-		if err := os.Mkdir(layer, 0o755); err != nil {
+		if err := root.Mkdir(layer, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	previous, err := os.Stat(live)
+	previous, err := root.Stat(live)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exchange := func(string, string) error { return errors.New("directory exchange unavailable") }
-	if _, err := replaceLayer(staged, live, exchange); err != nil {
+	exchange := func(*os.Root, string, string) error { return errors.New("directory exchange unavailable") }
+	if _, err := replaceLayer(root, staged, live, exchange); err != nil {
 		t.Fatal(err)
 	}
 	// Recreate the interrupted state before the staged layer was installed.
-	if err := os.Rename(live, staged); err != nil {
+	if err := root.Rename(live, staged); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(stage, 0o555); err != nil {
+	if err := root.Chmod(stage, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverReplacement(dir); err != nil {
+	if err := recoverReplacement(root); err != nil {
 		t.Fatalf("recover replacement with bundle-root write access: %v", err)
 	}
-	restored, err := os.Stat(live)
+	restored, err := root.Stat(live)
 	if err != nil || !os.SameFile(previous, restored) {
 		t.Fatalf("previous layer was not restored: %v", err)
 	}
-	if err := recoverReplacement(dir); err != nil {
+	if err := recoverReplacement(root); err != nil {
 		t.Errorf("staging cleanup still blocks later edits: %v", err)
+	}
+}
+
+func TestLifecycleRecoversRemovalFromReadOnlyStage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged editor")
+	}
+	dir, stagePath := heldBundle(t)
+	root := openLifecycleTestRoot(t, dir)
+	stage := filepath.Base(stagePath)
+	const old = "1.0.0"
+	revised, err := bundle.ResolutionWithoutVersion([]byte(heldResolution), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(stage, "layer")
+	if err := root.RemoveAll(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(filepath.Join(stage, resolutionName), revised, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.StageRemoval(root, stage, old, []byte(heldResolution), revised); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename(old, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Chmod(stage, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Chmod(stage, 0o755) })
+	pending, _, err := bundle.DirectoryRemovalRecovery(root)
+	if err != nil || pending == nil {
+		t.Fatalf("read interrupted removal: %v", err)
+	}
+	if err := publishRecoveredRemoval(root, stage, pending); err != nil {
+		t.Fatalf("publish from a read-only stage: %v", err)
+	}
+	pending, _, err = bundle.DirectoryRemovalRecovery(root)
+	if err != nil || pending == nil || !pending.Published {
+		t.Fatalf("recovery did not recognize the published manifest: %v, %v", pending, err)
+	}
+	got, err := root.ReadFile(resolutionName)
+	if err != nil || string(got) != string(revised) {
+		t.Fatalf("read published manifest: %v", err)
 	}
 }

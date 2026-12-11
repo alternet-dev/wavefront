@@ -130,9 +130,9 @@ func readDirectoryEdit(source directorySource, readResolution bool) (directoryEd
 
 type directoryEdit struct {
 	directorySource
-	resolution       []byte
-	omitLayer        string
-	replacement      *PendingReplacement
+	resolution  []byte
+	omitLayer   string
+	replacement *PendingReplacement
 }
 
 func (s directoryEdit) readFile(name string) ([]byte, error) {

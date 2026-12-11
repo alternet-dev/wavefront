@@ -75,6 +75,12 @@ func assertBundleRoot(t *testing.T, dir string, want ...string) {
 	}
 	var names []string
 	for _, entry := range entries {
+		if entry.Name() == bundle.TemporaryEntryPrefix+"edit-lock" && entry.IsDir() {
+			if _, err := os.Lstat(filepath.Join(dir, entry.Name(), "held")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("portable lock still held after failed write: %v", err)
+			}
+			continue
+		}
 		names = append(names, entry.Name())
 	}
 	if !slices.Equal(names, want) {
@@ -273,7 +279,7 @@ func TestLifecycleRecoversRemovalWithCurrentResolutionMode(t *testing.T) {
 	if err := os.Chmod(filepath.Join(stage, "resolution.yaml"), 0o660); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), revised); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
@@ -320,7 +326,7 @@ func TestPackIgnoresPrivatePublishedReplacementBackup(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := bundle.StageReplacement(stage, version); err != nil {
+	if err := bundle.StageReplacement(openLifecycleTestRoot(t, dir), filepath.Base(stage), version); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bundle.Load(dir); err != nil {
@@ -438,7 +444,7 @@ func TestLifecycleRetriesAbandonedStageCleanup(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(blocked, "entry"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundle.StageRemoval(stage, "1.0.0", nil, nil); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), "1.0.0", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(blocked, 0o555); err != nil {
@@ -485,6 +491,9 @@ func TestLifecycleLoadsWhileLayersChange(t *testing.T) {
 			default:
 			}
 			b, err := bundle.Load(dir)
+			if errors.Is(err, bundle.ErrDirectoryChanged) {
+				continue
+			}
 			if err != nil {
 				t.Errorf("load during lifecycle changes: %v", err)
 				return

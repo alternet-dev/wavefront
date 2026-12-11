@@ -33,11 +33,11 @@ func TestLifecyclePreservesResolutionAccessACL(t *testing.T) {
 		perm uint16
 		id   uint32
 	}{
-		{1, 6, ^uint32(0)}, // Owner read and write.
+		{1, 6, ^uint32(0)},               // Owner read and write.
 		{2, 6, uint32(os.Geteuid() + 1)}, // Named editor read and write.
-		{4, 4, ^uint32(0)}, // Owning group read only.
-		{16, 6, ^uint32(0)}, // Mask allows the named editor to write.
-		{32, 0, ^uint32(0)}, // Others have no access.
+		{4, 4, ^uint32(0)},               // Owning group read only.
+		{16, 6, ^uint32(0)},              // Mask allows the named editor to write.
+		{32, 0, ^uint32(0)},              // Others have no access.
 	} {
 		acl.Write(binary.LittleEndian.AppendUint16(nil, entry.tag))
 		acl.Write(binary.LittleEndian.AppendUint16(nil, entry.perm))
@@ -50,12 +50,12 @@ func TestLifecyclePreservesResolutionAccessACL(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	original, err := snapshotResolution(dir + "/" + resolutionName)
+	original, err := snapshotResolution(root, resolutionName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const staged = "staged.yaml"
-	if _, err := original.stage(dir + "/" + staged, []byte("version: 1 # staged\n")); err != nil {
+	if _, err := original.stage(root, staged, []byte("version: 1 # staged\n")); err != nil {
 		t.Fatal(err)
 	}
 	replacement, err := root.Open(staged)

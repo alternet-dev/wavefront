@@ -154,7 +154,7 @@ overrides:
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, stage, revised)
-	if err := bundle.StageRemoval(stage, old, []byte(original), []byte(revised)); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), []byte(revised)); err != nil {
 		t.Fatal(err)
 	}
 	b, err := bundle.Load(dir)
@@ -240,7 +240,7 @@ overrides:
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, stage, string(revised))
-	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), revised); err != nil {
 		t.Fatal(err)
 	}
 	live, backup := filepath.Join(dir, old), filepath.Join(stage, "layer")
@@ -308,7 +308,7 @@ overrides:
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, stage, revised)
-	if err := bundle.StageRemoval(stage, old, []byte(original), []byte(revised)); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), []byte(revised)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
@@ -360,7 +360,7 @@ func TestLifecycleRefusedRetirementKeepsPendingRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, stage, string(revised))
-	if err := bundle.StageRemoval(stage, removed, []byte(original), revised); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), removed, []byte(original), revised); err != nil {
 		t.Fatal(err)
 	}
 	backup := filepath.Join(stage, "layer")
@@ -395,7 +395,7 @@ func TestLifecycleRefusedRemovalKeepsPendingRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundletest.WriteResolution(t, stage, string(revised))
-	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), revised); err != nil {
 		t.Fatal(err)
 	}
 	backup := filepath.Join(stage, "layer")
@@ -418,7 +418,7 @@ func TestLifecycleClearsRemovalRecordWithoutStage(t *testing.T) {
 	addLifecycleLayer(t, dir, "1.0.0", "/v3/echo")
 	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
 	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"deleted")
-	if err := bundle.StageRemoval(stage, "0.9.0", nil, nil); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), "0.9.0", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bundle.Load(dir); err != nil {
@@ -446,7 +446,7 @@ func TestLifecycleFinishesPublishedRemoval(t *testing.T) {
 	if err := os.Mkdir(stage, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundle.StageRemoval(stage, old, []byte(original), revised); err != nil {
+	if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), revised); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
@@ -477,7 +477,7 @@ func TestLifecycleLoadsInterruptedReplacement(t *testing.T) {
 	if err := os.Mkdir(stage, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundle.StageReplacement(stage, version); err != nil {
+	if err := bundle.StageReplacement(openLifecycleTestRoot(t, dir), filepath.Base(stage), version); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(dir, version), bundle.ReplacementBackupPath(stage)); err != nil {
@@ -567,7 +567,7 @@ func TestLifecycleRejectsRecordedRemovalChangingSurvivingOverrides(t *testing.T)
 				t.Fatal(err)
 			}
 			bundletest.WriteResolution(t, stage, tc.replacement)
-			if err := bundle.StageRemoval(stage, old, []byte(original), []byte(tc.replacement)); err != nil {
+			if err := bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), old, []byte(original), []byte(tc.replacement)); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
@@ -914,7 +914,7 @@ func TestLifecycleIgnoresInterruptedReservedReplacement(t *testing.T) {
 	if err := os.WriteFile(stage+".replace", []byte(version), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if pending, err := bundle.PendingDirectoryReplacement(dir); err != nil || pending != nil {
+	if pending, err := bundle.PendingDirectoryReplacement(openLifecycleTestRoot(t, dir)); err != nil || pending != nil {
 		t.Errorf("reserved replacement returned %+v, %v", pending, err)
 	}
 	addLifecycleLayer(t, dir, "2.0.0", "/v3/echo")
@@ -928,7 +928,7 @@ func TestLifecycleSkipsReservedReplacementBeforeInspectingBackup(t *testing.T) {
 	if err := os.Mkdir(stage, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := bundle.StageReplacement(stage, lifecycleTempPrefix+"old"); err != nil {
+	if err := bundle.StageReplacement(openLifecycleTestRoot(t, dir), filepath.Base(stage), lifecycleTempPrefix+"old"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(stage, bundle.PreviousLayerDirectory), []byte("leftover"), 0o644); err != nil {
@@ -1098,4 +1098,14 @@ func TestLifecycleConcurrentRetire(t *testing.T) {
 			t.Errorf("retirement of %s targets %s, want %s", version, got, versions[i+1])
 		}
 	}
+}
+
+func openLifecycleTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
 }

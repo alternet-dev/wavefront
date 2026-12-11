@@ -58,7 +58,7 @@ func TestLifecycleReadsAfterEditorDies(t *testing.T) {
 	}
 	moveAside := func(dir, stage string) error {
 		return errors.Join(
-			bundle.StageReplacement(stage, "1.0.0"),
+			bundle.StageReplacement(openLifecycleTestRoot(t, dir), filepath.Base(stage), "1.0.0"),
 			os.Rename(filepath.Join(dir, "1.0.0"), filepath.Join(stage, bundle.PreviousLayerDirectory)),
 		)
 	}
@@ -77,7 +77,7 @@ func TestLifecycleReadsAfterEditorDies(t *testing.T) {
 			return errors.Join(
 				os.RemoveAll(filepath.Join(stage, "layer")),
 				os.WriteFile(filepath.Join(stage, resolutionName), revised, 0o644),
-				bundle.StageRemoval(stage, "1.0.0", []byte(heldResolution), revised),
+				bundle.StageRemoval(openLifecycleTestRoot(t, dir), filepath.Base(stage), "1.0.0", []byte(heldResolution), revised),
 				os.Rename(filepath.Join(dir, "1.0.0"), filepath.Join(stage, "layer")),
 			)
 		}, "", string(revised)},
@@ -117,10 +117,11 @@ func TestLifecycleReadsAfterEditorDies(t *testing.T) {
 }
 
 func TestLifecycleReadDuringHeldEdit(t *testing.T) {
-	noExchange := func(string, string) error { return errors.New("directory exchange unavailable") }
+	noExchange := func(*os.Root, string, string) error { return errors.New("directory exchange unavailable") }
 	edit := func(removedLayer string, change func([]byte) ([]byte, error)) func(string, string) error {
 		return func(dir, _ string) error {
-			resolution, err := readResolution(dir)
+			root := openLifecycleTestRoot(t, dir)
+			resolution, err := readResolution(root)
 			if err != nil {
 				return err
 			}
@@ -128,7 +129,7 @@ func TestLifecycleReadDuringHeldEdit(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return resolution.apply(dir, removedLayer, raw)
+			return resolution.apply(root, removedLayer, raw)
 		}
 	}
 	// Publishing from an empty stage fails and restores the moved layer, so
@@ -150,16 +151,19 @@ func TestLifecycleReadDuringHeldEdit(t *testing.T) {
 			return errors.Join(os.Rename(live, spare), os.Rename(staged, live), os.Rename(spare, staged))
 		}, true},
 		{"replaced layer", func(dir, stage string) error {
-			_, err := replaceLayer(filepath.Join(stage, "layer"), filepath.Join(dir, "1.0.0"), noExchange)
+			root := openLifecycleTestRoot(t, dir)
+			stage = filepath.Base(stage)
+			_, err := replaceLayer(root, filepath.Join(stage, "layer"), "1.0.0", noExchange)
 			return err
 		}, true},
 		{"restored replacement", func(dir, _ string) error {
-			stage, err := makeStagingDirectory(dir)
+			root := openLifecycleTestRoot(t, dir)
+			stage, err := makeStagingDirectory(root, ".")
 			if err != nil {
 				return err
 			}
-			_, err = replaceLayer(filepath.Join(stage, "layer"), filepath.Join(dir, "1.0.0"), noExchange)
-			return errors.Join(wantMissing(err), finishReplacement(stage, bundle.ReplacementBackupPath(stage)))
+			_, err = replaceLayer(root, filepath.Join(stage, "layer"), "1.0.0", noExchange)
+			return errors.Join(wantMissing(err), finishReplacement(root, stage, bundle.ReplacementBackupPath(stage)))
 		}, true},
 		{"retirement", edit("", func(raw []byte) ([]byte, error) {
 			return []byte(strings.Replace(string(raw), "legacy", "newest", 1)), nil
@@ -168,16 +172,17 @@ func TestLifecycleReadDuringHeldEdit(t *testing.T) {
 			return bundle.ResolutionWithoutVersion(raw, "1.0.0")
 		}), true},
 		{"restored removal", func(dir, _ string) error {
-			original, err := readResolution(dir)
+			root := openLifecycleTestRoot(t, dir)
+			original, err := readResolution(root)
 			if err != nil {
 				return err
 			}
-			stage, err := makeStagingDirectory(dir)
+			stage, err := makeStagingDirectory(root, ".")
 			if err != nil {
 				return err
 			}
-			_, err = publishDirectoryEdit(dir, stage, "1.0.0", original, original)
-			return errors.Join(wantMissing(err), cleanStage(stage))
+			_, err = publishDirectoryEdit(root, stage, "1.0.0", original, original)
+			return errors.Join(wantMissing(err), cleanStage(root, stage))
 		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -15,6 +15,11 @@ func sameOwner(a, b fs.FileInfo) bool {
 	return first.Uid == second.Uid && first.Gid == second.Gid
 }
 
+func stageOwnedByAnotherEditor(root *os.Root, stage string) bool {
+	info, err := root.Lstat(stage)
+	return err == nil && info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid())
+}
+
 func preserveOwner(file *os.File, original fs.FileInfo) error {
 	staged, err := file.Stat()
 	if err != nil {

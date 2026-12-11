@@ -33,9 +33,9 @@ func TestDirectoryWindowsReadFallsBackWhenLockingIsUnsupported(t *testing.T) {
 	}
 	if err := run(func() error {
 		// Leave a portable hold behind when the editor exits.
-		_, err := lockWindowsDirectory(dir, true, lock)
+		_, err := lockWindowsDirectoryForWrite(root, lock)
 		return err
-	}); !errors.Is(err, errDirectoryChanged) {
+	}); !errors.Is(err, ErrDirectoryChanged) {
 		t.Errorf("overlapping edit: %v, want a retry", err)
 	}
 	if err := run(func() error { return nil }); err != nil {

@@ -166,6 +166,7 @@ func prepareDirectoryEdit(root *os.Root, resolution resolutionFile, logical, raw
 type resolutionFile struct {
 	data []byte
 	info fs.FileInfo
+	acl  []byte
 }
 
 func snapshotResolution(root *os.Root, path string) (resolutionFile, error) {
@@ -182,7 +183,11 @@ func snapshotResolution(root *os.Root, path string) (resolutionFile, error) {
 		return resolutionFile{}, err
 	}
 	data, err := io.ReadAll(file)
-	return resolutionFile{data, info}, err
+	if err != nil {
+		return resolutionFile{}, err
+	}
+	acl, err := readResolutionACL(file)
+	return resolutionFile{data: data, info: info, acl: acl}, err
 }
 
 func (r resolutionFile) checkCurrent(root *os.Root, path string) error {
@@ -195,7 +200,7 @@ func (r resolutionFile) checkCurrent(root *os.Root, path string) error {
 	}
 	if r.info != nil && current.info != nil && os.SameFile(r.info, current.info) &&
 		r.info.Mode() == current.info.Mode() && r.info.ModTime().Equal(current.info.ModTime()) &&
-		sameOwner(r.info, current.info) && bytes.Equal(r.data, current.data) {
+		sameOwner(r.info, current.info) && bytes.Equal(r.acl, current.acl) && bytes.Equal(r.data, current.data) {
 		return nil
 	}
 	return errResolutionChanged
@@ -298,6 +303,9 @@ func (r resolutionFile) stage(root *os.Root, path string, raw []byte) (resolutio
 		if err := file.Chmod(r.info.Mode()); err != nil {
 			return resolutionFile{}, fmt.Errorf("preserve resolution.yaml permissions: %w", err)
 		}
+		if err := preserveResolutionACL(file, r.acl); err != nil {
+			return resolutionFile{}, fmt.Errorf("preserve resolution.yaml access ACL: %w", err)
+		}
 	}
 	info, err := file.Stat()
 	if err != nil {
@@ -306,7 +314,7 @@ func (r resolutionFile) stage(root *os.Root, path string, raw []byte) (resolutio
 	if err := file.Close(); err != nil {
 		return resolutionFile{}, fmt.Errorf("close staged resolution.yaml: %w", err)
 	}
-	return resolutionFile{raw, info}, nil
+	return resolutionFile{data: raw, info: info, acl: r.acl}, nil
 }
 
 // publishDirectoryEdit keeps staging on disk if restoring the moved layer fails.
@@ -412,7 +420,13 @@ func recoverRemoval(root *os.Root, pending *bundle.PendingRemoval, abandoned []s
 			return err
 		}
 	}
-	return finishRemoval(root, stage)
+	err := finishRemoval(root, stage)
+	if errors.Is(err, fs.ErrPermission) && stageOwnedByAnotherEditor(root, stage) {
+		// The published bundle is complete. Its previous editor can clean up
+		// the reserved backup if this editor cannot delete its contents.
+		return bundle.ClearRemovalRecord(root, stage)
+	}
+	return err
 }
 
 func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.PendingRemoval) (err error) {
@@ -434,27 +448,28 @@ func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.Pendin
 	if replacement.info == nil || !bytes.Equal(replacement.data, pending.Resolution) {
 		return fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
-	if original.info.Mode() != replacement.info.Mode() || !sameOwner(original.info, replacement.info) {
-		// Refresh the staged file atomically so recovery can still find it
-		// if this editor is interrupted before publishing it.
-		tmp, stageErr := makeStagingDirectory(root, stage)
-		if stageErr != nil {
-			return fmt.Errorf("restage recovered resolution.yaml: %w", stageErr)
-		}
-		defer func() { err = errors.Join(err, cleanStage(root, tmp)) }()
-		updated := filepath.Join(tmp, resolutionName)
-		if _, err := original.stage(root, updated, replacement.data); err != nil {
-			return err
-		}
-		if err := root.Rename(updated, staged); err != nil {
-			return fmt.Errorf("refresh staged resolution.yaml: %w", err)
-		}
+	// A shared editor can replace the live manifest using the bundle root.
+	// Keep the interrupted editor's backup and staging intact until publication.
+	tmp, err := makeStagingDirectory(root, ".")
+	if err != nil {
+		return fmt.Errorf("restage recovered resolution.yaml: %w", err)
+	}
+	defer func() { err = errors.Join(err, cleanStage(root, tmp)) }()
+	updated := filepath.Join(tmp, resolutionName)
+	if _, err := original.stage(root, updated, replacement.data); err != nil {
+		return err
 	}
 	if err := original.checkCurrent(root, resolutionName); err != nil {
 		return err
 	}
 	if err := original.checkWritable(root); err != nil {
 		return err
+	}
+	if err := root.Rename(updated, staged); err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return original.publish(root, updated)
+		}
+		return fmt.Errorf("refresh staged resolution.yaml: %w", err)
 	}
 	return original.publish(root, staged)
 }

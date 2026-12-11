@@ -10,11 +10,16 @@ import (
 
 func TestDirectoryReplacementSkipsProbingReservedBackup(t *testing.T) {
 	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	stage := StagingDirectoryPrefix + "reserved"
 	if err := os.Mkdir(filepath.Join(dir, stage), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageReplacement(filepath.Join(dir, stage), TemporaryEntryPrefix+"layer"); err != nil {
+	if err := StageReplacement(root, stage, TemporaryEntryPrefix+"layer"); err != nil {
 		t.Fatal(err)
 	}
 	backup := path.Join(stage, PreviousLayerDirectory)
