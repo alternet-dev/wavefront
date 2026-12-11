@@ -23,7 +23,7 @@ func TestDirectoryReplacementSkipsProbingReservedBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	backup := path.Join(stage, PreviousLayerDirectory)
-	source := directorySource{replacementProbeFS{ReadLinkFS: os.DirFS(dir).(fs.ReadLinkFS), backup: backup, t: t}}
+	source := directorySource{FS: replacementProbeFS{ReadLinkFS: os.DirFS(dir).(fs.ReadLinkFS), backup: backup, t: t}}
 	if pending, err := pendingDirectoryReplacement(source); err != nil || pending != nil {
 		t.Errorf("reserved replacement = %+v, %v, want no replacement", pending, err)
 	}

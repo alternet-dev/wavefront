@@ -105,7 +105,7 @@ overrides:
 		if index < 0 {
 			t.Fatal("manifest is missing from the snapshot listing")
 		}
-		file, err := view.OpenFile(manifest, entries[index])
+		file, err := view.OpenListedFile(manifest, entries[index])
 		if err != nil {
 			return err
 		}

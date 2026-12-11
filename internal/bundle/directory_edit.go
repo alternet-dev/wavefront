@@ -19,9 +19,13 @@ func LockDirectoryForEdit(root *os.Root) (func(), error) {
 	return unlock, nil
 }
 
-// ReadDirectory supplies a filesystem rooted in the locked directory and
-// checks for overlapping writers when advisory locking is unavailable.
-func ReadDirectory(dir string, read func(fs.FS) error) error {
+// ReadDirectory runs read under a shared lock and checks for overlapping
+// writers when advisory locking is unavailable.
+func ReadDirectory(dir string, read func() error) error {
+	return readLockedDirectory(dir, func(fs.FS) error { return read() })
+}
+
+func readLockedDirectory(dir string, read func(fs.FS) error) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return &ReadError{File: dir, Err: err}
@@ -39,7 +43,7 @@ func ReadDirectory(dir string, read func(fs.FS) error) error {
 // invalidate the snapshot after read returns. Publish results only after
 // ReadDirectorySnapshot succeeds.
 func ReadDirectorySnapshot(root *os.Root, read func(DirectorySnapshot) error) error {
-	source := directorySource{snapshotSource{root: root}}
+	source := directorySource{FS: snapshotSource{root: root}}
 	return readDirectory(root.Name(), root.FS(), func() (func(), error) {
 		return lockDirectoryForRead(root)
 	}, func() error {
@@ -96,7 +100,7 @@ func readDirectory(dir string, source fs.FS, lock func() (func(), error), read f
 // omitting a layer before those changes are published. A nil resolution or
 // empty layer name leaves that part of the directory view unchanged.
 func ValidateDirectoryEdit(root *os.Root, resolution []byte, omitLayer string) error {
-	source, err := readDirectoryEdit(directorySource{root.FS()}, true)
+	source, err := readDirectoryEdit(directorySource{FS: root.FS()}, true)
 	if err != nil {
 		return err
 	}

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/alternet-dev/wavefront/internal/bundletest"
 	"golang.org/x/sys/unix"
 )
 
@@ -111,7 +112,7 @@ func TestDirectoryReadRejectsOverlappingPortableEdit(t *testing.T) {
 	root := openLockTestRoot(t, dir)
 	for _, release := range []bool{true, false} {
 		var unlock func()
-		err := ReadDirectory(dir, func(fs.FS) error {
+		err := ReadDirectory(dir, func() error {
 			var err error
 			unlock, err = lockDirectoryWithMkdir(root)
 			if err == nil && release {
@@ -160,6 +161,26 @@ func TestDirectoryReadUsesLockedBundleAfterPathSwap(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDirectoryLoadFollowsAbsoluteManifestLinkWithinBundle(t *testing.T) {
+	dir := bundletest.Dir(t, "")
+	bundletest.WriteResolution(t, dir, "version: 1\noverrides:\n  - contract_version: 2024-11\n    route: {target: linked}\n")
+	manifest := filepath.Join(dir, fileResolution)
+	target := filepath.Join(dir, TemporaryEntryPrefix+"manifest")
+	if err := os.Rename(manifest, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, manifest); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contract, ok := b.Lookup("/v3/echo", "POST", "2024-11"); !ok || contract.Target() != "linked" {
+		t.Error("the linked manifest did not supply its routing override")
 	}
 }
 
@@ -218,7 +239,7 @@ func TestDirectoryReadAllowsUninitializedPortableHold(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, directoryEditLock, "held"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := ReadDirectory(dir, func(fs.FS) error { return nil }); err != nil {
+	if err := ReadDirectory(dir, func() error { return nil }); err != nil {
 		t.Errorf("read with a hold that never began editing: %v", err)
 	}
 }
@@ -233,7 +254,7 @@ func TestDirectoryReadRejectsOversizedGeneration(t *testing.T) {
 	if err := os.WriteFile(generation, make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := ReadDirectory(dir, func(fs.FS) error {
+	err := ReadDirectory(dir, func() error {
 		t.Error("started a read with an invalid generation")
 		return nil
 	})

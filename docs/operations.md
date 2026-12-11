@@ -173,8 +173,10 @@ request.
   reserved files that the recovering editor lacked permission to delete.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
   transform override in `resolution.yaml` targeting the next newer version.
-  It preserves existing overrides and comments. Fill the request and response
-  stanzas to map the retired contract onto the current internal surface.
+  The version must have no existing override, including any rule scoped
+  to a tenant, profile, or cohort. The command preserves other versions'
+  overrides and comments. Fill the request and response stanzas to map
+  the retired contract onto the current internal surface.
 - **Remove the oldest version.** `wavefront-bundle remove` removes its
   layer and its overrides from `resolution.yaml`. If a remaining override
   targets that version through `transform.target`, the command identifies
@@ -190,33 +192,37 @@ request.
   if they detect a concurrent save. Replacing an existing manifest requires
   write access to that file. Creating a manifest also requires that the name
   still be available at publication. On Windows, the CLI installs a new
-  manifest with a rename that also works on exFAT.
+  manifest using an exclusive rename that needs no hard links. The rename
+  still needs runtime verification on exFAT.
   Removal stages a new manifest only when it deletes overrides. Once the
-  layer moves, directory loads and packing verify the hashes of the live
-  and staged manifests against the removal record while the staged
-  manifest exists. They also check that the staged manifest matches the
-  edit derived from the live manifest. Packing asks you to retry if the
-  live manifest disappears while it captures this view. After publication,
-  recovery accepts later saves that leave a valid bundle with no references
-  to the removed version.
+  layer moves, directory loads and packing use the staged manifest when
+  the live manifest still matches the original hash in the removal record.
+  They check the staged manifest's hash and compare its contents with the
+  edit derived from the live manifest. If packing reports a missing
+  manifest during a concurrent edit, let the edit finish and retry.
+  After publication, recovery accepts later saves that leave a valid
+  bundle with no references to the removed version, even if the original
+  stage and its record remain.
   If publication fails, the command attempts to restore the layer. If the
   rollback rename also fails, the error gives the staging location of the
   backup. A new retirement or removal validates against the layers and
   manifest that readers see before finishing an interrupted removal. A
-  refusal leaves the earlier recovery state intact. If the live manifest's
-  contents still match, recovery uses its current permissions and group.
-  Recovery reuses the staged file when its ownership, mode, and ACL match
-  the live manifest and the editor can rename it. An editor with write
-  access to the bundle root and manifest can publish recovery even when
-  the interrupted editor owns the staging directory.
-  The interrupted editor can clean up any reserved backup that the
-  recovering editor lacked permission to delete.
+  refusal leaves the earlier recovery state intact. To publish the pending
+  removal, the editor needs to read the staged manifest and have write
+  access to the bundle root and live manifest. A private staged manifest
+  can require the interrupted editor to run the recovery.
+  Recovery publishes a fresh copy of the validated edit using the live
+  manifest's current access metadata. It copies Unix mode and group,
+  preserves ownership when permitted, and copies the POSIX access ACL on
+  Linux. If the recovering editor lacks permission to clean up a stage
+  owned by another editor, recovery can clear the record and succeed.
+  The stage's owner can then clean up the reserved backup.
   If recovery reports a manifest mismatch,
   move the backup layer from the named staging directory back to its live
   path before retrying. The retry clears the abandoned record and its
   staging directory before starting a new removal with the current
-  manifest. When cleanup fails after publication, the error identifies
-  the backup.
+  manifest. Other backup cleanup failures after publication identify the
+  affected path in the error.
 - **Recover an interrupted edit using the portable directory lock.**
   The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock` on
   platforms without advisory locks and when the filesystem reports that

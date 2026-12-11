@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -45,9 +46,34 @@ type bundleSource interface {
 	readDir(name string) ([]fs.DirEntry, error)
 }
 
-type directorySource struct{ fs.FS }
+type directorySource struct {
+	fs.FS
+	bundlePath string
+}
 
-func (s directorySource) readFile(name string) ([]byte, error) { return fs.ReadFile(s.FS, name) }
+func (s directorySource) readFile(name string) ([]byte, error) {
+	data, err := fs.ReadFile(s.FS, name)
+	if err == nil || s.bundlePath == "" {
+		return data, err
+	}
+	// os.Root rejects absolute links. Translate links into the bundle
+	// before reopening the target through the same pinned root.
+	target, linkErr := fs.ReadLink(s.FS, name)
+	if linkErr != nil || !filepath.IsAbs(target) || filepath.Clean(target) != target {
+		return nil, err
+	}
+	absolute, pathErr := filepath.Abs(s.bundlePath)
+	if pathErr != nil {
+		return nil, err
+	}
+	relative, pathErr := filepath.Rel(absolute, target)
+	relative = filepath.ToSlash(relative)
+	if pathErr != nil || relative == "." || !fs.ValidPath(relative) {
+		return nil, err
+	}
+	return fs.ReadFile(s.FS, relative)
+}
+
 func (s directorySource) readDir(name string) ([]fs.DirEntry, error) {
 	return fs.ReadDir(s.FS, name)
 }
@@ -149,7 +175,9 @@ func readSource(bundlePath string, read func(bundleSource) error) error {
 	}
 	if info.IsDir() {
 		f.Close()
-		return ReadDirectory(bundlePath, func(source fs.FS) error { return read(directorySource{source}) })
+		return readLockedDirectory(bundlePath, func(source fs.FS) error {
+			return read(directorySource{FS: source, bundlePath: bundlePath})
+		})
 	}
 	if !info.Mode().IsRegular() {
 		f.Close()

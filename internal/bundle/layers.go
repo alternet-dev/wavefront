@@ -20,7 +20,7 @@ func IsTemporaryEntry(name string) bool {
 // DirectoryLayers lists the logical layers, including any backed-up layer
 // that readers still see. The caller must hold the directory edit lock.
 func DirectoryLayers(root *os.Root) ([]string, error) {
-	view, err := readDirectoryEdit(directorySource{root.FS()}, true)
+	view, err := readDirectoryEdit(directorySource{FS: root.FS()}, true)
 	if err != nil {
 		return nil, err
 	}

@@ -440,46 +440,21 @@ func publishRecoveredRemoval(root *os.Root, stage string, pending *bundle.Pendin
 	if original.info == nil || !pending.MatchesOriginalResolution(original.data) {
 		return fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
-	if err := original.checkWritable(root); err != nil {
-		return err
-	}
-	staged := filepath.Join(stage, resolutionName)
-	replacement, err := snapshotResolution(root, staged)
-	if err != nil {
-		return err
-	}
-	if replacement.info == nil || !bytes.Equal(replacement.data, pending.Resolution) {
-		return fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
-	}
-	if original.sameAccess(replacement) {
-		if err := original.checkCurrentWritable(root); err != nil {
-			return err
-		}
-		if err := original.publish(root, staged); !errors.Is(err, fs.ErrPermission) {
-			return err
-		}
-	}
-	// A shared editor can replace the live manifest using the bundle root.
-	// Keep the interrupted editor's backup and staging intact until publication.
+	// Publish validated bytes from a new file. A handle the interrupted
+	// editor opened on its staged file must never write to the live manifest.
 	tmp, err := makeStagingDirectory(root, ".")
 	if err != nil {
 		return fmt.Errorf("restage recovered resolution.yaml: %w", err)
 	}
 	defer func() { err = errors.Join(err, cleanStage(root, tmp)) }()
 	updated := filepath.Join(tmp, resolutionName)
-	if _, err := original.stage(root, updated, replacement.data); err != nil {
+	if _, err := original.stage(root, updated, pending.Resolution); err != nil {
 		return err
 	}
 	if err := original.checkCurrentWritable(root); err != nil {
 		return err
 	}
-	if err := root.Rename(updated, staged); err != nil {
-		if errors.Is(err, fs.ErrPermission) {
-			return original.publish(root, updated)
-		}
-		return fmt.Errorf("refresh staged resolution.yaml: %w", err)
-	}
-	return original.publish(root, staged)
+	return original.publish(root, updated)
 }
 
 func (r resolutionFile) checkCurrentWritable(root *os.Root) error {

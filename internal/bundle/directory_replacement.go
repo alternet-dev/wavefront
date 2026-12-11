@@ -39,7 +39,7 @@ type PendingReplacement struct {
 }
 
 func PendingDirectoryReplacement(root *os.Root) (*PendingReplacement, error) {
-	return pendingDirectoryReplacement(directorySource{root.FS()})
+	return pendingDirectoryReplacement(directorySource{FS: root.FS()})
 }
 
 func pendingDirectoryReplacement(source directorySource) (*PendingReplacement, error) {

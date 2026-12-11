@@ -15,9 +15,10 @@ import (
 // DirectorySnapshot presents the logical paths and contents of a validated
 // bundle, including any changes readers see during recovery.
 type DirectorySnapshot struct {
-	view  directoryEdit
-	files map[string]snapshotEntry
-	bytes int64
+	view        directoryEdit
+	files       map[string]snapshotEntry
+	bytes       int64
+	rootEntries []fs.DirEntry
 }
 
 type snapshotEntry struct {
@@ -69,20 +70,36 @@ func (s *DirectorySnapshot) readFile(name string) ([]byte, error) {
 	return data, nil
 }
 
-func (s DirectorySnapshot) readDir(name string) ([]fs.DirEntry, error) { return s.view.readDir(name) }
+func (s *DirectorySnapshot) readDir(name string) ([]fs.DirEntry, error) {
+	entries, err := s.listDir(name)
+	if err == nil && name == "." {
+		s.rootEntries = entries
+	}
+	return entries, err
+}
 
 func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 	if err := s.checkPath(name); err != nil {
 		return nil, err
 	}
-	entries, err := s.view.readDir(name)
+	entries, err := s.listDir(name)
 	if err == nil && name == "." {
 		hasManifest := slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
 			return entry.Name() == fileResolution
 		})
-		if hasManifest != (s.files[fileResolution].info != nil) {
+		if hasManifest != (s.files[fileResolution].info != nil) ||
+			!slices.EqualFunc(s.rootEntries, entries, func(a, b fs.DirEntry) bool {
+				return a.Name() == b.Name() && a.Type() == b.Type()
+			}) {
 			return nil, ErrDirectoryChanged
 		}
+	}
+	return entries, err
+}
+
+func (s DirectorySnapshot) listDir(name string) ([]fs.DirEntry, error) {
+	entries, err := s.view.readDir(name)
+	if err == nil && name == "." {
 		entries = slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
 			return IsTemporaryEntry(entry.Name())
 		})
@@ -90,13 +107,22 @@ func (s DirectorySnapshot) ReadDir(name string) ([]fs.DirEntry, error) {
 	return entries, err
 }
 
-// OpenFile opens a listed file only if it still matches the directory entry.
-func (s DirectorySnapshot) OpenFile(name string, entry fs.DirEntry) (fs.File, error) {
-	if err := s.checkPath(name); err != nil {
-		return nil, err
-	}
+// OpenFile opens a file from the logical bundle.
+func (s DirectorySnapshot) OpenFile(name string) (fs.File, error) {
+	return s.openFile(name, nil)
+}
+
+// OpenListedFile opens a file only if it still matches the directory listing.
+func (s DirectorySnapshot) OpenListedFile(name string, entry fs.DirEntry) (fs.File, error) {
 	expected, err := entry.Info()
 	if err != nil {
+		return nil, err
+	}
+	return s.openFile(name, expected)
+}
+
+func (s DirectorySnapshot) openFile(name string, expected fs.FileInfo) (fs.File, error) {
+	if err := s.checkPath(name); err != nil {
 		return nil, err
 	}
 	file, err := s.view.Open(s.view.physicalPath(name))
@@ -112,7 +138,7 @@ func (s DirectorySnapshot) OpenFile(name string, entry fs.DirEntry) (fs.File, er
 		file.Close()
 		return nil, fmt.Errorf("bundle entry %s is not a regular file", name)
 	}
-	if !os.SameFile(expected, info) {
+	if expected != nil && !os.SameFile(expected, info) {
 		file.Close()
 		return nil, fmt.Errorf("bundle entry %s changed while packing", name)
 	}

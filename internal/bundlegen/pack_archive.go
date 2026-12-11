@@ -82,7 +82,7 @@ func writeDir(tw *tar.Writer, view bundle.DirectorySnapshot, dir string, state *
 }
 
 func writePackedFile(tw *tar.Writer, view bundle.DirectorySnapshot, name string, entry fs.DirEntry, state *packState) (err error) {
-	file, err := view.OpenFile(name, entry)
+	file, err := view.OpenListedFile(name, entry)
 	if err != nil {
 		return fmt.Errorf("open bundle entry %s: %w", name, err)
 	}

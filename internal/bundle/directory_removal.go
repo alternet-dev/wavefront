@@ -90,7 +90,7 @@ func (r PendingRemoval) MatchesOriginalResolution(raw []byte) bool {
 // including deleted stages whose records remain. The caller must hold the
 // directory edit lock through recovery.
 func DirectoryRemovalRecovery(root *os.Root) (*PendingRemoval, []string, error) {
-	source := directorySource{root.FS()}
+	source := directorySource{FS: root.FS()}
 	pending, abandoned, err := scanDirectoryRemovals(source, true)
 	if err != nil {
 		return nil, nil, err
@@ -201,32 +201,30 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	pending := &PendingRemoval{Stage: stage, Version: version, originalHash: record.OriginalHash}
 	manifest := path.Join(stage, fileResolution)
 	staged, err := fs.Lstat(source.FS, manifest)
-	if errors.Is(err, fs.ErrNotExist) {
-		// Publication consumes the staged manifest. A later operator
-		// save is safe if it still has no references to the removed layer.
-		original, err := source.readFile(fileResolution)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		remaining, err := ResolutionWithoutVersion(original, version)
-		if err != nil || remaining != nil {
-			return nil, fmt.Errorf("resolution.yaml still references the removed layer in %q; restore the staged layer before retrying", stage)
-		}
-		pending.Published = true
-		return pending, nil
-	}
-	if err != nil {
+	stageConsumed := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !stageConsumed {
 		return nil, err
 	}
 	original, err := source.readFile(fileResolution)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	// Recovery may publish a fresh copy when the original stage belongs to
-	// another editor. The validated replacement hash records that publication.
-	if record.ReplacementHash != "" && resolutionHash(original) == record.ReplacementHash {
-		pending.Published = true
-		return pending, nil
+	matchesOriginal := pending.MatchesOriginalResolution(original)
+	// Recovery publishes a fresh file, so the stage can remain after
+	// publication. A later save is safe if it leaves no references to the
+	// removed layer. Callers still validate the resulting bundle.
+	if stageConsumed || (original != nil && !matchesOriginal) {
+		remaining, err := ResolutionWithoutVersion(original, version)
+		if err == nil && remaining == nil {
+			pending.Published = true
+			return pending, nil
+		}
+		if stageConsumed {
+			return nil, fmt.Errorf("resolution.yaml still references the removed layer in %q; restore the staged layer before retrying", stage)
+		}
+	}
+	if !matchesOriginal {
+		return nil, fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
 	if backup == nil || !staged.Mode().IsRegular() {
 		return nil, fmt.Errorf("invalid bundle removal stage %q: expected a backup directory and a regular manifest", stage)
@@ -234,9 +232,6 @@ func readPendingRemoval(source directorySource, stage string, editing bool) (*Pe
 	replacement, err := source.readFile(manifest)
 	if err != nil {
 		return nil, err
-	}
-	if !pending.MatchesOriginalResolution(original) {
-		return nil, fmt.Errorf("resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)
 	}
 	if resolutionHash(replacement) != record.ReplacementHash {
 		return nil, fmt.Errorf("staged resolution.yaml changed during bundle removal in %q; restore the staged layer before retrying", stage)

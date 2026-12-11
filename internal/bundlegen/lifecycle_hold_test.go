@@ -2,7 +2,6 @@ package bundlegen
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,7 +190,7 @@ func TestLifecycleReadDuringHeldEdit(t *testing.T) {
 			for _, readErr := range []error{nil, os.ErrNotExist} {
 				dir, stage := heldBundle(t)
 				started := false
-				err := bundle.ReadDirectory(dir, func(fs.FS) error {
+				err := bundle.ReadDirectory(dir, func() error {
 					started = true
 					if err := tc.edit(dir, stage); err != nil {
 						t.Fatal(err)

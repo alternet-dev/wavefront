@@ -3,6 +3,7 @@ package bundlegen
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -173,6 +174,65 @@ func TestPackRejectsReplacedListedManifest(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "resolution.yaml changed while packing") {
 		t.Fatalf("packing returned %v, want a changed manifest error", err)
+	}
+}
+
+func TestPackRejectsDisappearedValidatedLayer(t *testing.T) {
+	descriptors := bundletest.FDSBytes(t)
+	dir := bundletest.MultiDir(t,
+		bundletest.Layer{Name: "2024-11", Descriptors: descriptors, OpenAPI: bundletest.ValidOpenAPI,
+			Versions: bundletest.ValidVersions},
+		bundletest.Layer{Name: "2024-12", Descriptors: descriptors, OpenAPI: bundletest.ValidOpenAPI,
+			Versions: strings.ReplaceAll(bundletest.ValidVersions, "2024-11", "2024-12")},
+	)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	err = bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
+		if err := root.Rename("2024-12", bundle.TemporaryEntryPrefix+"moved-layer"); err != nil {
+			t.Fatal(err)
+		}
+		return writeDir(tar.NewWriter(io.Discard), view, ".", &packState{})
+	})
+	if !errors.Is(err, bundle.ErrDirectoryChanged) {
+		t.Fatalf("packing returned %v, want a directory change error", err)
+	}
+}
+
+func TestPackRejectsReplacedListedLayerFile(t *testing.T) {
+	dir := bundletest.Dir(t, "")
+	const name = "2024-11/zz-notes.txt"
+	extra := filepath.Join(dir, filepath.FromSlash(name))
+	replacement := filepath.Join(dir, bundle.TemporaryEntryPrefix+"notes")
+	for path, contents := range map[string]string{extra: "first", replacement: "second"} {
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	err = bundle.ReadDirectorySnapshot(root, func(view bundle.DirectorySnapshot) error {
+		// The ancillary file follows the validated files within the same
+		// layer listing. It has no separately cached validation identity.
+		var replaced bool
+		tw := tar.NewWriter(archiveWriterFunc(func(data []byte) (int, error) {
+			if !replaced {
+				if err := os.Rename(replacement, extra); err != nil {
+					return 0, err
+				}
+				replaced = true
+			}
+			return io.Discard.Write(data)
+		}))
+		return writeDir(tw, view, ".", &packState{})
+	})
+	if err == nil || !strings.Contains(err.Error(), name+" changed while packing") {
+		t.Fatalf("packing returned %v, want a changed layer file error", err)
 	}
 }
 

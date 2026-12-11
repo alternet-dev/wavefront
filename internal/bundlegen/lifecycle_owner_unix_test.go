@@ -139,21 +139,51 @@ func TestLifecycleRecoversRemovalFromReadOnlyStage(t *testing.T) {
 	}
 }
 
-func TestLifecycleReusesMatchingStagedResolution(t *testing.T) {
+func TestLifecycleRecoveryIsolatesPublishedResolution(t *testing.T) {
 	root, pending := stageRemovalForRecovery(t)
-	previous, err := root.Stat(filepath.Join(pending.Stage, resolutionName))
+	staged, err := root.OpenFile(filepath.Join(pending.Stage, resolutionName), os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer staged.Close()
 	if err := Remove(root.Name(), pending.Version); err != nil {
 		t.Fatal(err)
 	}
-	current, err := root.Stat(resolutionName)
-	if err != nil {
+	if _, err := staged.WriteAt([]byte("version: 2\n"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(previous, current) {
-		t.Error("recovery rewrote a staged manifest with matching permissions")
+	got, err := root.ReadFile(resolutionName)
+	if err != nil || string(got) != string(pending.Resolution) {
+		t.Errorf("write through the old stage changed the live manifest: %q, %v", got, err)
+	}
+}
+
+func TestLifecycleAcceptsSaveAfterRecoveryPublishedFreshManifest(t *testing.T) {
+	root, pending := stageRemovalForRecovery(t)
+	// Model a recovery that published from a separate file and stopped
+	// before cleaning up the original stage and its record.
+	fresh := bundle.TemporaryEntryPrefix + "fresh-manifest"
+	if err := root.WriteFile(fresh, pending.Resolution, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename(fresh, resolutionName); err != nil {
+		t.Fatal(err)
+	}
+	saved := "# later operator save\n" + string(pending.Resolution)
+	if err := root.WriteFile(resolutionName, []byte(saved), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.Load(root.Name()); err != nil {
+		t.Errorf("Load after a valid save: %v", err)
+	}
+	if err := Pack(root.Name(), filepath.Join(t.TempDir(), "bundle.tar.gz")); err != nil {
+		t.Errorf("Pack after a valid save: %v", err)
+	}
+	if err := recoverInterruptedEdits(root); err != nil {
+		t.Errorf("Recover after a valid save: %v", err)
+	}
+	if got, err := root.ReadFile(resolutionName); err != nil || string(got) != saved {
+		t.Errorf("recovery replaced the later save: %q, %v", got, err)
 	}
 }
 

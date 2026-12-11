@@ -74,7 +74,7 @@ overrides:
 			if index < 0 {
 				t.Fatalf("%s is missing from the snapshot listing", name)
 			}
-			file, err := view.OpenFile(name, files[index])
+			file, err := view.OpenFile(name)
 			if err != nil {
 				return err
 			}

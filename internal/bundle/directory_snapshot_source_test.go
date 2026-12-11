@@ -38,7 +38,7 @@ overrides:
 	if err := StageRemoval(root, stage, old, []byte(original), revised); err != nil {
 		t.Fatal(err)
 	}
-	view, err := readDirectoryEdit(directorySource{snapshotSource{root: root}}, true)
+	view, err := readDirectoryEdit(directorySource{FS: snapshotSource{root: root}}, true)
 	if err != nil || view.resolution == nil {
 		t.Fatalf("select staged manifest: %v", err)
 	}

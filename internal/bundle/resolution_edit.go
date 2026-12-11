@@ -84,9 +84,12 @@ func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bo
 		}
 		original = node.Alias
 		definition := *original
-		definition.HeadComment = node.HeadComment
-		definition.LineComment = node.LineComment
-		definition.FootComment = node.FootComment
+		definition.HeadComment = joinYAMLComments(definition.HeadComment, node.HeadComment)
+		if node.LineComment != "" {
+			definition.HeadComment = joinYAMLComments(definition.HeadComment, definition.LineComment)
+			definition.LineComment = node.LineComment
+		}
+		definition.FootComment = joinYAMLComments(definition.FootComment, node.FootComment)
 		node, clone = &definition, true
 	} else if clone {
 		cloned := *node
@@ -102,6 +105,16 @@ func restoreYAMLAnchors(node *yaml.Node, anchors map[string]*yaml.Node, clone bo
 		node.Content[i] = restoreYAMLAnchors(child, anchors, clone)
 	}
 	return node
+}
+
+func joinYAMLComments(first, second string) string {
+	if first == "" {
+		return second
+	}
+	if second == "" {
+		return first
+	}
+	return first + "\n" + second
 }
 
 type overrideReference struct {

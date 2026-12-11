@@ -1029,7 +1029,7 @@ func TestLifecycleRemovePreservesSharedAnchors(t *testing.T) {
 	bundletest.WriteResolution(t, dir, `version: 1
 overrides:
   - contract_version: "1.0.0"
-    route: &shared {target: partner-backend}
+    route: &shared {target: partner-backend} # partner backend rationale
   - contract_version: "2.0.0"
     tenant: partner
     route: *shared # shared route
@@ -1053,7 +1053,7 @@ overrides:
 		t.Error("the shared route escaped its tenant selector")
 	}
 	raw := readLifecycleFile(t, filepath.Join(dir, "resolution.yaml"))
-	for _, want := range []string{"&shared", "*shared", "# shared route"} {
+	for _, want := range []string{"&shared", "*shared", "# shared route", "# partner backend rationale"} {
 		if !bytes.Contains(raw, []byte(want)) {
 			t.Errorf("resolution lost %q", want)
 		}
