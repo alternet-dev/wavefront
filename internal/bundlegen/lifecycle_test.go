@@ -1060,8 +1060,9 @@ overrides:
 	}
 }
 
-func TestLifecycleRecoversLegacyRemovalWithSharedAnchors(t *testing.T) {
-	dir := t.TempDir()
+func stageLegacyAnchorRemoval(t *testing.T) (dir, stage string) {
+	t.Helper()
+	dir = t.TempDir()
 	const old, current, route = "1.0.0", "2.0.0", "/v3/echo"
 	addLifecycleLayer(t, dir, old, route)
 	addLifecycleLayer(t, dir, current, route)
@@ -1081,7 +1082,7 @@ overrides:
     route: &shared {target: partner-backend} # shared route
 `
 	bundletest.WriteResolution(t, dir, original)
-	stage := filepath.Join(dir, bundle.StagingDirectoryPrefix+"legacy-removal")
+	stage = filepath.Join(dir, bundle.StagingDirectoryPrefix+"legacy-removal")
 	if err := os.Mkdir(stage, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1092,6 +1093,12 @@ overrides:
 	if err := os.Rename(filepath.Join(dir, old), filepath.Join(stage, "layer")); err != nil {
 		t.Fatal(err)
 	}
+	return dir, stage
+}
+
+func TestLifecycleRecoversLegacyRemovalWithSharedAnchors(t *testing.T) {
+	const old, current, route = "1.0.0", "2.0.0", "/v3/echo"
+	dir, _ := stageLegacyAnchorRemoval(t)
 	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
 	if err := bundlegen.Pack(dir, archive); err != nil {
 		t.Errorf("pack interrupted removal: %v", err)
@@ -1117,6 +1124,49 @@ overrides:
 		if !strings.Contains(got, comment) {
 			t.Errorf("recovered manifest lost %q", comment)
 		}
+	}
+}
+
+func TestLifecycleRestartsAfterRecoveryManifestRename(t *testing.T) {
+	dir, stage := stageLegacyAnchorRemoval(t)
+	root := openLifecycleTestRoot(t, dir)
+	pending, _, err := bundle.DirectoryRemovalRecovery(root)
+	if err != nil || pending == nil || pending.Published {
+		t.Fatalf("expected a removal awaiting publication, got %+v, %v", pending, err)
+	}
+	corrected := pending.Resolution
+	if bytes.Equal(corrected, readLifecycleFile(t, filepath.Join(stage, "resolution.yaml"))) {
+		t.Fatal("recovery must publish a different revision from the staged manifest")
+	}
+	if err := pending.RecordRecoveryResolution(root); err != nil {
+		t.Fatal(err)
+	}
+	// Stop after the corrected manifest's rename, before RecordPublication.
+	tmp := filepath.Join(dir, bundle.TemporaryEntryPrefix+"recovered.yaml")
+	if err := os.WriteFile(tmp, corrected, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "resolution.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	archive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	if err := bundlegen.Pack(dir, archive); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{dir, archive} {
+		if _, err := bundle.Load(source); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := bundle.ReadFile(source, "resolution.yaml"); err != nil || !bytes.Equal(got, corrected) {
+			t.Fatalf("read recovered manifest: got %q, %v, want %q", got, err, corrected)
+		}
+	}
+	if err := bundlegen.Remove(dir, "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stage after restart: %v, want cleanup", err)
 	}
 }
 

@@ -9,6 +9,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestManifestLinkWindowsVolumeNames(t *testing.T) {
+	const share = `\\server\share`
+	for _, tc := range []struct {
+		root, target string
+		ok           bool
+	}{
+		{`C:\`, `c:\bundle\manifest`, true},
+		{`C:\`, share + `\manifest`, false},
+		{share, `\\server\other\manifest`, false},
+		{share, share + `\bundle\manifest`, true},
+	} {
+		if _, ok := relativeLinkPath(tc.root, tc.target); ok != tc.ok {
+			t.Errorf("relativeLinkPath(%q, %q) accepted = %t, want %t", tc.root, tc.target, ok, tc.ok)
+		}
+	}
+}
+
 func TestDirectoryWindowsReadFallsBackWhenLockingIsUnsupported(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, directoryEditLock)

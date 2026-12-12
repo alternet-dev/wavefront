@@ -208,6 +208,64 @@ func TestDirectoryLoadFollowsAbsoluteManifestLinkThroughBundleAlias(t *testing.T
 	}
 }
 
+func TestDirectoryReadMissingAbsoluteLinkWithinBundle(t *testing.T) {
+	dir := t.TempDir()
+	for _, target := range []string{"missing.yaml", "missing/routes.yaml"} {
+		t.Run(target, func(t *testing.T) {
+			const name = "routes.yaml"
+			link := filepath.Join(dir, name)
+			if err := os.Symlink(filepath.Join(dir, target), link); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(link)
+			if _, err := ReadFile(dir, name); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("ReadFile with a missing target = %v, want fs.ErrNotExist", err)
+			}
+		})
+	}
+}
+
+func TestDirectoryReadRejectsDifferentMountView(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	const name = "routes.yaml"
+	for path, contents := range map[string]string{dir: "opened view", other: "other view"} {
+		if err := os.WriteFile(filepath.Join(path, name), []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(other, name), filepath.Join(dir, fileResolution)); err != nil {
+		t.Fatal(err)
+	}
+	// Bind mounts can have the same root file identity and different children.
+	// Model that identity without requiring privileged mounts in the test.
+	alias, err := os.Stat(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := readSource(dir, func(src bundleSource) error {
+		s := src.(directorySource)
+		s.FS = mountViewFS{s.FS.(fs.ReadLinkFS), alias}
+		if data, err := s.readFile(fileResolution); err == nil {
+			t.Errorf("read a manifest from a different mount view: %q", data)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type mountViewFS struct {
+	fs.ReadLinkFS
+	alias fs.FileInfo
+}
+
+func (s mountViewFS) Stat(name string) (fs.FileInfo, error) {
+	if name == "." {
+		return s.alias, nil
+	}
+	return fs.Stat(s.ReadLinkFS, name)
+}
+
 func TestDirectoryLoadChecksAbsoluteManifestLinkAgainstOpenedBundle(t *testing.T) {
 	parent := t.TempDir()
 	deploy := filepath.Join(parent, "deploy")
