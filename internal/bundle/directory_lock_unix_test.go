@@ -225,6 +225,36 @@ func TestDirectoryReadMissingAbsoluteLinkWithinBundle(t *testing.T) {
 	}
 }
 
+func TestDirectoryReadAbsoluteLinkAfterBundleAliasChanges(t *testing.T) {
+	dir := t.TempDir()
+	const name = "routes.yaml"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, name), filepath.Join(dir, fileResolution)); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), alias+".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := readSource(alias, func(source bundleSource) error {
+		if err := os.Rename(alias+".next", alias); err != nil {
+			return err
+		}
+		data, err := source.readFile(fileResolution)
+		if err == nil && string(data) != "original" {
+			t.Errorf("read manifest after bundle switch: got %q", data)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDirectoryReadRejectsDifferentMountView(t *testing.T) {
 	dir, other := t.TempDir(), t.TempDir()
 	const name = "routes.yaml"
