@@ -164,6 +164,44 @@ func TestDirectoryReadUsesLockedBundleAfterPathSwap(t *testing.T) {
 	}
 }
 
+func TestDirectoryReadRelativeToWorkingDirectory(t *testing.T) {
+	parent := t.TempDir()
+	release := filepath.Join(parent, "release")
+	next := filepath.Join(parent, "next")
+	for dir, contents := range map[string]string{release: "original", next: "next"} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, fileResolution), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(parent, "current")
+	if err := os.Symlink(release, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(alias)
+	switchRelease := func(dir string, read func(fs.FS) error) error {
+		if err := os.Rename(release, filepath.Join(parent, "previous")); err != nil {
+			return err
+		}
+		if err := os.Rename(next, release); err != nil {
+			return err
+		}
+		return readLockedDirectory(dir, read)
+	}
+	err := readDirectorySource(".", switchRelease, func(s bundleSource) error {
+		got, err := s.readFile(fileResolution)
+		if err == nil && string(got) != "original" {
+			t.Errorf("manifest = %q, want original working directory", got)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDirectoryLoadFollowsAbsoluteManifestLinkWithinBundle(t *testing.T) {
 	dir := bundletest.Dir(t, "")
 	bundletest.WriteResolution(t, dir, "version: 1\noverrides:\n  - contract_version: 2024-11\n    route: {target: linked}\n")

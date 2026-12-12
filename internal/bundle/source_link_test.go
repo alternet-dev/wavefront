@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -96,6 +97,9 @@ func TestDirectoryReadManifestWithDifferentCase(t *testing.T) {
 	if err != nil && !same {
 		t.Fatal(err)
 	}
+	if same && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("alternate-case manifest paths are supported on Darwin and Windows")
+	}
 	route := filepath.Join(alternate, "routes.yaml")
 	if err := os.WriteFile(route, []byte("linked"), 0o600); err != nil {
 		t.Fatal(err)
@@ -109,6 +113,26 @@ func TestDirectoryReadManifestWithDifferentCase(t *testing.T) {
 	}
 	if !same && (err == nil || errors.Is(err, fs.ErrNotExist)) {
 		t.Fatalf("link to distinct bundle = %q, %v, want a boundary error", got, err)
+	}
+}
+
+func TestManifestLinkRootSeparator(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "routes.yaml"
+	target := filepath.Join(dir, name)
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	links := manifestLinkRoot{dir: dir + string(filepath.Separator), volume: filepath.VolumeName(dir)}
+	if got, err := links.relativeManifestLink(pinned, target); err != nil || got != name {
+		t.Errorf("manifest relative to root with separator = %q, %v, want %q", got, err, name)
 	}
 }
 
