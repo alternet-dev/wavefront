@@ -7,32 +7,44 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 type manifestLinkRoot struct {
-	dir              string // canonical path passed to OpenRoot
+	dir              string // absolute spelling of the resolved bundle path
 	volume           string // Windows drive or share containing dir
 	configuredVolume string // Windows drive or share containing the deployment alias
 }
 
-func manifestRootFor(dir string) manifestLinkRoot {
+func manifestRootFor(dir string) (string, manifestLinkRoot) {
 	if runtime.GOOS == "windows" {
 		absolute, err := filepath.Abs(dir)
 		if err != nil {
-			return manifestLinkRoot{}
+			return dir, manifestLinkRoot{}
 		}
 		dir = absolute
-	} else if !filepath.IsAbs(dir) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return manifestLinkRoot{}
-		}
-		// A parent step can follow a symlink. Join and Abs would clean
-		// it before the filesystem has selected the parent.
-		dir = wd + string(filepath.Separator) + dir
 	}
-	canonical, _ := filepath.EvalSymlinks(dir)
-	return manifestLinkRoot{dir: canonical, volume: filepath.VolumeName(canonical), configuredVolume: filepath.VolumeName(dir)}
+	// Resolve deployment aliases once. On Unix a relative result stays
+	// relative to the process's working directory when the lock opens it.
+	openDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return dir, manifestLinkRoot{}
+	}
+	absolute := openDir
+	if !filepath.IsAbs(openDir) {
+		// Only absolute manifest links need this spelling. Get the physical
+		// working directory so a deployment alias in PWD cannot redirect it.
+		wd, err := syscall.Getwd()
+		if err != nil {
+			return openDir, manifestLinkRoot{}
+		}
+		absolute = filepath.Join(wd, openDir)
+	}
+	return openDir, manifestLinkRoot{
+		dir:              absolute,
+		volume:           filepath.VolumeName(absolute),
+		configuredVolume: filepath.VolumeName(dir),
+	}
 }
 
 func relativeLinkPath(dir, target string) (string, bool) {
@@ -84,11 +96,8 @@ func (r manifestLinkRoot) relativeManifestLink(pinned fs.FileInfo, target string
 		return "", err
 	}
 	// Preserve the target's spelling for both the identity check and Rel.
-	// Filesystems on Darwin and Windows can be either case-sensitive or
-	// case-insensitive. A spelling match alone cannot distinguish them.
-	const foldCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 	for ancestor := filepath.Dir(resolved); ; ancestor = filepath.Dir(ancestor) {
-		if ancestor == r.dir || (foldCase && strings.EqualFold(ancestor, r.dir)) {
+		if sameManifestDir(r.dir, ancestor) {
 			info, statErr := stat(ancestor)
 			rel, ok := relativeLinkPath(ancestor, resolved)
 			if statErr == nil && os.SameFile(pinned, info) && ok && rel != "." {
@@ -101,6 +110,14 @@ func (r manifestLinkRoot) relativeManifestLink(pinned fs.FileInfo, target string
 		}
 	}
 	return "", fs.ErrInvalid
+}
+
+func sameManifestDir(dir, ancestor string) bool {
+	// UNC share roots can occur with or without their trailing separator.
+	dir = strings.TrimSuffix(dir, string(filepath.Separator))
+	ancestor = strings.TrimSuffix(ancestor, string(filepath.Separator))
+	const foldCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	return dir == ancestor || (foldCase && strings.EqualFold(dir, ancestor))
 }
 
 // resolveVolumeLink checks each Windows link hop against the bundle's

@@ -191,13 +191,8 @@ func readSource(bundlePath string, read func(bundleSource) error) error {
 }
 
 func readDirectorySource(dir string, withLock func(string, func(fs.FS) error) error, read func(bundleSource) error) error {
-	// Open the same path we use to interpret absolute links. The deployment
-	// alias can change while we wait for the directory's read lock.
-	links := manifestRootFor(dir)
-	if links.dir != "" {
-		dir = links.dir
-	}
-	return withLock(dir, func(source fs.FS) error {
+	openDir, links := manifestRootFor(dir)
+	return withLock(openDir, func(source fs.FS) error {
 		return read(directorySource{FS: source, links: links})
 	})
 }
