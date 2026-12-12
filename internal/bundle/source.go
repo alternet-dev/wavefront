@@ -48,12 +48,12 @@ type bundleSource interface {
 
 type directorySource struct {
 	fs.FS
-	linkDir string // canonical directory of the opened bundle, when available
+	links manifestLinkRoot
 }
 
 func (s directorySource) readFile(name string) ([]byte, error) {
 	data, err := fs.ReadFile(s.FS, name)
-	if err == nil || s.linkDir == "" {
+	if err == nil || s.links.dir == "" {
 		return data, err
 	}
 	target, linkErr := fs.ReadLink(s.FS, name)
@@ -66,7 +66,7 @@ func (s directorySource) readFile(name string) ([]byte, error) {
 	if statErr != nil {
 		return nil, err
 	}
-	relative, linkErr := relativeManifestLink(s.linkDir, pinned, target)
+	relative, linkErr := s.links.relativeManifestLink(pinned, target)
 	if relative == "" {
 		return nil, err
 	}
@@ -177,12 +177,7 @@ func readSource(bundlePath string, read func(bundleSource) error) error {
 	}
 	if info.IsDir() {
 		f.Close()
-		return readLockedDirectory(bundlePath, func(source fs.FS) error {
-			// Capture the spelling before reading any entries. The configured
-			// deployment alias may move while the open root still serves reads.
-			dir, _ := canonicalBundleDir(bundlePath)
-			return read(directorySource{FS: source, linkDir: dir})
-		})
+		return readDirectorySource(bundlePath, readLockedDirectory, read)
 	}
 	if !info.Mode().IsRegular() {
 		f.Close()
@@ -193,6 +188,18 @@ func readSource(bundlePath string, read func(bundleSource) error) error {
 		return err
 	}
 	return read(source)
+}
+
+func readDirectorySource(dir string, withLock func(string, func(fs.FS) error) error, read func(bundleSource) error) error {
+	// Open the same path we use to interpret absolute links. The deployment
+	// alias can change while we wait for the directory's read lock.
+	links := manifestRootFor(dir)
+	if links.dir != "" {
+		dir = links.dir
+	}
+	return withLock(dir, func(source fs.FS) error {
+		return read(directorySource{FS: source, links: links})
+	})
 }
 
 func readArchive(f *os.File, filename string) (bundleSource, error) {

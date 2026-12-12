@@ -9,23 +9,30 @@ import (
 	"strings"
 )
 
-func canonicalBundleDir(dir string) (string, error) {
+type manifestLinkRoot struct {
+	dir              string // canonical path passed to OpenRoot
+	volume           string // Windows drive or share containing dir
+	configuredVolume string // Windows drive or share containing the deployment alias
+}
+
+func manifestRootFor(dir string) manifestLinkRoot {
 	if runtime.GOOS == "windows" {
 		absolute, err := filepath.Abs(dir)
 		if err != nil {
-			return "", err
+			return manifestLinkRoot{}
 		}
 		dir = absolute
 	} else if !filepath.IsAbs(dir) {
 		wd, err := os.Getwd()
 		if err != nil {
-			return "", err
+			return manifestLinkRoot{}
 		}
 		// A parent step can follow a symlink. Join and Abs would clean
 		// it before the filesystem has selected the parent.
 		dir = wd + string(filepath.Separator) + dir
 	}
-	return filepath.EvalSymlinks(dir)
+	canonical, _ := filepath.EvalSymlinks(dir)
+	return manifestLinkRoot{dir: canonical, volume: filepath.VolumeName(canonical), configuredVolume: filepath.VolumeName(dir)}
 }
 
 func relativeLinkPath(dir, target string) (string, bool) {
@@ -36,19 +43,27 @@ func relativeLinkPath(dir, target string) (string, bool) {
 // relativeManifestLink returns a path only after matching the resolved
 // ancestor to the opened bundle. A missing file under that ancestor retains
 // its original lookup error.
-func relativeManifestLink(dir string, pinned fs.FileInfo, target string) (string, error) {
+func (r manifestLinkRoot) relativeManifestLink(pinned fs.FileInfo, target string) (string, error) {
 	var resolved string
 	var err error
 	stat := os.Stat
-	if volume := filepath.VolumeName(dir); volume != "" {
-		// Open only the configured volume. A lookup through this handle
-		// cannot follow an absolute reparse point onto another share.
-		root, openErr := os.OpenRoot(volume + string(filepath.Separator))
+	if r.volume != "" {
+		// Both volume names come from the bundle configuration. Never open
+		// a drive or share supplied by a manifest link.
+		root, openErr := os.OpenRoot(r.volume + string(filepath.Separator))
 		if openErr != nil {
 			return "", openErr
 		}
 		defer root.Close()
-		resolved, err = resolveVolumeLink(root, target)
+		volumes := []*os.Root{root}
+		if r.configuredVolume != "" && !strings.EqualFold(r.configuredVolume, r.volume) {
+			aliasVolume, err := os.OpenRoot(r.configuredVolume + string(filepath.Separator))
+			if err == nil {
+				defer aliasVolume.Close()
+				volumes = append(volumes, aliasVolume)
+			}
+		}
+		resolved, err = resolveVolumeLink(target, volumes...)
 		stat = func(name string) (fs.FileInfo, error) {
 			rel, ok := relativeLinkPath(root.Name(), name)
 			if !ok {
@@ -68,30 +83,40 @@ func relativeManifestLink(dir string, pinned fs.FileInfo, target string) (string
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	rel, ok := relativeLinkPath(dir, resolved)
-	if !ok || rel == "." {
-		return "", fs.ErrInvalid
+	// Preserve the target's spelling for both the identity check and Rel.
+	// Filesystems on Darwin and Windows can be either case-sensitive or
+	// case-insensitive. A spelling match alone cannot distinguish them.
+	const foldCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	for ancestor := filepath.Dir(resolved); ; ancestor = filepath.Dir(ancestor) {
+		if ancestor == r.dir || (foldCase && strings.EqualFold(ancestor, r.dir)) {
+			info, statErr := stat(ancestor)
+			rel, ok := relativeLinkPath(ancestor, resolved)
+			if statErr == nil && os.SameFile(pinned, info) && ok && rel != "." {
+				return rel, err
+			}
+			break
+		}
+		if ancestor == filepath.Dir(ancestor) {
+			break
+		}
 	}
-	// Stat the ancestor with the target's spelling. Windows Rel folds
-	// case even when the filesystem distinguishes two directory names.
-	ancestor := resolved
-	for range strings.SplitSeq(rel, string(filepath.Separator)) {
-		ancestor = filepath.Dir(ancestor)
-	}
-	info, statErr := stat(ancestor)
-	if statErr != nil || !os.SameFile(pinned, info) {
-		return "", fs.ErrInvalid
-	}
-	return rel, err
+	return "", fs.ErrInvalid
 }
 
-// resolveVolumeLink resolves Windows path components relative to one drive or
-// share. Check each link's destination before looking up any part of it.
-func resolveVolumeLink(volume *os.Root, target string) (string, error) {
+// resolveVolumeLink checks each Windows link hop against the bundle's
+// volumes before looking up any part of its destination.
+func resolveVolumeLink(target string, volumes ...*os.Root) (string, error) {
 	const maxLinks = 255 // same bound as filepath.EvalSymlinks
 	for range maxLinks + 1 {
-		rel, ok := relativeLinkPath(volume.Name(), target)
-		if !ok {
+		var volume *os.Root
+		var rel string
+		for _, root := range volumes {
+			if path, ok := relativeLinkPath(root.Name(), target); ok {
+				volume, rel = root, path
+				break
+			}
+		}
+		if volume == nil {
 			return "", fs.ErrInvalid
 		}
 		dir := "."

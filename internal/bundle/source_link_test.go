@@ -114,36 +114,41 @@ func TestDirectoryReadManifestWithDifferentCase(t *testing.T) {
 
 func TestManifestLinkThroughConfiguredVolume(t *testing.T) {
 	// Model the two drive roots with disjoint directories on any host.
-	configured, err := os.OpenRoot(t.TempDir())
-	if err != nil {
+	configured, canonical := t.TempDir(), t.TempDir()
+	release := filepath.Join(canonical, "release")
+	if err := os.Mkdir(release, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer configured.Close()
-	canonical, err := os.OpenRoot(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer canonical.Close()
-	if err := canonical.Mkdir("release", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	release := filepath.Join(canonical.Name(), "release")
-	if err := configured.Symlink(release, "current"); err != nil {
+	alias := filepath.Join(configured, "current")
+	if err := os.Symlink(release, alias); err != nil {
 		t.Skipf("cannot create bundle alias: %v", err)
 	}
-	if err := canonical.WriteFile(filepath.Join("release", "routes.yaml"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(release, "routes.yaml"), []byte("linked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(configured.Name(), "current", "routes.yaml")
-	got, err := resolveVolumeLink(target, canonical, configured)
-	if want := filepath.Join(release, "routes.yaml"); err != nil || got != want {
-		t.Errorf("resolved manifest = %q, %v, want %q", got, err, want)
+	if err := os.Symlink(filepath.Join(alias, "routes.yaml"), filepath.Join(release, fileResolution)); err != nil {
+		t.Fatal(err)
 	}
+	root, err := os.OpenRoot(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	links := manifestLinkRoot{dir: release, volume: canonical, configuredVolume: configured}
+	source := directorySource{FS: root.FS(), links: links}
+	if got, err := source.readFile(fileResolution); err != nil || string(got) != "linked" {
+		t.Errorf("manifest = %q, %v, want linked", got, err)
+	}
+
 	outside := filepath.Join(t.TempDir(), "routes.yaml")
-	if err := canonical.Symlink(outside, filepath.Join("release", "outside")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(release, "outside")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveVolumeLink(filepath.Join(configured.Name(), "current", "outside"), canonical, configured); !errors.Is(err, fs.ErrInvalid) {
+	pinned, err := root.Stat(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := links.relativeManifestLink(pinned, filepath.Join(alias, "outside")); !errors.Is(err, fs.ErrInvalid) {
 		t.Errorf("link beyond bundle volumes = %v, want fs.ErrInvalid", err)
 	}
 }
