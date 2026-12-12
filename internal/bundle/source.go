@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -44,9 +46,36 @@ type bundleSource interface {
 	readDir(name string) ([]fs.DirEntry, error)
 }
 
-type directorySource struct{ fs.FS }
+type directorySource struct {
+	fs.FS
+	links manifestLinkRoot
+}
 
-func (s directorySource) readFile(name string) ([]byte, error) { return fs.ReadFile(s.FS, name) }
+func (s directorySource) readFile(name string) ([]byte, error) {
+	data, err := fs.ReadFile(s.FS, name)
+	if err == nil || s.links.dir == "" {
+		return data, err
+	}
+	target, linkErr := fs.ReadLink(s.FS, name)
+	if linkErr != nil || !filepath.IsAbs(target) {
+		return nil, err
+	}
+	// Translate the link into the same mount view as the locked root. Two
+	// bind mounts can share a directory inode but expose different children.
+	pinned, statErr := fs.Stat(s.FS, ".")
+	if statErr != nil {
+		return nil, err
+	}
+	relative, linkErr := s.links.relativeManifestLink(pinned, target)
+	if relative == "" {
+		return nil, err
+	}
+	if linkErr != nil {
+		return nil, linkErr
+	}
+	return fs.ReadFile(s.FS, filepath.ToSlash(relative))
+}
+
 func (s directorySource) readDir(name string) ([]fs.DirEntry, error) {
 	return fs.ReadDir(s.FS, name)
 }
@@ -135,28 +164,37 @@ func (e memoryDirEntry) Mode() fs.FileMode {
 	return 0o444
 }
 
-// openSource returns a filesystem rooted at bundlePath. Directories are read
-// in place. Regular files are gzip-compressed tar archives and are expanded
-// into an in-memory filesystem once, before the normal loader runs.
-func openSource(bundlePath string) (bundleSource, error) {
+// readSource reads a locked directory or an archive expanded into memory.
+func readSource(bundlePath string, read func(bundleSource) error) error {
 	f, err := openBundleFile(bundlePath)
 	if err != nil {
-		return nil, &ReadError{File: bundlePath, Err: err}
+		return &ReadError{File: bundlePath, Err: err}
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, &ReadError{File: bundlePath, Err: err}
+		return &ReadError{File: bundlePath, Err: err}
 	}
 	if info.IsDir() {
 		f.Close()
-		return directorySource{os.DirFS(bundlePath)}, nil
+		return readDirectorySource(bundlePath, readLockedDirectory, read)
 	}
 	if !info.Mode().IsRegular() {
 		f.Close()
-		return nil, &ReadError{File: bundlePath, Err: errors.New("bundle path is neither a directory nor a regular archive file")}
+		return &ReadError{File: bundlePath, Err: errors.New("bundle path is neither a directory nor a regular archive file")}
 	}
-	return readArchive(f, bundlePath)
+	source, err := readArchive(f, bundlePath)
+	if err != nil {
+		return err
+	}
+	return read(source)
+}
+
+func readDirectorySource(dir string, withLock func(string, func(fs.FS) error) error, read func(bundleSource) error) error {
+	openDir, links := manifestRootFor(dir)
+	return withLock(openDir, func(source fs.FS) error {
+		return read(directorySource{FS: source, links: links})
+	})
 }
 
 func readArchive(f *os.File, filename string) (bundleSource, error) {
@@ -293,17 +331,26 @@ func ReadFile(bundlePath, name string) ([]byte, error) {
 // snapshot. It is used when related source documents must not be mixed across
 // separate archive opens.
 func ReadFiles(bundlePath string, names ...string) ([][]byte, error) {
-	source, err := openSource(bundlePath)
+	files := make([][]byte, len(names))
+	err := readSource(bundlePath, func(source bundleSource) error {
+		if directory, ok := source.(directorySource); ok {
+			view, err := readDirectoryEdit(directory, slices.Contains(names, fileResolution))
+			if err != nil {
+				return &ReadError{File: bundlePath, Err: err}
+			}
+			source = view
+		}
+		for i, name := range names {
+			data, err := source.readFile(name)
+			if err != nil {
+				return &ReadError{File: name, Err: err}
+			}
+			files[i] = data
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	files := make([][]byte, len(names))
-	for i, name := range names {
-		data, err := source.readFile(name)
-		if err != nil {
-			return nil, &ReadError{File: name, Err: err}
-		}
-		files[i] = data
 	}
 	return files, nil
 }

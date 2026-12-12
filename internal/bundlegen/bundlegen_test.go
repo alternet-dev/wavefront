@@ -1277,16 +1277,12 @@ func TestAddAcceptsEmptyObjectSchema(t *testing.T) {
 	}
 }
 
-// addLayer writes a minimal valid layer <bundleDir>/<version>/ by hand —
-// Remove only inspects the directory layout, not the layer contents.
+// addLayer writes a loadable layer for the remove and retire tests.
 func addLayer(t *testing.T, bundleDir, version string) {
 	t.Helper()
-	ld := filepath.Join(bundleDir, version)
-	if err := os.MkdirAll(ld, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", ld, err)
-	}
-	if err := os.WriteFile(filepath.Join(ld, "versions.yaml"), []byte("version: 1\n"), 0o600); err != nil {
-		t.Fatalf("write versions.yaml: %v", err)
+	doc := strings.Replace(sampleOpenAPI, "2026-05-17", version, 1)
+	if err := bundlegen.Add(writeOpenAPI(t, doc), bundleDir, false); err != nil {
+		t.Fatalf("add layer %s: %v", version, err)
 	}
 }
 
@@ -1380,10 +1376,8 @@ const sampleOpenAPIExtraRoute = `{
   }
 }`
 
-// TestAddForceOverwritesExistingVersion is the inverse of
-// TestAddRefusesToOverwriteAnExistingVersion: with force=true, a second
-// Add against the same info.version replaces the existing layer dir,
-// and the new content is what's on disk.
+// TestAddForceOverwritesExistingVersion checks that forced replacement
+// publishes the complete new layer on platforms with either rename method.
 func TestAddForceOverwritesExistingVersion(t *testing.T) {
 	in1 := writeOpenAPI(t, sampleOpenAPI)
 	in2 := writeOpenAPI(t, sampleOpenAPIExtraRoute)
@@ -1401,13 +1395,13 @@ func TestAddForceOverwritesExistingVersion(t *testing.T) {
 		t.Fatalf("pre-condition violated: first add already contains /v3/ping:\n%s", pre)
 	}
 
-	// Force-overwrite with the two-route OpenAPI.
-	if err := bundlegen.Add(in2, bundleDir, true); err != nil {
-		t.Fatalf("second Add with force=true: %v", err)
-	}
+	replaceErr := bundlegen.Add(in2, bundleDir, true)
 	post, err := os.ReadFile(versionsPath)
 	if err != nil {
 		t.Fatalf("read versions.yaml after force re-add: %v", err)
+	}
+	if replaceErr != nil {
+		t.Fatalf("second Add with force=true: %v", replaceErr)
 	}
 	if !strings.Contains(string(post), "/v3/ping") {
 		t.Errorf("force re-add did not replace the layer; /v3/ping missing from versions.yaml:\n%s", post)

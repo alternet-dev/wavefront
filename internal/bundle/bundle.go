@@ -1,6 +1,6 @@
 // Package bundle loads and validates the read-only descriptor bundle
 // (descriptors.binpb + openapi.json + versions.yaml) at boot, fail-fast. The
-// route → message binding is read verbatim (zero inference); every binding is
+// route → message binding is explicit (zero inference); every binding is
 // resolved against the FileDescriptorSet here so the runtime never has to.
 // Transform stanzas live in the operator-owned resolution.yaml at the bundle
 // root; the per-version layer manifests are binding-only. Unknown keys are
@@ -269,15 +269,14 @@ func selectorMatches(rule, request Selectors) bool {
 }
 
 // Versions returns the contract versions present in the bundle, sorted
-// lexically ascending. The last element is the "latest" layer — the
-// highest contract version — which is the default target for downstream
-// tooling that needs a stable "newest first" ordering.
+// from oldest to newest. When version names imply conflicting comparisons,
+// the listing preserves the order within each version format for display.
 func (b *Bundle) Versions() []string {
 	out := make([]string, 0, len(b.byVersion))
 	for cv := range b.byVersion {
 		out = append(out, cv)
 	}
-	sort.Strings(out)
+	sortVersions(out)
 	return out
 }
 
@@ -467,9 +466,25 @@ func selectorEmpty(s Selectors) bool {
 // same validation path runs. Any failure is fatal (a typed error); the caller
 // refuses to start.
 func Load(bundlePath string) (*Bundle, error) {
-	source, err := openSource(bundlePath)
+	var b *Bundle
+	err := readSource(bundlePath, func(source bundleSource) error {
+		var err error
+		b, err = load(source, bundlePath)
+		return err
+	})
 	if err != nil {
 		return nil, err
+	}
+	return b, nil
+}
+
+func load(source bundleSource, bundlePath string) (*Bundle, error) {
+	if directory, ok := source.(directorySource); ok {
+		view, err := readDirectoryEdit(directory, true)
+		if err != nil {
+			return nil, &ReadError{File: bundlePath, Err: err}
+		}
+		source = view
 	}
 	layerNames, err := layerDirs(source, bundlePath)
 	if err != nil {
@@ -782,28 +797,6 @@ func resolveChains(contracts []*Contract, byVersion map[string][]*Contract) erro
 		c.chain = chain
 	}
 	return nil
-}
-
-// layerDirs returns the sorted names of the top-level subdirectory entries
-// of source, each a bundle layer. A source whose root cannot be listed, or
-// one with no subdirectory, is a hard error; label names the bundle in the
-// root-listing read error, and the no-layer validation error does not
-// carry it.
-func layerDirs(source bundleSource, label string) ([]string, error) {
-	entries, err := source.readDir(".")
-	if err != nil {
-		return nil, &ReadError{File: label, Err: err}
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() {
-			names = append(names, e.Name())
-		}
-	}
-	if len(names) == 0 {
-		return nil, &ValidationError{Reason: "bundle directory contains no layers"}
-	}
-	return names, nil
 }
 
 // loadLayerDescriptors reads one layer's descriptors.binpb and returns its

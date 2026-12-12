@@ -5,27 +5,56 @@ silently. The compatibility promise is stated in the
 [stability declaration](#stability-declaration).
 
 `wavefront` performs **zero inference**: the route → message binding is
-materialized in the bundle by the generator and read verbatim.
+materialized by the generator and loaded from the bundle manifest.
 
 ## The bundle
 
-A directory the consumer generates and commits; `wavefront` loads it read-only
-at boot. It holds one immutable **layer** per contract version, plus the
+A directory the consumer generates and commits. `wavefront` loads it read-only
+at boot. It holds one **layer** per contract version, plus the
 operator-owned `resolution.yaml` at the root:
 
 ```
 bundle/
   resolution.yaml            # operator-owned: per-version resolution overrides
-  <contract-version>/        # one immutable layer per version
+  <contract-version>/        # one layer per version
     descriptors.binpb        #   proto FileDescriptorSet — this version's message shapes
     openapi.json             #   the frozen OpenAPI surface the version was cut from
     versions.yaml            #   the route bindings (one or more contracts)
     discriminators.yaml      #   OPTIONAL: discriminator wire-transform metadata (#132)
 ```
 
-A layer is emitted once and never rewritten — that immutability is the
-anti-corruption guarantee. `resolution.yaml` is optional; absent, every
-version routes to the default backend with its body untouched.
+Normal `wavefront-bundle add` emits a layer once and refuses to overwrite
+it. `add --force` explicitly replaces the layer for the same contract
+version and can change its routes and message shapes. Keep published
+contracts stable by reserving forced replacement for layers still in
+development. When `resolution.yaml` is absent, every version routes to
+the default backend with its body untouched.
+
+The bundle lists contract versions from oldest to newest. `remove` and
+`retire` use the same comparisons. Semantic versions follow semantic-version
+precedence, so a prerelease comes before its release. A leading `v` is
+accepted, and build metadata does not affect precedence. For other
+comparisons, use the full names, comparing digit runs by numeric value
+and other characters lexically. This keeps date-style names in
+chronological order. Digit runs with the same numeric value have equal
+precedence even when their leading zeros differ. The listing breaks ties
+lexically by full name.
+
+Mixed-name comparisons can conflict with semantic-version precedence.
+The bundle lists semantic versions and other names by merging their
+sorted lists, comparing the full names at the head of each list. `retire`
+considers only layers strictly newer than the retiring layer. It chooses the
+one with the lowest precedence, using the listing's lexical tie-break when
+newer layers share precedence. Every layer that is older than or tied with
+the retiring layer must compare strictly older than every candidate for
+retirement's successor. Conflicts entirely beyond that successor do not
+prevent the edit. `remove` requires the selected layer to compare strictly
+older than every other layer.
+
+The bundle root reserves the `.wavefront-tmp-` prefix for temporary edit
+entries, including case variants. Names with that prefix are excluded from
+layer discovery and packing. Both `add` and `add --force` reject those
+version names.
 
 Per-version proto packages are version-namespaced (the `wavefront.gen.v<version>`
 convention) so layers are disjoint by construction. `bundle.Load` additionally
@@ -59,7 +88,11 @@ within or across layers binding the same `(contract_version, route,
 method)` is invalid — the binding would be ambiguous.
 
 `route`, `method`, `request_message`, `response_message` are the binding.
-Cardinality is **1:1** — exactly one upstream call per inbound request, and
+When generating a layer, `add` requires OpenAPI path keys to start with
+`/`, contain no control characters and not end with whitespace. It encodes
+each path as a YAML scalar with quoting as needed. The loader trims
+surrounding whitespace from manifest routes.
+Each binding maps an inbound request to exactly one upstream call, and
 the inbound `(URL.Path, Method)` must match a contract's `(route, method)`
 verbatim. A request that doesn't match any binding — unknown path, or known
 path with a wrong method — returns `unknown_route` 404 (see the error

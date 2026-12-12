@@ -158,11 +158,82 @@ request.
   mechanics apply.
 - **Add a new contract version.** Generate a new layer with
   `wavefront-bundle add`, commit, redeploy. `add` never rewrites existing
-  layers — old versions keep working untouched.
+  layers by default. The `.wavefront-tmp-` prefix and its case variants are
+  reserved for temporary edit entries. Loading, packing, retirement, and
+  removal exclude those names from the set of versions. `add --force`
+  stages the replacement before publishing it. It uses atomic directory
+  exchange where available. With ordinary renames it moves the old layer
+  to a reserved name at the bundle root and attempts to restore it if
+  installation fails. If the rollback rename also fails, the error gives
+  the backup's location. Once directory reads can proceed, loads and packing
+  use the backup while the live layer is absent, and the next edit restores it.
+  If the new layer was installed before the interruption, reads use the
+  new layer. Recovery lets editors with write access to the bundle root
+  continue once the live layer is in place. The owner can clean up any
+  reserved files that the recovering editor lacked permission to delete.
 - **Retire an old version.** `wavefront-bundle retire` scaffolds a
-  transform-shim override in `resolution.yaml`; the operator fills the
-  stanzas to re-point the retired version onto the current internal surface
-  (a shim chains through newer versions to reach the live backend).
+  transform override in `resolution.yaml` targeting the next newer version.
+  The version must have no existing override, including any rule scoped
+  to a tenant, profile, or cohort. The command preserves other versions'
+  overrides and comments. Fill the request and response stanzas to map
+  the retired contract onto the current internal surface.
+- **Remove the oldest version.** `wavefront-bundle remove` removes its
+  layer and its overrides from `resolution.yaml`. If a remaining override
+  targets that version through `transform.target`, the command identifies
+  the override so you can change it before retrying. Both commands validate
+  the proposed bundle before publishing their edits. On Unix, they preserve
+  the mode and group of an existing `resolution.yaml` and transfer its owner
+  to the staged file when permitted. On Linux, they also preserve the file's
+  POSIX access ACL. If the system refuses the owner change
+  and the manifest is writable by the editor's group, the editor owns the
+  replacement and the shared group retains access. Save manual routing edits
+  before running either command and wait for it to finish before saving again.
+  The commands recheck the manifest before publication and ask you to retry
+  if they detect a concurrent save. Replacing an existing manifest requires
+  write access to that file. Creating a manifest also requires that the name
+  still be available at publication. On Windows, the CLI installs a new
+  manifest using an exclusive rename that needs no hard links. The rename
+  still needs runtime verification on exFAT.
+  Removal stages a new manifest only when it deletes overrides. Once the
+  layer moves, directory loads and packing use the staged manifest when
+  the live manifest still matches the original hash in the removal record.
+  They check the staged manifest's hash and compare its contents with the
+  edit derived from the live manifest, including edits staged by earlier
+  CLI revisions that handled comments on shared anchors differently. If
+  packing reports a missing manifest during a concurrent edit, let the
+  edit finish and retry. Once publication is confirmed, recovery accepts
+  later saves that leave a valid bundle with no references to the removed
+  version. If publication is unconfirmed and the live manifest differs
+  from the recorded revisions, recovery retains the backup for restoration.
+  If publication fails, the command attempts to restore the layer. If the
+  rollback rename also fails, the error gives the staging location of the
+  backup. A new retirement or removal validates against the layers and
+  manifest that readers see before finishing an interrupted removal. A
+  refusal leaves the earlier recovery state intact. To publish the pending
+  removal, the editor needs to read the staged manifest and have write
+  access to the bundle root and live manifest. A private staged manifest
+  can require the interrupted editor to run the recovery.
+  Recovery publishes a fresh copy of the validated edit using the live
+  manifest's current access metadata. It copies Unix mode and group,
+  preserves ownership when permitted, and copies the POSIX access ACL on
+  Linux. If the recovering editor lacks permission to clean up a stage
+  owned by another editor, recovery can clear the record and succeed.
+  The stage's owner can then clean up the reserved backup.
+  If recovery reports a manifest mismatch,
+  move the backup layer from the named staging directory back to its live
+  path before retrying. The retry clears the abandoned record and its
+  staging directory before starting a new removal with the current
+  manifest. Other backup cleanup failures after publication identify the
+  affected path in the error.
+- **Recover an interrupted edit using the portable directory lock.**
+  The CLI uses a `held` subdirectory in `.wavefront-tmp-edit-lock` on
+  platforms without advisory locks and when the filesystem reports that
+  `flock` on Unix or `LockFileEx` on Windows is unsupported.
+  Loads and packing read from the directory they opened and continue while
+  `held` exists. They ask you to retry if an edit changes the
+  bundle during the read. Other edits fail while `held` exists. If it
+  remains after an interruption, confirm that no editor is running, delete
+  only that subdirectory, and retry the edit.
 - **Route a version to a legacy backend.** Add the legacy backend to
   `WAVEFRONT_TARGETS`, then put a `route` override for that version in
   `resolution.yaml` selecting the named target. Other versions are
